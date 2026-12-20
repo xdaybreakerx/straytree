@@ -1,0 +1,142 @@
+{
+  "schema_version": "0.3",
+  "generator": {
+    "name": "straytree",
+    "version": "0.1.0"
+  },
+  "scan_scope": {
+    "root_count": 1
+  },
+  "mode": "read_only_local",
+  "redacted": true,
+  "exit_code": 2,
+  "collectors": {
+    "git": "incomplete",
+    "weight": "completed",
+    "processes": "completed",
+    "base": "not_requested"
+  },
+  "summary": {
+    "ok": 0,
+    "review": 0,
+    "unknown": 1,
+    "stores_scanned": 1,
+    "worktrees_scanned": 3,
+    "worktrees_outside_root": 1,
+    "reclaimable_cache_bytes": 0,
+    "live_processes": 0,
+    "unscoped_errors": 0
+  },
+  "stores": [
+    {
+      "store_id": "store-01",
+      "status": "unknown",
+      "last_fetch_age_days": null,
+      "stashes": 1,
+      "worktrees": [
+        {
+          "worktree_id": "wt-01",
+          "outside_scan_root": true,
+          "detached": true,
+          "reclaimable_cache_bytes": 0,
+          "live_process_count": 0,
+          "head": {
+            "kind": "detached"
+          },
+          "tip_committed_unix": 1797736446,
+          "findings": [
+            {
+              "code": "detached_tip_outside_cached_refs",
+              "severity": "review",
+              "certainty": "local_cache_only",
+              "commit_count": 1,
+              "next_check": "git log --oneline -5 HEAD --not --remotes"
+            }
+          ]
+        },
+        {
+          "worktree_id": "wt-02",
+          "outside_scan_root": false,
+          "reclaimable_cache_bytes": 0,
+          "live_process_count": 0,
+          "head": {
+            "kind": "branch",
+            "branch_id": "br-01"
+          },
+          "tip_committed_unix": 1797736445,
+          "findings": []
+        },
+        {
+          "worktree_id": "wt-03",
+          "outside_scan_root": false,
+          "detached": true,
+          "reclaimable_cache_bytes": 0,
+          "live_process_count": 0,
+          "head": {
+            "kind": "detached"
+          },
+          "tip_committed_unix": 1797736445,
+          "findings": [
+            {
+              "code": "dirty_worktree",
+              "severity": "review",
+              "certainty": "confirmed",
+              "count": 1,
+              "next_check": "git status --short",
+              "dirty_breakdown": {
+                "total": 1,
+                "tracked": 0,
+                "staged": 0,
+                "unstaged": 0,
+                "staged_and_unstaged": 0,
+                "conflicts": 0,
+                "untracked": 1,
+                "untracked_dirs": 0
+              }
+            },
+            {
+              "code": "detached_head_clean_on_cached_ref",
+              "severity": "ok",
+              "certainty": "local_cache_only"
+            }
+          ]
+        }
+      ],
+      "branches": [
+        {
+          "branch_id": "br-01",
+          "worktree_id": "wt-02",
+          "has_upstream": false,
+          "outside_cached_count": 0,
+          "tip_committed_unix": 1797736445
+        }
+      ],
+      "findings": [
+        {
+          "code": "missing_fetch_refspec",
+          "severity": "unknown",
+          "certainty": "unavailable",
+          "next_check": "git config --get-regexp '^remote\\..*\\.fetch$'"
+        },
+        {
+          "code": "shared_stash_present",
+          "severity": "review",
+          "certainty": "confirmed",
+          "count": 1,
+          "next_check": "git stash list"
+        },
+        {
+          "code": "branch_missing_upstream",
+          "severity": "review",
+          "certainty": "confirmed",
+          "next_check": "git branch -vv",
+          "branch": {
+            "branch_id": "br-01",
+            "worktree_id": "wt-02"
+          }
+        }
+      ]
+    }
+  ],
+  "unscoped_errors": []
+}

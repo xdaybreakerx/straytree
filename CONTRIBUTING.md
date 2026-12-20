@@ -1,0 +1,18 @@
+# Working on Straytree
+
+Use stable Rust with edition 2024 support, Git and Python 3.10 or newer.
+On Linux, the acceptance suite also needs strace and a process namespace where the test user can inspect its own processes.
+
+Run these checks from the repository root.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+sh bench/check.sh
+```
+
+Use disposable repositories and fictional identifiers for new tests. Cover incomplete checks as well as successful ones. Preserve confirmed findings when another collector fails. Keep JSON changes consistent with the [contract](skill/straytree-handoff/references/json-contract.md) and [skill](skill/straytree-handoff/SKILL.md).
+
+The Python scripts in `bench/` exercise the compiled CLI. The scanner runs independently of Python.

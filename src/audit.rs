@@ -1,0 +1,1444 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use walkdir::WalkDir;
+
+#[cfg(not(target_os = "linux"))]
+use crate::collectors::collect_live_processes;
+#[cfg(target_os = "linux")]
+use crate::collectors::collect_live_processes_with_proc_root;
+use crate::collectors::{
+    build_rebuildable_set, canonical_or_ancestor_path, canonical_path, is_within_root,
+    measure_rebuildable_weight,
+};
+use crate::config::UserConfig;
+use crate::git::{
+    GitError, GitRunner, parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps,
+    parse_fetch_refspecs, parse_for_each_ref_branches_with_committer, parse_git_common_dir,
+    parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
+    parse_status_porcelain_z, parse_worktree_porcelain_z,
+};
+use crate::identity::{
+    IDENTITY_ALGORITHM, IdentityKey, keyless_config_digest, serialize_normalized_config,
+};
+use crate::model::{
+    BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, Certainty,
+    CollectorStatus, CollectorSummary, EvidenceCode, FailureContext, Finding, GeneratorInfo,
+    IdentityInfo, OutsideCachedCount, Report, SCHEMA_VERSION, ScanScope, Severity, StoreReport,
+    Summary, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditOptions {
+    pub redact: bool,
+    pub weight: bool,
+    pub processes: bool,
+    pub timeout: Option<Duration>,
+    pub jobs: Option<usize>,
+    pub config: UserConfig,
+    /// Whether `--config` was supplied on the CLI (used only for redacted command hints; never stores the path).
+    pub has_config: bool,
+    /// Optional override for the `git` executable path (defaults to `"git"` on `PATH`).
+    pub git_bin: Option<PathBuf>,
+    /// Optional Linux `/proc` root override for synthetic offline tests.
+    pub proc_root: Option<PathBuf>,
+    /// Optional local base ref for informational ahead/behind comparison.
+    pub base_ref: Option<String>,
+    /// Optional local HMAC-SHA256 identity key for stable JSON keys across scans.
+    pub identity_key: Option<IdentityKey>,
+    /// Internal scan-start Unix timestamp override for deterministic tests (never exposed via CLI/env).
+    pub now_unix: Option<i64>,
+}
+
+fn default_jobs() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1)
+}
+
+fn is_bare_repo_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+fn is_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| is_within_root(path, r))
+}
+
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Sanitizes a local branch label for safe terminal output by escaping control,
+/// whitespace, BiDi, and zero-width formatting characters and bounding length.
+pub fn safe_branch_label(raw: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let mut out = String::with_capacity(raw.len().min(MAX_CHARS));
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    for c in raw.chars() {
+        if is_unsafe_terminal_char(c) {
+            let escaped = c.escape_default().to_string();
+            let len = escaped.chars().count();
+            if count + len > MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push_str(&escaped);
+            count += len;
+        } else {
+            if count + 1 > MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(c);
+            count += 1;
+        }
+    }
+
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Validates a caller-supplied `--base <REF>` argument at CLI parse time.
+/// Rejects empty strings, leading `-`, whitespace/control/BiDi/zero-width characters,
+/// and values longer than 255 bytes.
+pub fn validate_base_ref(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("base ref must not be empty".to_owned());
+    }
+    if raw.len() > 255 {
+        return Err("base ref must be at most 255 bytes".to_owned());
+    }
+    if raw.starts_with('-') {
+        return Err("base ref must not start with '-'".to_owned());
+    }
+    if raw.chars().any(is_unsafe_terminal_char) {
+        return Err(
+            "base ref must not contain whitespace, control, BiDi, or zero-width characters"
+                .to_owned(),
+        );
+    }
+    Ok(raw.to_owned())
+}
+
+fn resolve_base_commit(
+    runner: &GitRunner,
+    dir: &Path,
+    base_ref: &str,
+) -> Result<Option<String>, GitError> {
+    let spec = format!("{base_ref}^{{commit}}");
+    let output = runner.run_output(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    )?;
+    if output.status.success() {
+        let oid = parse_commit_oid(&output.stdout)?;
+        return Ok(Some(oid));
+    }
+    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(GitError::NonZero(output.status.code()))
+}
+
+fn compare_against_base(
+    runner: &GitRunner,
+    dir: &Path,
+    base_oid: &str,
+    tip: &str,
+) -> Result<BaseAheadBehind, GitError> {
+    let range = format!("{base_oid}...{tip}");
+    let out = runner.run_bytes(dir, &["rev-list", "--left-right", "--count", &range, "--"])?;
+    parse_rev_list_left_right_count(&out)
+}
+
+fn resolve_common_dir(runner: &GitRunner, dir: &Path) -> Result<PathBuf, GitError> {
+    let out = runner.run_bytes(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    parse_git_common_dir(&out)
+}
+
+pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
+    let scan_now_unix = opts.now_unix.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    });
+    let base_label = opts.base_ref.as_deref().map(|raw| {
+        if opts.redact {
+            "base (caller-supplied)".to_owned()
+        } else {
+            safe_branch_label(raw)
+        }
+    });
+
+    let roots_in: Vec<PathBuf> = if scan_roots.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        scan_roots.to_vec()
+    };
+    let timeout = opts
+        .timeout
+        .or_else(|| {
+            opts.config
+                .default_timeout_secs
+                .filter(|&t| t > 0)
+                .map(Duration::from_secs)
+        })
+        .unwrap_or(Duration::from_secs(10));
+    let jobs = opts
+        .jobs
+        .or(opts.config.default_jobs)
+        .filter(|&j| j > 0)
+        .unwrap_or_else(default_jobs);
+
+    let rebuildable = build_rebuildable_set(&opts.config.extra_rebuildable_dirs);
+    let mut skip_walk = rebuildable.clone();
+    skip_walk.insert(".git".to_owned());
+    for ex in &opts.config.exclude_dirs {
+        if !ex.is_empty() {
+            skip_walk.insert(ex.clone());
+        }
+    }
+
+    let canon_roots: Vec<PathBuf> = roots_in
+        .iter()
+        .map(|r| canonical_or_ancestor_path(r))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let scope_roots = (!opts.redact).then(|| {
+        let mut roots: Vec<String> = canon_roots
+            .iter()
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect();
+        roots.sort();
+        roots
+    });
+    let scope_root_keys = opts.identity_key.as_ref().map(|k| {
+        let mut keys: Vec<String> = canon_roots.iter().map(|r| k.root_key(r)).collect();
+        keys.sort();
+        keys
+    });
+    let normalized_cfg_bytes = serialize_normalized_config(
+        &opts.config,
+        timeout,
+        opts.weight,
+        opts.processes,
+        opts.base_ref.as_deref(),
+    );
+    let (config_digest, digest_kind) = match opts.identity_key.as_ref() {
+        Some(k) => (Some(k.config_digest(&normalized_cfg_bytes)), Some("hmac")),
+        None if !opts.redact => (
+            Some(keyless_config_digest(&normalized_cfg_bytes)),
+            Some("sha256"),
+        ),
+        None => (None, None),
+    };
+    let scan_scope = ScanScope {
+        root_count: canon_roots.len(),
+        roots: scope_roots,
+        root_keys: scope_root_keys,
+        config_digest,
+        digest_kind,
+    };
+    let identity = opts.identity_key.as_ref().map(|k| IdentityInfo {
+        algorithm: IDENTITY_ALGORITHM,
+        key_check: k.key_check(),
+    });
+    let base_ref_key = opts
+        .base_ref
+        .as_deref()
+        .zip(opts.identity_key.as_ref())
+        .map(|(raw, k)| k.base_ref_key(raw));
+    let runner = match &opts.git_bin {
+        Some(bin) => GitRunner::with_git_bin(timeout, bin.clone()),
+        None => GitRunner::new(timeout),
+    };
+
+    let mut unscoped_errors: Vec<Finding> = Vec::new();
+    let mut discovered_set: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for root in &canon_roots {
+        let mut it = WalkDir::new(root).follow_links(false).into_iter();
+        while let Some(entry_res) = it.next() {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => {
+                    unscoped_errors.push(Finding::simple(
+                        EvidenceCode::InaccessiblePath,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    ));
+                    continue;
+                }
+            };
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if path != root {
+                let name = entry.file_name().to_string_lossy();
+                if skip_walk.contains(name.as_ref()) {
+                    it.skip_current_dir();
+                    continue;
+                }
+            }
+            if fs::symlink_metadata(path.join(".git")).is_ok() || is_bare_repo_dir(path) {
+                discovered_set.insert(path.to_path_buf());
+                it.skip_current_dir();
+            }
+        }
+    }
+
+    let discovered: Vec<PathBuf> = discovered_set.into_iter().collect();
+
+    type ResolvedStore = (PathBuf, Result<PathBuf, GitError>);
+
+    // Resolve --git-common-dir concurrently with deterministic deduplication.
+    let resolved: Vec<ResolvedStore> = if jobs <= 1 || discovered.len() <= 1 {
+        discovered
+            .into_iter()
+            .map(|dir| {
+                let res = resolve_common_dir(&runner, &dir);
+                (dir, res)
+            })
+            .collect()
+    } else {
+        let worker_count = jobs.min(discovered.len());
+        let next_idx = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<ResolvedStore>>> =
+            Mutex::new((0..discovered.len()).map(|_| None).collect());
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= discovered.len() {
+                            break;
+                        }
+                        let dir = discovered[i].clone();
+                        let res = resolve_common_dir(&runner, &dir);
+                        if let Ok(mut guard) = slots.lock() {
+                            guard[i] = Some((dir, res));
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    let mut stores_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (dir, res) in resolved {
+        match res {
+            Ok(common) => {
+                stores_map.entry(common).or_insert(dir);
+            }
+            Err(_) => {
+                unscoped_errors.push(
+                    Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    )
+                    .with_failure(FailureContext::CommonDirCheck),
+                );
+            }
+        }
+    }
+
+    let store_pairs: Vec<(PathBuf, PathBuf)> = stores_map.into_iter().collect();
+
+    // Audit unique stores concurrently into pre-indexed deterministic slots.
+    let mut stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
+        store_pairs
+            .iter()
+            .enumerate()
+            .map(|(idx, (common_dir, entry_dir))| {
+                audit_store(
+                    &runner,
+                    common_dir,
+                    entry_dir,
+                    &canon_roots,
+                    idx + 1,
+                    opts,
+                    &rebuildable,
+                )
+            })
+            .collect()
+    } else {
+        let worker_count = jobs.min(store_pairs.len());
+        let next_idx = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<StoreReport>>> = Mutex::new(vec![None; store_pairs.len()]);
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= store_pairs.len() {
+                            break;
+                        }
+                        let (ref common_dir, ref entry_dir) = store_pairs[i];
+                        let st = audit_store(
+                            &runner,
+                            common_dir,
+                            entry_dir,
+                            &canon_roots,
+                            i + 1,
+                            opts,
+                            &rebuildable,
+                        );
+                        if let Ok(mut guard) = slots.lock() {
+                            guard[i] = Some(st);
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    let mut active_wt_roots: Vec<PathBuf> = Vec::new();
+    for st in &stores {
+        for wt in &st.worktrees {
+            if !wt.bare
+                && !wt.stale
+                && let Some(ref cp) = wt.canon_path
+            {
+                active_wt_roots.push(cp.clone());
+            }
+        }
+    }
+
+    // Optional Collector 3: Live processes & ports
+    let processes_status = if opts.processes {
+        #[cfg(target_os = "linux")]
+        let proc_res = collect_live_processes_with_proc_root(
+            opts.proc_root.as_deref(),
+            &active_wt_roots,
+            timeout,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let proc_res = collect_live_processes(&active_wt_roots, timeout);
+        for st in &mut stores {
+            for wt in &mut st.worktrees {
+                if let Some(ref cp) = wt.canon_path
+                    && let Some(procs) = proc_res.by_worktree.get(cp)
+                    && !procs.is_empty()
+                {
+                    wt.live_process_count = procs.len();
+                    wt.live_processes = procs.clone();
+                    wt.findings.push(Finding::with_count(
+                        EvidenceCode::LiveProcessInWorktree,
+                        Severity::Review,
+                        Certainty::Confirmed,
+                        procs.len(),
+                    ));
+                }
+            }
+            st.status = compute_store_status(st);
+        }
+        if !proc_res.complete {
+            unscoped_errors.push(Finding::simple(
+                EvidenceCode::ProcessInspectionUnavailable,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            ));
+            CollectorStatus::Incomplete
+        } else {
+            CollectorStatus::Completed
+        }
+    } else {
+        CollectorStatus::NotRequested
+    };
+
+    let weight_status = if !opts.weight {
+        CollectorStatus::NotRequested
+    } else if stores
+        .iter()
+        .any(|st| st.worktrees.iter().any(|wt| wt.weight_incomplete))
+    {
+        CollectorStatus::Incomplete
+    } else {
+        CollectorStatus::Completed
+    };
+
+    let git_incomplete = unscoped_errors.iter().any(|f| {
+        matches!(
+            f.code,
+            EvidenceCode::InaccessiblePath | EvidenceCode::GitCommandFailed
+        )
+    }) || stores.iter().any(|st| {
+        st.findings.iter().any(|f| f.severity == Severity::Unknown)
+            || st.worktrees.iter().any(|wt| {
+                wt.findings.iter().any(|f| {
+                    f.severity == Severity::Unknown
+                        && !(wt.weight_incomplete && f.code == EvidenceCode::InaccessiblePath)
+                })
+            })
+    });
+    let git_status = if git_incomplete {
+        CollectorStatus::Incomplete
+    } else {
+        CollectorStatus::Completed
+    };
+
+    let base_collector_status = if opts.base_ref.is_none() {
+        CollectorStatus::NotRequested
+    } else if stores.iter().any(|st| {
+        st.base_status == BaseStoreStatus::Failed
+            || st.branch_list_failed
+            || st.worktree_list_failed
+            || st
+                .branches
+                .iter()
+                .any(|b| b.vs_base == BaseComparison::Failed)
+            || st
+                .worktrees
+                .iter()
+                .any(|w| w.vs_base == BaseComparison::Failed)
+            || st.findings.iter().any(|f| {
+                f.code == EvidenceCode::GitCommandFailed
+                    && f.failure_context == Some(FailureContext::BaseComparison)
+            })
+            || st.worktrees.iter().any(|w| {
+                w.findings.iter().any(|f| {
+                    f.code == EvidenceCode::GitCommandFailed
+                        && f.failure_context == Some(FailureContext::BaseComparison)
+                })
+            })
+    }) {
+        CollectorStatus::Incomplete
+    } else {
+        CollectorStatus::Completed
+    };
+
+    let collectors = CollectorSummary {
+        git: git_status,
+        weight: weight_status,
+        processes: processes_status,
+        base: base_collector_status,
+    };
+
+    let mut summary = Summary {
+        stores_scanned: stores.len(),
+        unscoped_errors: unscoped_errors.len(),
+        ..Summary::default()
+    };
+
+    for st in &stores {
+        match st.status {
+            Severity::Ok => summary.ok += 1,
+            Severity::Review => summary.review += 1,
+            Severity::Unknown => summary.unknown += 1,
+        }
+        summary.worktrees_scanned += st.worktrees.len();
+        for wt in &st.worktrees {
+            if wt.outside_scan_root {
+                summary.worktrees_outside_root += 1;
+            }
+            summary.reclaimable_cache_bytes = summary
+                .reclaimable_cache_bytes
+                .saturating_add(wt.reclaimable_cache_bytes);
+            summary.live_processes += wt.live_process_count;
+        }
+    }
+
+    let exit_code = if summary.unknown > 0 || summary.unscoped_errors > 0 {
+        2
+    } else if summary.review > 0 {
+        1
+    } else {
+        0
+    };
+
+    Report {
+        schema_version: SCHEMA_VERSION,
+        generator: GeneratorInfo::default(),
+        identity,
+        scan_scope,
+        mode: "read_only_local",
+        redacted: opts.redact,
+        exit_code,
+        collectors,
+        summary,
+        stores,
+        unscoped_errors,
+        base_label,
+        base_ref_key,
+        scan_now_unix,
+        has_config: opts.has_config,
+    }
+}
+
+struct ActiveWorktreeCheck<'a> {
+    detached: bool,
+    head_unborn: bool,
+    head_oid: Option<&'a str>,
+    collect_tip_timestamps: bool,
+    batch_tips: Option<&'a BTreeMap<String, i64>>,
+    base_status: BaseStoreStatus,
+    base_oid: Option<&'a str>,
+}
+
+fn inspect_active_worktree(
+    runner: &GitRunner,
+    wt_canon: &Path,
+    check: &ActiveWorktreeCheck<'_>,
+    opts: &AuditOptions,
+    rebuildable: &BTreeSet<String>,
+    wtr: &mut WorktreeReport,
+) {
+    if opts.weight {
+        let weight = measure_rebuildable_weight(wt_canon, rebuildable);
+        wtr.reclaimable_cache_bytes = weight.bytes;
+        if weight.had_inaccessible {
+            wtr.weight_incomplete = true;
+            wtr.findings.push(Finding::simple(
+                EvidenceCode::InaccessiblePath,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            ));
+        }
+    }
+
+    match runner
+        .run_bytes(
+            wt_canon,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignored=matching",
+                "--untracked-files=normal",
+            ],
+        )
+        .and_then(|bytes| {
+            parse_status_porcelain_z(
+                &bytes,
+                rebuildable,
+                &opts.config.extra_local_config_patterns,
+            )
+        }) {
+        Err(GitError::UnsafeFilter) => {
+            wtr.inspection = WorktreeInspection::SkippedRepoFilter;
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::StatusSkippedRepoFilter),
+            );
+        }
+        Err(_) => {
+            wtr.inspection = WorktreeInspection::StatusFailed;
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::StatusCheck),
+            );
+        }
+        Ok(counts) => {
+            wtr.inspection = WorktreeInspection::Inspected;
+            if counts.dirty > 0 {
+                wtr.findings.push(
+                    Finding::with_count(
+                        EvidenceCode::DirtyWorktree,
+                        Severity::Review,
+                        Certainty::Confirmed,
+                        counts.dirty,
+                    )
+                    .with_dirty_breakdown(counts.dirty_breakdown),
+                );
+            }
+            if counts.local_config > 0 {
+                let mut f = Finding::with_count(
+                    EvidenceCode::IgnoredPossibleLocalConfig,
+                    Severity::Review,
+                    Certainty::Heuristic,
+                    counts.local_config,
+                );
+                if !opts.redact {
+                    f = f.with_local_config_names(counts.local_config_names);
+                }
+                wtr.findings.push(f);
+            }
+            if counts.unclassified_ignored > 0 {
+                wtr.findings.push(Finding::with_count(
+                    EvidenceCode::IgnoredUnclassifiedPresent,
+                    Severity::Ok,
+                    Certainty::Heuristic,
+                    counts.unclassified_ignored,
+                ));
+            }
+        }
+    }
+
+    if check.detached {
+        match runner
+            .run_bytes(
+                wt_canon,
+                &["rev-list", "--count", "HEAD", "--not", "--remotes", "--"],
+            )
+            .and_then(|bytes| parse_rev_list_count(&bytes))
+        {
+            Err(_) => {
+                wtr.outside_cached = OutsideCachedCount::Unknown;
+                wtr.findings.push(
+                    Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    )
+                    .with_failure(FailureContext::DetachedCommitCheck),
+                );
+            }
+            Ok(n) if n > 0 => {
+                wtr.outside_cached = OutsideCachedCount::Count(n);
+                wtr.findings.push(Finding::with_commits(
+                    EvidenceCode::DetachedTipOutsideCachedRefs,
+                    Severity::Review,
+                    Certainty::LocalCacheOnly,
+                    n,
+                ));
+            }
+            Ok(_) => {
+                wtr.outside_cached = OutsideCachedCount::Count(0);
+                wtr.findings.push(Finding::simple(
+                    EvidenceCode::DetachedHeadCleanOnCachedRef,
+                    Severity::Ok,
+                    Certainty::LocalCacheOnly,
+                ));
+            }
+        }
+    }
+
+    if check.collect_tip_timestamps {
+        if check.head_unborn {
+            wtr.tip_committed = TipTimestamp::NotApplicable;
+        } else if let Some(ts) = check
+            .head_oid
+            .and_then(|oid| check.batch_tips.and_then(|map| map.get(oid)))
+            .copied()
+        {
+            wtr.tip_committed = TipTimestamp::Unix(ts);
+        } else {
+            wtr.tip_committed = TipTimestamp::Unknown;
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::TipTimestampCheck),
+            );
+        }
+    }
+
+    if opts.base_ref.is_some() {
+        if check.head_unborn {
+            wtr.vs_base = BaseComparison::NotApplicable;
+        } else {
+            match check.base_status {
+                BaseStoreStatus::NotRequested => {
+                    wtr.vs_base = BaseComparison::NotRequested;
+                }
+                BaseStoreStatus::NotPresent => {
+                    wtr.vs_base = BaseComparison::BaseNotPresent;
+                }
+                BaseStoreStatus::Failed => {
+                    wtr.vs_base = BaseComparison::Failed;
+                }
+                BaseStoreStatus::Resolved => {
+                    if let Some(oid) = check.base_oid {
+                        match compare_against_base(runner, wt_canon, oid, "HEAD") {
+                            Ok(ab) => wtr.vs_base = BaseComparison::Compared(ab),
+                            Err(_) => {
+                                wtr.vs_base = BaseComparison::Failed;
+                                wtr.findings.push(
+                                    Finding::simple(
+                                        EvidenceCode::GitCommandFailed,
+                                        Severity::Unknown,
+                                        Certainty::Unavailable,
+                                    )
+                                    .with_failure(FailureContext::BaseComparison),
+                                );
+                            }
+                        }
+                    } else {
+                        wtr.vs_base = BaseComparison::Failed;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn inspect_store_stashes(
+    runner: &GitRunner,
+    entry_dir: &Path,
+    worktrees: &[WorktreeReport],
+) -> Result<usize, GitError> {
+    let stash_wt: Option<&Path> = if !is_bare_repo_dir(entry_dir) {
+        Some(entry_dir)
+    } else {
+        worktrees
+            .iter()
+            .find(|wt| !wt.bare && !wt.stale)
+            .and_then(|wt| wt.canon_path.as_deref())
+    };
+
+    if let Some(dir) = stash_wt {
+        let out = runner.run_bytes(dir, &["stash", "list"])?;
+        return parse_stash_list(&out);
+    }
+
+    // Pure bare repository with no existing worktree: `git stash list` requires a worktree,
+    // so inspect `refs/stash` directly using read-only plumbing commands.
+    let ref_out = runner.run_bytes(
+        entry_dir,
+        &["for-each-ref", "--format=%(refname)", "refs/stash"],
+    )?;
+    if !parse_bare_stash_ref(&ref_out)? {
+        return Ok(0);
+    }
+    let cnt_out = runner.run_bytes(
+        entry_dir,
+        &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
+    )?;
+    parse_rev_list_count(&cnt_out)
+}
+
+fn audit_store(
+    runner: &GitRunner,
+    common_dir: &Path,
+    entry_dir: &Path,
+    canon_roots: &[PathBuf],
+    store_num: usize,
+    opts: &AuditOptions,
+    rebuildable: &BTreeSet<String>,
+) -> StoreReport {
+    let mut findings: Vec<Finding> = Vec::new();
+
+    let last_fetch_age_days = fs::metadata(common_dir.join("FETCH_HEAD"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .map(|d| d.as_secs() / 86_400);
+
+    // 1. Remotes and fetch refspecs
+    match runner
+        .run_bytes(entry_dir, &["remote"])
+        .and_then(|bytes| parse_remotes(&bytes))
+    {
+        Err(_) => findings.push(
+            Finding::simple(
+                EvidenceCode::GitCommandFailed,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            )
+            .with_failure(FailureContext::RemoteListCheck),
+        ),
+        Ok(remotes) if remotes.is_empty() => {
+            findings.push(Finding::simple(
+                EvidenceCode::MissingRemote,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            ));
+        }
+        Ok(remotes) => {
+            let mut has_fetch_spec = false;
+            let mut config_failed = false;
+            for rem in remotes {
+                let key = format!("remote.{rem}.fetch");
+                match runner.run_bytes(entry_dir, &["config", "--get-all", &key]) {
+                    Ok(bytes) => match parse_fetch_refspecs(&bytes) {
+                        Ok(specs) => {
+                            if !specs.is_empty() {
+                                has_fetch_spec = true;
+                            }
+                        }
+                        Err(_) => {
+                            config_failed = true;
+                        }
+                    },
+                    // `git config --get-all` exits 1 when the key is legitimately absent.
+                    Err(GitError::NonZero(Some(1))) => {}
+                    Err(_) => {
+                        config_failed = true;
+                    }
+                }
+            }
+            if config_failed {
+                findings.push(
+                    Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    )
+                    .with_failure(FailureContext::FetchRefspecCheck),
+                );
+            } else if !has_fetch_spec {
+                findings.push(Finding::simple(
+                    EvidenceCode::MissingFetchRefspec,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                ));
+            }
+        }
+    }
+
+    // Optional base ref resolution (runs no git commands when --base is absent).
+    let (base_status, base_oid) = match opts.base_ref.as_deref() {
+        None => (BaseStoreStatus::NotRequested, None),
+        Some(base_ref) => match resolve_base_commit(runner, entry_dir, base_ref) {
+            Ok(Some(oid)) => (BaseStoreStatus::Resolved, Some(oid)),
+            Ok(None) => (BaseStoreStatus::NotPresent, None),
+            Err(_) => {
+                findings.push(
+                    Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    )
+                    .with_failure(FailureContext::BaseComparison),
+                );
+                (BaseStoreStatus::Failed, None)
+            }
+        },
+    };
+
+    // 2. Enumerate worktrees (needed before stash check in case `entry_dir` is a bare hub).
+    let mut worktrees = Vec::new();
+    let mut wt_branch_refs: Vec<(Option<String>, bool)> = Vec::new();
+    let mut active_branch_to_wt: BTreeMap<String, String> = BTreeMap::new();
+    let mut worktree_list_failed = false;
+    let main_worktree_path: Option<PathBuf>;
+    match runner
+        .run_bytes(entry_dir, &["worktree", "list", "--porcelain", "-z"])
+        .and_then(|bytes| parse_worktree_porcelain_z(&bytes))
+    {
+        Err(_) => {
+            worktree_list_failed = true;
+            main_worktree_path = if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
+            {
+                common_dir.parent().map(canonical_path)
+            } else {
+                None
+            };
+            // Retain confirmed working-tree findings on the discovered non-bare entry even when
+            // full worktree enumeration fails.
+            if !is_bare_repo_dir(entry_dir) {
+                let wt_canon = canonical_path(entry_dir);
+                let wt_key_path = canonical_or_ancestor_path(entry_dir);
+                let outside = !is_within_any_root(&wt_canon, canon_roots);
+                let mut wtr = WorktreeReport {
+                    worktree_id: "wt-01".to_owned(),
+                    worktree_key: opts
+                        .identity_key
+                        .as_ref()
+                        .map(|k| k.worktree_key(common_dir, &wt_key_path)),
+                    path: (!opts.redact).then(|| wt_canon.to_string_lossy().into_owned()),
+                    outside_scan_root: outside,
+                    bare: false,
+                    detached: false,
+                    stale: false,
+                    reclaimable_cache_bytes: 0,
+                    live_process_count: 0,
+                    live_processes: Vec::new(),
+                    findings: Vec::new(),
+                    canon_path: Some(wt_canon.clone()),
+                    weight_incomplete: false,
+                    inspection: WorktreeInspection::Inspected,
+                    head: WorktreeHead::Unknown,
+                    outside_cached: OutsideCachedCount::Unknown,
+                    tip_committed: TipTimestamp::Unknown,
+                    vs_base: match base_status {
+                        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+                        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+                        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
+                            BaseComparison::Failed
+                        }
+                    },
+                };
+                // Run weight + status without assuming HEAD state when worktree list failed.
+                inspect_active_worktree(
+                    runner,
+                    &wt_canon,
+                    &ActiveWorktreeCheck {
+                        detached: false,
+                        head_unborn: true,
+                        head_oid: None,
+                        collect_tip_timestamps: false,
+                        batch_tips: None,
+                        base_status: BaseStoreStatus::NotRequested,
+                        base_oid: None,
+                    },
+                    &AuditOptions {
+                        base_ref: None,
+                        ..opts.clone()
+                    },
+                    rebuildable,
+                    &mut wtr,
+                );
+                worktrees.push(wtr);
+                wt_branch_refs.push((None, false));
+            }
+        }
+        Ok(mut wts) => {
+            main_worktree_path = wts
+                .first()
+                .filter(|wt| !wt.bare)
+                .map(|wt| canonical_path(&wt.path));
+            wts.sort_by(|a, b| a.path.cmp(&b.path));
+            let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
+            let batch_tips: Option<BTreeMap<String, i64>> = {
+                let unique_oids: BTreeSet<&str> = wts
+                    .iter()
+                    .zip(&wt_canons)
+                    .filter(|(wt, canon)| {
+                        !wt.bare && !wt.prunable && canon.exists() && !wt.head_unborn
+                    })
+                    .filter_map(|(wt, _)| wt.head_oid.as_deref())
+                    .collect();
+                if unique_oids.is_empty() {
+                    None
+                } else {
+                    let mut args: Vec<&str> = Vec::with_capacity(unique_oids.len() + 4);
+                    args.push("log");
+                    args.push("--no-walk");
+                    args.push("--format=%H%x09%ct");
+                    args.extend(unique_oids.iter().copied());
+                    args.push("--");
+                    runner
+                        .run_bytes(entry_dir, &args)
+                        .and_then(|bytes| parse_commit_timestamps(&bytes))
+                        .ok()
+                }
+            };
+
+            for (wt_idx, (wt, wt_canon)) in wts.into_iter().zip(wt_canons).enumerate() {
+                let wt_key_path = canonical_or_ancestor_path(&wt.path);
+                let outside = !is_within_any_root(&wt_canon, canon_roots);
+                let mut wtr = WorktreeReport {
+                    worktree_id: format!("wt-{:02}", wt_idx + 1),
+                    worktree_key: opts
+                        .identity_key
+                        .as_ref()
+                        .map(|k| k.worktree_key(common_dir, &wt_key_path)),
+                    path: (!opts.redact).then(|| wt_canon.to_string_lossy().into_owned()),
+                    outside_scan_root: outside,
+                    bare: wt.bare,
+                    detached: wt.detached,
+                    stale: false,
+                    reclaimable_cache_bytes: 0,
+                    live_process_count: 0,
+                    live_processes: Vec::new(),
+                    findings: Vec::new(),
+                    canon_path: Some(wt_canon.clone()),
+                    weight_incomplete: false,
+                    inspection: WorktreeInspection::Inspected,
+                    head: if wt.bare {
+                        WorktreeHead::NotApplicable
+                    } else if wt.detached {
+                        WorktreeHead::Detached
+                    } else if wt.head_unborn {
+                        WorktreeHead::Unborn
+                    } else {
+                        WorktreeHead::Unknown
+                    },
+                    outside_cached: OutsideCachedCount::NotApplicable,
+                    tip_committed: TipTimestamp::NotApplicable,
+                    vs_base: if opts.base_ref.is_some() {
+                        BaseComparison::NotApplicable
+                    } else {
+                        BaseComparison::NotRequested
+                    },
+                };
+
+                if wt.bare {
+                    wtr.inspection = WorktreeInspection::SkippedBare;
+                    worktrees.push(wtr);
+                    wt_branch_refs.push((None, false));
+                    continue;
+                }
+                if wt.prunable || !wt_canon.exists() {
+                    wtr.stale = true;
+                    wtr.head = WorktreeHead::NotApplicable;
+                    wtr.inspection = WorktreeInspection::SkippedStale;
+                    wtr.findings.push(Finding::simple(
+                        EvidenceCode::StaleWorktreeRegistration,
+                        Severity::Review,
+                        Certainty::Confirmed,
+                    ));
+                    worktrees.push(wtr);
+                    wt_branch_refs.push((None, false));
+                    continue;
+                }
+
+                if let Some(ref br_ref) = wt.branch {
+                    active_branch_to_wt
+                        .entry(br_ref.clone())
+                        .or_insert_with(|| wtr.worktree_id.clone());
+                }
+
+                inspect_active_worktree(
+                    runner,
+                    &wt_canon,
+                    &ActiveWorktreeCheck {
+                        detached: wt.detached,
+                        head_unborn: wt.head_unborn,
+                        head_oid: wt.head_oid.as_deref(),
+                        collect_tip_timestamps: true,
+                        batch_tips: batch_tips.as_ref(),
+                        base_status,
+                        base_oid: base_oid.as_deref(),
+                    },
+                    opts,
+                    rebuildable,
+                    &mut wtr,
+                );
+                worktrees.push(wtr);
+                wt_branch_refs.push((wt.branch, wt.head_unborn));
+            }
+        }
+    }
+
+    // 3. Shared stashes (counted once per store; never assert 0 on failure)
+    let stashes = match inspect_store_stashes(runner, entry_dir, &worktrees) {
+        Ok(0) => Some(0),
+        Ok(n) => {
+            findings.push(Finding::with_count(
+                EvidenceCode::SharedStashPresent,
+                Severity::Review,
+                Certainty::Confirmed,
+                n,
+            ));
+            Some(n)
+        }
+        Err(_) => {
+            findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::StashCheck),
+            );
+            None
+        }
+    };
+
+    // 4. Local branch enumeration and reachability against cached remotes
+    let mut branches: Vec<BranchOverview> = Vec::new();
+    let mut branch_list_failed = false;
+    let mut branch_lookup: BTreeMap<String, (BranchMeta, OutsideCachedCount)> = BTreeMap::new();
+    let branch_rows_res = runner
+        .run_bytes(
+            entry_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%09%(upstream:short)%09%(committerdate:unix)%00",
+                "refs/heads",
+            ],
+        )
+        .and_then(|bytes| parse_for_each_ref_branches_with_committer(&bytes));
+
+    match branch_rows_res {
+        Err(_) => {
+            branch_list_failed = true;
+            findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::BranchListCheck),
+            );
+        }
+        Ok(rows) if rows.is_empty() => {
+            findings.push(Finding::simple(
+                EvidenceCode::UnbornBranch,
+                Severity::Review,
+                Certainty::Confirmed,
+            ));
+        }
+        Ok(mut rows) => {
+            rows.sort_by(|a, b| a.full_ref.cmp(&b.full_ref));
+            for (br_idx, row) in rows.into_iter().enumerate() {
+                let short_name = row
+                    .full_ref
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&row.full_ref);
+                let branch_meta = BranchMeta {
+                    branch_id: format!("br-{:02}", br_idx + 1),
+                    branch_key: opts
+                        .identity_key
+                        .as_ref()
+                        .map(|k| k.branch_key(common_dir, &row.full_ref)),
+                    label: (!opts.redact).then(|| safe_branch_label(short_name)),
+                    worktree_id: active_branch_to_wt.get(&row.full_ref).cloned(),
+                };
+                if row.upstream.is_empty() {
+                    findings.push(
+                        Finding::simple(
+                            EvidenceCode::BranchMissingUpstream,
+                            Severity::Review,
+                            Certainty::Confirmed,
+                        )
+                        .with_branch(branch_meta.clone()),
+                    );
+                }
+                let outside_cached = match runner
+                    .run_bytes(
+                        entry_dir,
+                        &[
+                            "rev-list",
+                            "--count",
+                            &row.full_ref,
+                            "--not",
+                            "--remotes",
+                            "--",
+                        ],
+                    )
+                    .and_then(|bytes| parse_rev_list_count(&bytes))
+                {
+                    Err(_) => {
+                        findings.push(
+                            Finding::simple(
+                                EvidenceCode::GitCommandFailed,
+                                Severity::Unknown,
+                                Certainty::Unavailable,
+                            )
+                            .with_failure(FailureContext::BranchCommitCheck)
+                            .with_branch(branch_meta.clone()),
+                        );
+                        OutsideCachedCount::Unknown
+                    }
+                    Ok(n) if n > 0 => {
+                        findings.push(
+                            Finding::with_commits(
+                                EvidenceCode::BranchOutsideCachedRefs,
+                                Severity::Review,
+                                Certainty::UncertainMayBeSquashMergedOrStaleFetch,
+                                n,
+                            )
+                            .with_branch(branch_meta.clone()),
+                        );
+                        OutsideCachedCount::Count(n)
+                    }
+                    Ok(_) => OutsideCachedCount::Count(0),
+                };
+
+                let tip_committed = row
+                    .committer_unix
+                    .map(TipTimestamp::Unix)
+                    .unwrap_or(TipTimestamp::Unknown);
+
+                let vs_base = match base_status {
+                    BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+                    BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+                    BaseStoreStatus::Failed => BaseComparison::Failed,
+                    BaseStoreStatus::Resolved => {
+                        if let Some(ref oid) = base_oid {
+                            match compare_against_base(runner, entry_dir, oid, &row.full_ref) {
+                                Ok(ab) => BaseComparison::Compared(ab),
+                                Err(_) => {
+                                    findings.push(
+                                        Finding::simple(
+                                            EvidenceCode::GitCommandFailed,
+                                            Severity::Unknown,
+                                            Certainty::Unavailable,
+                                        )
+                                        .with_failure(FailureContext::BaseComparison)
+                                        .with_branch(branch_meta.clone()),
+                                    );
+                                    BaseComparison::Failed
+                                }
+                            }
+                        } else {
+                            BaseComparison::Failed
+                        }
+                    }
+                };
+
+                branch_lookup.insert(row.full_ref.clone(), (branch_meta.clone(), outside_cached));
+                branches.push(BranchOverview {
+                    meta: branch_meta,
+                    has_upstream: !row.upstream.is_empty(),
+                    worktree_list_unknown: worktree_list_failed,
+                    outside_cached,
+                    tip_committed,
+                    vs_base,
+                });
+            }
+        }
+    }
+
+    // Populate branch HEAD metadata and outside-cached count for active non-detached worktrees.
+    if !worktree_list_failed {
+        for (wtr, (wt_br_ref, head_unborn)) in worktrees.iter_mut().zip(wt_branch_refs) {
+            if wtr.bare || wtr.stale || wtr.detached {
+                continue;
+            }
+            if head_unborn {
+                wtr.head = WorktreeHead::Unborn;
+                wtr.outside_cached = OutsideCachedCount::NotApplicable;
+            } else if branch_list_failed {
+                wtr.head = WorktreeHead::Unknown;
+                wtr.outside_cached = OutsideCachedCount::Unknown;
+            } else if let Some(ref br_ref) = wt_br_ref {
+                if let Some((meta, outside)) = branch_lookup.get(br_ref) {
+                    wtr.head = WorktreeHead::Branch(meta.clone());
+                    wtr.outside_cached = *outside;
+                } else {
+                    wtr.head = WorktreeHead::Unknown;
+                    wtr.outside_cached = OutsideCachedCount::Unknown;
+                }
+            } else {
+                wtr.head = WorktreeHead::Unknown;
+                wtr.outside_cached = OutsideCachedCount::Unknown;
+            }
+        }
+    }
+
+    if worktree_list_failed {
+        findings.push(
+            Finding::simple(
+                EvidenceCode::GitCommandFailed,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            )
+            .with_failure(FailureContext::WorktreeListCheck),
+        );
+    }
+
+    let mut store = StoreReport {
+        store_id: format!("store-{store_num:02}"),
+        store_key: opts.identity_key.as_ref().map(|k| k.store_key(common_dir)),
+        path: (!opts.redact).then(|| common_dir.to_string_lossy().into_owned()),
+        status: Severity::Ok,
+        last_fetch_age_days,
+        stashes,
+        worktrees,
+        findings,
+        branches,
+        branch_list_failed,
+        worktree_list_failed,
+        base_status,
+        main_worktree_path,
+    };
+    store.status = compute_store_status(&store);
+    store
+}
+
+fn compute_store_status(st: &StoreReport) -> Severity {
+    let mut best = Severity::Ok;
+    for f in &st.findings {
+        if f.severity < best {
+            best = f.severity;
+        }
+    }
+    for wt in &st.worktrees {
+        for f in &wt.findings {
+            if f.severity < best {
+                best = f.severity;
+            }
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{safe_branch_label, validate_base_ref};
+
+    #[test]
+    fn validate_base_ref_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_base_ref("origin/main").unwrap(), "origin/main");
+        assert_eq!(validate_base_ref("main").unwrap(), "main");
+        assert_eq!(
+            validate_base_ref("refs/remotes/origin/release/v1.0").unwrap(),
+            "refs/remotes/origin/release/v1.0"
+        );
+        assert_eq!(validate_base_ref(&"a".repeat(255)).unwrap().len(), 255);
+
+        assert!(validate_base_ref("").is_err());
+        assert!(validate_base_ref("-main").is_err());
+        assert!(validate_base_ref("--verify").is_err());
+        assert!(validate_base_ref("origin main").is_err());
+        assert!(validate_base_ref("origin\tmain").is_err());
+        assert!(validate_base_ref("origin\nmain").is_err());
+        assert!(validate_base_ref("origin\x1bmain").is_err());
+        assert!(validate_base_ref("origin\u{202e}main").is_err());
+        assert!(validate_base_ref("origin\u{200b}main").is_err());
+        assert!(validate_base_ref("origin\u{feff}main").is_err());
+        assert!(validate_base_ref(&"a".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn safe_branch_label_preserves_normal_and_sanitizes_unsafe_chars() {
+        assert_eq!(safe_branch_label("main"), "main");
+        assert_eq!(safe_branch_label("feat/retry-queue"), "feat/retry-queue");
+        assert_eq!(safe_branch_label("release/v1.0_rc1"), "release/v1.0_rc1");
+
+        // Escape control, whitespace, BiDi overrides, and zero-width format characters.
+        let unsafe_name = "feat/\x1b[31mred\r\n\t\u{202e}spoof\u{200b}\u{feff}";
+        let sanitized = safe_branch_label(unsafe_name);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\t'));
+        assert!(!sanitized.contains('\u{202e}'));
+        assert!(!sanitized.contains('\u{200b}'));
+        assert!(!sanitized.contains('\u{feff}'));
+        assert!(sanitized.starts_with("feat/"));
+
+        // Bound overly long labels safely on UTF-8 boundaries.
+        let long = "é".repeat(150);
+        let bounded = safe_branch_label(&long);
+        assert!(bounded.ends_with("..."));
+        assert_eq!(bounded.chars().count(), 123);
+    }
+}

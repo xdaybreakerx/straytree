@@ -1,0 +1,140 @@
+# Straytree JSON Contract (`schema_version: "0.3"`)
+
+Pre-release: 0.3 is the only schema. Earlier 0.1/0.2 outputs were development versions and are not supported.
+
+Every field below was verified against the Straytree Rust release binary (`target/release/straytree`) run on synthetic temporary repositories and cross-checked against `src/model.rs`, `bench/gate_b.py`, and `bench/gate_c.py`.
+
+## Compatibility & validation rules
+
+1. **Refuse unknown `schema_version`:** accept only `"0.3"`. If `schema_version` is missing or any other value, abort and report an incompatible schema rather than guessing field meanings.
+2. **Require read-only mode:** assert `mode == "read_only_local"`.
+3. **Distinguish invocation errors from `unknown` scans:** exit `64` is a usage error (unknown or invalid flag, removed flags such as `--schema` or `--overview`) and `78` is a configuration or identity key error. Both leave stdout empty and end stderr with a no-scan line. Exit `0`/`1`/`2` always comes with a JSON report. If exit `2` arrives with empty or invalid stdout (older builds used `2` for usage errors), treat the run as failed. Never treat empty output as clean.
+4. **Match exit status:** require process exit code `∈ {0, 1, 2}` and `process_exit == report.exit_code`.
+5. **Check redaction mode:** verify `redacted` matches intent (`false` for local orchestrator path-joining; `true` when consuming or emitting a redacted handoff).
+6. **Validate scopes & findings:** read findings from all three scopes:
+   - `scan`: `report.unscoped_errors`
+   - `store`: `store.findings` (for each store in `report.stores`)
+   - `worktree`: `worktree.findings` (for each worktree in `store.worktrees`)
+   Every finding's `severity` must be in `{"ok", "review", "unknown"}`. Require `exit_code == (2 if any unknown else 1 if any review else 0)`.
+7. **Validate `collectors`:** require it, with:
+   - `collectors.git ∈ {"completed", "incomplete"}`
+   - `collectors.weight ∈ {"completed", "incomplete", "not_requested"}`
+   - `collectors.processes ∈ {"completed", "incomplete", "not_requested"}`
+   - `collectors.base ∈ {"completed", "incomplete", "not_requested"}`
+   - If any collector is `"incomplete"`, require `exit_code == 2`.
+
+## Top-level object (`Report`)
+
+| Field | Type | Always present | Notes |
+| :--- | :--- | :---: | :--- |
+| `schema_version` | string | yes | `"0.3"` |
+| `generator` | object | yes | `{name: "straytree", version}` |
+| `scan_scope` | object | yes | `{root_count, roots?, root_keys?, config_digest?, digest_kind?}`; see Snapshot identity |
+| `identity` | object | no | `{algorithm, key_check}`, only with `--identity-key` |
+| `mode` | string | yes | Always `"read_only_local"` |
+| `redacted` | bool | yes | `true` when invoked with `--redact`, else `false` |
+| `exit_code` | int | yes | `0` (`ok`), `1` (`review`), or `2` (`unknown`); matches process exit code |
+| `collectors` | object | yes | `{ git, weight, processes, base }` |
+| `base` | object | no | Comparison summary when `--base` is requested |
+| `summary` | object | yes | Aggregate counters across the scan |
+| `stores` | array | yes | Deduplicated Git stores (`StoreReport[]`), deterministically sorted by canonical path |
+| `unscoped_errors` | array | yes | Scan-level `Finding[]` not tied to a store (e.g., unreadable `chmod 000` dir) |
+
+## `summary` object (`Summary`)
+
+| Field | Type | Notes |
+| :--- | :--- | :--- |
+| `ok` | int | Count of **stores** with `status == "ok"` |
+| `review` | int | Count of **stores** with `status == "review"`. **Can be `0` while `review` findings exist inside `unknown` stores.** |
+| `unknown` | int | Count of **stores** with `status == "unknown"` |
+| `stores_scanned` | int | Total deduplicated stores (`ok + review + unknown`) |
+| `worktrees_scanned` | int | Total registered worktree entries across all stores |
+| `worktrees_outside_root` | int | Registered worktrees whose canonical path lies outside the scan root(s) |
+| `reclaimable_cache_bytes` | int | Sum of known rebuildable cache bytes; **`0` placeholder when `collectors.weight == "not_requested"`** |
+| `live_processes` | int | Total matched live processes; **`0` placeholder when `collectors.processes == "not_requested"`** |
+| `unscoped_errors` | int | Count of items in top-level `unscoped_errors` |
+
+## `stores[]` item (`StoreReport`)
+
+| Field | Type | Always present | Notes |
+| :--- | :--- | :---: | :--- |
+| `store_id` | string | yes | Positional opaque ID (`store-01`, `store-02`, ...); can shift when discovery changes |
+| `path` | string | unredacted only | Canonical Git common dir (e.g., `.../.git` or `.../repo.git`); **omitted when `redacted: true`** |
+| `status` | string | yes | `"ok"`, `"review"`, or `"unknown"` (`unknown` outranks `review`) |
+| `last_fetch_age_days` | int \| null | yes | Whole days since `<common_dir>/FETCH_HEAD` mtime, or `null` if `FETCH_HEAD` does not exist |
+| `stashes` | int \| null | yes | Count of `refs/stash` entries (counted once per store); `null` if stash inspection failed (`git_command_failed`) |
+| `worktrees` | array | yes | `WorktreeReport[]`, deterministically sorted |
+| `findings` | array | yes | Store-scoped `Finding[]` (stashes, branches, remotes, fetch refspecs, store-level failures) |
+
+## `worktrees[]` item (`WorktreeReport`)
+
+| Field | Type | Always present | Notes |
+| :--- | :--- | :---: | :--- |
+| `worktree_id` | string | yes | Positional opaque ID within its store (`wt-01`, `wt-02`, ...) |
+| `path` | string | unredacted only | Canonical worktree path; **omitted when `redacted: true`**. Canonicalize orchestrator paths before joining. |
+| `outside_scan_root` | bool | yes | `true` if the registered worktree sits outside every scanned root |
+| `bare` | bool | when `true` | Omitted when `false` |
+| `detached` | bool | when `true` | Omitted when `false` |
+| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable` |
+| `reclaimable_cache_bytes` | int | yes | Rebuildable cache bytes in this worktree; `0` when `--weight` was not requested |
+| `live_process_count` | int | yes | Matched processes with `cwd` inside this worktree; `0` when `--processes` was not requested |
+| `live_processes` | array | when non-empty | `ProcessInfo[]`: `{ pid: int, command: string, ports?: int[] }` (`ports` omitted when empty; CLI args are never emitted) |
+| `findings` | array | yes | Worktree-scoped `Finding[]` |
+
+## `findings[]` item (`Finding`)
+
+| Field | Type | Always present | Notes |
+| :--- | :--- | :---: | :--- |
+| `code` | string | yes | Closed set of 16 snake_case `EvidenceCode` values (table below) |
+| `severity` | string | yes | `"ok"`, `"review"`, or `"unknown"` |
+| `certainty` | string | yes | `"confirmed"`, `"local_cache_only"`, `"uncertain_may_be_squash_merged_or_stale_fetch"`, `"heuristic"`, or `"unavailable"` |
+| `count` | int | optional | Item count (e.g., dirty entries, stashes, ignored files, live processes); omitted when not applicable |
+| `commit_count` | int | optional | Commit count (e.g., commits outside cached remotes); omitted when not applicable |
+| `next_check` | string | optional | Strictly read-only, generic inspection command; never embeds paths, branch names, or deletion steps; omitted when `null` |
+
+### Closed set of `EvidenceCode` values (16)
+
+| `code` | Typical scope | `severity` | `certainty` | `next_check` |
+| :--- | :--- | :--- | :--- | :--- |
+| `dirty_worktree` | worktree | `review` | `confirmed` | `git status --short` |
+| `detached_tip_outside_cached_refs` | worktree | `review` | `local_cache_only` | `git log --oneline -5 HEAD --not --remotes` |
+| `detached_head_clean_on_cached_ref` | worktree | `ok` | `local_cache_only` | *(omitted)* |
+| `branch_outside_cached_refs` | store | `review` | `uncertain_may_be_squash_merged_or_stale_fetch` | `git log --oneline --branches --not --remotes` |
+| `branch_missing_upstream` | store | `review` | `confirmed` | `git branch -vv` |
+| `unborn_branch` | worktree / store | `review` | `confirmed` | `git status` |
+| `stale_worktree_registration` | worktree | `review` | `confirmed` | `git worktree list --verbose` |
+| `shared_stash_present` | store | `review` | `confirmed` | `git stash list` |
+| `ignored_possible_local_config` | worktree | `review` | `heuristic` | `git status --ignored --short` |
+| `ignored_unclassified_present` | worktree | `ok` | `heuristic` | *(omitted)* |
+| `live_process_in_worktree` | worktree | `review` | `confirmed` | `lsof -a -d cwd` |
+| `missing_remote` | store | `unknown` | `unavailable` | `git remote -v` |
+| `missing_fetch_refspec` | store | `unknown` | `unavailable` | `git config --get-regexp '^remote\..*\.fetch$'` |
+| `inaccessible_path` | scan / store / worktree | `unknown` | `unavailable` | `ls -ld <path>` |
+| `git_command_failed` | store / worktree | `unknown` | `unavailable` | *(omitted)* |
+| `process_inspection_unavailable` | scan / store / worktree | `unknown` | `unavailable` | *(omitted)* |
+
+## Snapshot identity (`--identity-key FILE`)
+
+`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. Positional IDs do not. Compare keyed reports only when their keys and coverage match. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
+
+## Redaction
+
+- **Under `--redact`:** `store.path` and `worktree.path` are omitted; raw remote URLs, commit subjects, raw stderr, process CLI arguments, and file contents are never emitted. Executable basenames (`command`), counts, byte sizes, `outside_scan_root`, `last_fetch_age_days`, `code`, `severity`, `certainty`, and generic `next_check` strings are retained.
+## Branch, dirty, failure, tip and base fields
+
+`bench/gate_b4.py` checks these against the real CLI.
+
+| Location | Key | Meaning |
+| :--- | :--- | :--- |
+| top level | `base` | Present with `--base`: `{label?, present_in_stores, absent_in_stores}`. `label` is omitted under `--redact` |
+| `stores[]` | `branches[]` | One per local branch in `br-NN` order: `{branch_id, label?, worktree_id?, has_upstream, outside_cached_count, tip_committed_unix, vs_base?}` |
+| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}` |
+| `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given |
+| `findings[]` | `branch` | `{branch_id, label?, worktree_id?}` on branch-scoped findings. Join to `store.branches[]` by `branch_id` |
+| `findings[]` | `dirty_breakdown` | `{total, tracked, staged, unstaged, staged_and_unstaged, conflicts, untracked, untracked_dirs}`; `total == count` |
+| `findings[]` | `failure_context` | Stable snake_case reason on every `git_command_failed`, such as `stash_check`, `fetch_refspec_check`, `base_comparison` or `tip_timestamp_check` |
+
+- `vs_base` is `{status: compared|base_not_present|failed, ahead?, behind?, contained?}`. `contained` uses cached refs only, and `false` may still mean squash-merged or a stale fetch. `base_not_present` is informational. `failed` comes with a `git_command_failed` finding and exit 2.
+- `null` (`outside_cached_count`, `tip_committed_unix`) means the value could not be established, and a matching `git_command_failed` exists. Never read `null` as zero.
+- `label` values are sanitized branch names, present only in unredacted output. `branch_id`, `worktree_id` and `store_id` are positional within one scan; don't compare them across scans.
+- Redaction keeps IDs, counts, booleans, statuses and timestamps. Treat timestamps as low-risk metadata, not as anonymous.

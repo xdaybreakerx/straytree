@@ -186,11 +186,16 @@ fn assert_schema_0_3_no_internal_metadata(v: &Value) {
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Human Report Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Human Report Fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        // Fixed old tips keep relative ages stable across worker-count comparisons.
+        .env("GIT_COMMITTER_DATE", "1577836800 +0000")
+        .env("GIT_AUTHOR_DATE", "1577836800 +0000")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")

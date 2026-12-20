@@ -26,6 +26,8 @@ fn run_cli(args: &[&str]) -> Output {
 fn git_setup_at(dir: &Path, args: &[&str], committer_unix: Option<i64>) {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Gate B6 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")

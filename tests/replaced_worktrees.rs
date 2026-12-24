@@ -19,6 +19,7 @@ const UNPUSHED: &str = "detached_tip_outside_cached_refs";
 const STALE: &str = "stale_worktree_registration";
 const LEAD: &str = "another checkout now sits in this folder";
 const EMPTIED: &str = "this folder is no longer a checkout";
+const ELSEWHERE: &str = "this registration points to another repository's checkout";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -663,9 +664,14 @@ fn assert_replaced_alone(report: &Report, path: &Path, lead: &str) {
     assert!(old.get("replaced_by").is_none(), "{old}");
     assert_holds_unpushed_commit(&old);
     let [short, verbose] = both_views(report);
-    let phrase = format!(
-        "{lead}; the old one had 1 commit not on any remote (detached, stale registration)"
-    );
+    // What sat in the folder before is not known where another repository is there.
+    let held = if lead == ELSEWHERE {
+        "it records"
+    } else {
+        "the old one had"
+    };
+    let phrase =
+        format!("{lead}; {held} 1 commit not on any remote (detached, stale registration)");
     assert!(short.contains(&phrase), "{short}");
     assert!(verbose.contains(&phrase), "{verbose}");
     assert!(!short.contains("folder missing"), "{short}");
@@ -684,7 +690,7 @@ fn a_clone_in_the_folder_is_audited_and_the_commit_reported() {
     fs::write(b.join("draft.txt"), "draft\n").unwrap();
 
     let report = fx.scan();
-    assert_replaced_alone(&report, &b, LEAD);
+    assert_replaced_alone(&report, &b, ELSEWHERE);
     let clone = store_of(&report, "b");
     assert_eq!(
         clone["worktrees"][0]["findings"][0]["code"],
@@ -735,7 +741,7 @@ fn another_repositorys_checkout_in_the_folder_is_not_read_as_the_old_one() {
         let report = fx.scan();
         let old = only_entry(&report, &b);
         assert_eq!(old["stale"], true, "{name}: {old}");
-        assert_replaced_alone(&report, &b, LEAD);
+        assert_replaced_alone(&report, &b, ELSEWHERE);
     }
 }
 
@@ -759,7 +765,7 @@ fn a_clone_outside_the_scanned_folders_is_still_audited() {
         })
     };
     let report = one(1);
-    assert_replaced_alone(&report, &outside, LEAD);
+    assert_replaced_alone(&report, &outside, ELSEWHERE);
     assert_eq!(report.summary.stores_scanned, 2);
     assert!(
         serde_json::to_string(&report)
@@ -843,6 +849,7 @@ fn an_odd_git_entry_is_a_failed_check_not_a_replacement() {
         assert!(codes(&entry).contains(&UNPUSHED), "{name}: {entry}");
         let [short, _] = both_views(&report);
         assert!(!short.contains(LEAD), "{name}: {short}");
+        assert!(!short.contains(ELSEWHERE), "{name}: {short}");
         assert!(!short.contains(EMPTIED), "{name}: {short}");
     }
 }
@@ -947,4 +954,180 @@ fn ordinary_layouts_are_not_replacements() {
         assert!(!short.contains(LEAD), "{short}");
         assert!(!short.contains(EMPTIED), "{short}");
     }
+}
+
+/// Git resolves a `.git` that is a symlink to a pointer file as usual.
+#[test]
+fn a_symlinked_git_file_is_not_a_replacement() {
+    for unpushed in [false, true] {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", true);
+        if unpushed {
+            commit(&b, "only-in-b.txt");
+        }
+        fs::rename(b.join(".git"), fx.ws.join("pointer")).unwrap();
+        std::os::unix::fs::symlink("../pointer", b.join(".git")).unwrap();
+
+        let report = fx.scan();
+        assert_eq!(report.exit_code, i32::from(unpushed));
+        let entry = only_entry(&report, &b);
+        assert!(entry.get("stale").is_none(), "{entry}");
+        assert_eq!(unpushed_findings(&report), usize::from(unpushed));
+        let [short, _] = both_views(&report);
+        assert!(!short.contains(LEAD), "{short}");
+    }
+}
+
+#[test]
+fn a_repository_git_refuses_is_a_failed_check_not_a_replacement() {
+    type Put = fn(&Fixture, &Path);
+    let clone: Put = |fx, b| {
+        let origin = fx.root.join("origin.git");
+        git(&fx.ws, &["clone", origin.to_str().unwrap(), "b"]);
+        fs::write(b.join(".git/HEAD"), "").unwrap();
+    };
+    let apart: Put = |fx, b| {
+        let store = fx.root.join("apart.git");
+        git(
+            &fx.root,
+            &[
+                "init",
+                "--separate-git-dir",
+                store.to_str().unwrap(),
+                b.to_str().unwrap(),
+            ],
+        );
+        fs::write(store.join("HEAD"), "").unwrap();
+    };
+    // Another worktree of this repository, whose registration Git refuses.
+    let sibling: Put = |fx, b| {
+        let a = fx.add_worktree("a", true);
+        fs::create_dir(b).unwrap();
+        fs::copy(a.join(".git"), b.join(".git")).unwrap();
+        fs::write(fx.app.join(".git/worktrees/a/HEAD"), "").unwrap();
+    };
+    for (name, put) in [("clone", clone), ("apart", apart), ("sibling", sibling)] {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", true);
+        commit(&b, "only-in-b.txt");
+        fs::remove_dir_all(&b).unwrap();
+        put(&fx, &b);
+
+        let report = fx.scan();
+        assert_eq!(report.exit_code, 2, "{name}");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("replaced_by"), "{name}: {json}");
+        assert!(json.contains("common_dir_check"), "{name}: {json}");
+        let [short, verbose] = both_views(&report);
+        for out in [&short, &verbose] {
+            for claim in [LEAD, ELSEWHERE, EMPTIED] {
+                assert!(!out.contains(claim), "{name}: {out}");
+            }
+        }
+        // The registration still records its commit.
+        let store = store_of(&report, "app");
+        let entry = store["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|wt| wt["path"].as_str() == b.to_str())
+            .unwrap();
+        assert!(entry.get("stale").is_none(), "{name}: {entry}");
+        assert!(codes(entry).contains(&UNPUSHED), "{name}: {entry}");
+    }
+}
+
+/// A copied repository lists folders that hold the original's checkouts, and never held its own.
+#[test]
+fn a_copied_repository_claims_no_history_for_the_original_folders() {
+    let fx = Fixture::new();
+    let feature = fx.add_worktree("feature", true);
+    commit(&feature, "work.txt");
+    let backup = fx.root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let status = Command::new("cp")
+        .arg("-R")
+        .args([&fx.app, &backup.join("app")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let report = audit_roots(std::slice::from_ref(&backup), &AuditOptions::default());
+    let [short, verbose] = both_views(&report);
+    let phrase = format!("{ELSEWHERE}; it records 1 commit not on any remote");
+    for out in [&short, &verbose] {
+        assert!(out.contains(&phrase), "{out}");
+        assert!(!out.contains(LEAD), "{out}");
+        assert!(!out.contains("the old one"), "{out}");
+    }
+}
+
+/// Past a broken `.git` folder, Git goes on to the checkout around it and answers for that.
+#[test]
+fn an_unconfirmed_folder_reports_nothing_read_from_a_parent_checkout() {
+    let fx = Fixture::new();
+    let b = fx.app.join("b");
+    git(
+        &fx.app,
+        &["worktree", "add", "--detach", b.to_str().unwrap()],
+    );
+    commit(&b, "only-in-b.txt");
+    fs::remove_dir_all(&b).unwrap();
+    let origin = fx.root.join("origin.git");
+    git(&fx.app, &["clone", origin.to_str().unwrap(), "b"]);
+    fs::write(b.join(".git/HEAD"), "").unwrap();
+    fs::write(fx.app.join("draft.txt"), "the parent's own\n").unwrap();
+
+    for base_ref in [None, Some("main".to_owned())] {
+        let with_base = base_ref.is_some();
+        let report = fx.scan_with(AuditOptions {
+            base_ref,
+            ..AuditOptions::default()
+        });
+        assert_eq!(report.exit_code, 2);
+        let entry = only_entry(&report, &b);
+        assert!(entry.get("stale").is_none(), "{entry}");
+        assert_eq!(entry["detached"], true, "{entry}");
+        assert_eq!(codes(&entry), ["git_command_failed", UNPUSHED], "{entry}");
+        assert_eq!(entry["findings"][0]["failure_context"], "status_check");
+        assert_eq!(entry["findings"][1]["commit_count"], 1, "{entry}");
+        for finding in entry["findings"].as_array().unwrap() {
+            assert!(finding.get("next_check").is_none(), "{entry}");
+        }
+        if with_base {
+            let expected = serde_json::json!(
+                {"status": "compared", "ahead": 1, "behind": 0, "contained": false}
+            );
+            assert_eq!(entry["vs_base"], expected, "{entry}");
+        }
+
+        let id = entry["worktree_id"].as_str().unwrap();
+        let [short, verbose] = both_views(&report);
+        for out in [&short, &verbose] {
+            assert!(out.contains("changed files not checked"), "{out}");
+            assert!(!out.contains("git status failed"), "{out}");
+        }
+        assert!(!verbose.contains(&format!("next [in {id}")), "{verbose}");
+    }
+}
+
+/// A linked `.git` that Git cannot open lets it go on to the parent in the same way.
+#[test]
+fn a_broken_link_to_its_own_registration_is_not_a_confirmed_folder() {
+    let fx = Fixture::new();
+    let b = fx.app.join("b");
+    git(
+        &fx.app,
+        &["worktree", "add", "--detach", b.to_str().unwrap()],
+    );
+    let registration = fx.app.join(".git/worktrees/b");
+    fs::remove_file(b.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&registration, b.join(".git")).unwrap();
+    fs::remove_file(registration.join("commondir")).unwrap();
+    fs::write(fx.app.join("draft.txt"), "the parent's own\n").unwrap();
+
+    let report = fx.scan();
+    assert_eq!(report.exit_code, 2);
+    let entry = only_entry(&report, &b);
+    assert!(!codes(&entry).contains(&"dirty_worktree"), "{entry}");
 }

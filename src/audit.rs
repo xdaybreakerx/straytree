@@ -403,12 +403,14 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
     if recorded.as_os_str().len() > MAX_RECORDED_PATH {
         return Err(ErrorKind::InvalidData.into());
     }
-    let recorded = resolve_forgiving(&git_dir, &recorded);
+    // Drop the `.git` before resolving: it may be a symlink, and the question is which
+    // folder it is in, not where it points.
     let folder = match recorded.parent() {
         Some(parent) if recorded.ends_with(".git") => parent,
         _ => &recorded,
     };
-    Ok(Some(canonical_or_ancestor_path(folder)))
+    let folder = resolve_forgiving(&git_dir, folder);
+    Ok(Some(canonical_or_ancestor_path(&folder)))
 }
 
 /// The registered folder `dir` is a checkout of, when that is some other folder.
@@ -427,15 +429,36 @@ enum Occupant {
     NotACheckout,
 }
 
-/// Whether `dir` has the shape of a repository's Git directory or a linked worktree's.
-fn is_git_dir(dir: &Path) -> bool {
-    is_bare_repo_dir(dir) || dir.join("HEAD").is_file() && dir.join("commondir").is_file()
+/// The Git directory that `dir/.git` is or points to, resolved on disk. Anything that names
+/// none, or cannot be read, is an error.
+fn named_git_dir(dir: &Path) -> io::Result<PathBuf> {
+    let dot_git = dir.join(".git");
+    let target = if fs::metadata(&dot_git)?.is_dir() {
+        dot_git
+    } else {
+        let bytes = read_pointer_file(&dot_git)?;
+        let path = bytes.as_deref().and_then(gitdir_line);
+        dir.join(path.ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?)
+    };
+    fs::canonicalize(target)
+}
+
+/// Whether Git opens what `dir/.git` names, rather than refusing it or answering for a
+/// repository further up.
+fn git_opens(runner: &GitRunner, dir: &Path) -> bool {
+    let opened = runner
+        .run_bytes(dir, &["rev-parse", "--path-format=absolute", "--git-dir"])
+        .and_then(|out| parse_absolute_dir(&out));
+    matches!(
+        (opened, named_git_dir(dir)),
+        (Ok(opened), Ok(named)) if is_same_dir(&opened, &named)
+    )
 }
 
 /// What the existing folder `dir`, listed by a linked registration of this store, holds.
 ///
-/// A replacement is only reported on proof: there is no `.git`, or it leads to a Git
-/// directory that is not this registration's. Anything unreadable or odd is an error.
+/// Anything unreadable or odd is an error. A checkout reported here still has to be one
+/// that Git opens.
 fn folder_occupant(dir: &Path, common_dir: &Path) -> io::Result<Occupant> {
     if let Some(registered) = claimed_registration(dir, common_dir)? {
         return Ok(if is_same_dir(&registered, dir) {
@@ -444,28 +467,20 @@ fn folder_occupant(dir: &Path, common_dir: &Path) -> io::Result<Occupant> {
             Occupant::SameStore
         });
     }
-    let odd = || io::Error::from(ErrorKind::InvalidData);
-    let dot_git = dir.join(".git");
-    if if_present(fs::symlink_metadata(&dot_git))?.is_none() {
+    if if_present(fs::symlink_metadata(dir.join(".git")))?.is_none() {
         return Ok(Occupant::NotACheckout);
     }
-    let target = if fs::metadata(&dot_git)?.is_dir() {
-        dot_git
-    } else {
-        let bytes = read_pointer_file(&dot_git)?;
-        dir.join(bytes.as_deref().and_then(gitdir_line).ok_or_else(odd)?)
-    };
     // A dangling pointer is what a moved repository leaves behind, so it proves nothing.
-    let git_dir = fs::canonicalize(target)?;
+    let git_dir = named_git_dir(dir)?;
     if is_same_dir(&git_dir, common_dir) {
         return Ok(Occupant::SameStore);
     }
     // A registration of this store that names no folder says nothing either way.
-    let unnamed = git_dir
+    if git_dir
         .parent()
-        .is_some_and(|parent| is_same_dir(parent, &common_dir.join("worktrees")));
-    if unnamed || !is_git_dir(&git_dir) {
-        return Err(odd());
+        .is_some_and(|parent| is_same_dir(parent, &common_dir.join("worktrees")))
+    {
+        return Err(ErrorKind::InvalidData.into());
     }
     Ok(Occupant::OtherStore)
 }
@@ -869,7 +884,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         let newcomers: Vec<PathBuf> = stores
             .iter()
             .flat_map(|st| &st.worktrees)
-            .filter(|wt| wt.replaced == Some(Replacement::Checkout) && wt.replaced_by.is_none())
+            .filter(|wt| wt.replaced == Some(Replacement::OtherRepository))
             .filter_map(|wt| wt.canon_path.clone())
             .filter(|dir| !discovered_set.contains(dir) && has_git_entry(dir))
             .collect();
@@ -1062,8 +1077,8 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     }
 }
 
-/// Counts the commits of a detached `rev` that are on no cached remote ref. A `stale` entry
-/// has no checkout to call clean, or to run `next_check` in.
+/// Counts the commits of a detached `rev` that are on no cached remote ref. Without a
+/// confirmed folder there is no checkout to call clean, or to run `next_check` in.
 fn check_detached_commits(runner: &GitRunner, dir: &Path, rev: &str, wtr: &mut WorktreeReport) {
     match runner
         .run_bytes(
@@ -1091,14 +1106,14 @@ fn check_detached_commits(runner: &GitRunner, dir: &Path, rev: &str, wtr: &mut W
                 Certainty::LocalCacheOnly,
                 n,
             );
-            if wtr.stale {
+            if !wtr.folder_confirmed() {
                 finding.next_check = None;
             }
             wtr.findings.push(finding);
         }
         Ok(_) => {
             wtr.outside_cached = OutsideCachedCount::Count(0);
-            if !wtr.stale {
+            if wtr.folder_confirmed() {
                 wtr.findings.push(Finding::simple(
                     EvidenceCode::DetachedHeadCleanOnCachedRef,
                     Severity::Ok,
@@ -1113,9 +1128,10 @@ struct ActiveWorktreeCheck<'a> {
     detached: bool,
     head_unborn: bool,
     head_oid: Option<&'a str>,
-    /// Where to count a detached commit when the folder's `.git` could not be checked, so
-    /// that its `HEAD` may not be the registration's.
-    recorded_commit: Option<(&'a Path, &'a str)>,
+    /// Set when the folder is not confirmed as this registration's checkout. Git may then
+    /// answer there for a parent checkout, so it is run here, in the store, on the recorded
+    /// commit and never in the folder.
+    unconfirmed_store: Option<&'a Path>,
     collect_tip_timestamps: bool,
     batch_tips: Option<&'a BTreeMap<String, i64>>,
     base_status: BaseStoreStatus,
@@ -1124,27 +1140,14 @@ struct ActiveWorktreeCheck<'a> {
     checkouts: &'a BTreeSet<PathBuf>,
 }
 
-fn inspect_active_worktree(
+/// Changed and ignored files, read by `git status` in the checkout itself.
+fn inspect_status(
     runner: &GitRunner,
     wt_canon: &Path,
-    check: &ActiveWorktreeCheck<'_>,
     opts: &AuditOptions,
     rebuildable: &BTreeSet<String>,
     wtr: &mut WorktreeReport,
 ) {
-    if opts.weight {
-        let weight = measure_rebuildable_weight(wt_canon, rebuildable, check.checkouts);
-        wtr.reclaimable_cache_bytes = weight.bytes;
-        if weight.had_inaccessible {
-            wtr.weight_incomplete = true;
-            wtr.findings.push(Finding::simple(
-                EvidenceCode::InaccessiblePath,
-                Severity::Unknown,
-                Certainty::Unavailable,
-            ));
-        }
-    }
-
     const STATUS_ARGS: [&str; 5] = [
         "status",
         "--porcelain=v1",
@@ -1233,10 +1236,52 @@ fn inspect_active_worktree(
             }
         }
     }
+}
 
-    if check.detached {
-        let (dir, rev) = check.recorded_commit.unwrap_or((wt_canon, "HEAD"));
-        check_detached_commits(runner, dir, rev, wtr);
+fn inspect_active_worktree(
+    runner: &GitRunner,
+    wt_canon: &Path,
+    check: &ActiveWorktreeCheck<'_>,
+    opts: &AuditOptions,
+    rebuildable: &BTreeSet<String>,
+    wtr: &mut WorktreeReport,
+) {
+    if opts.weight {
+        let weight = measure_rebuildable_weight(wt_canon, rebuildable, check.checkouts);
+        wtr.reclaimable_cache_bytes = weight.bytes;
+        if weight.had_inaccessible {
+            wtr.weight_incomplete = true;
+            wtr.findings.push(Finding::simple(
+                EvidenceCode::InaccessiblePath,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            ));
+        }
+    }
+
+    let (git_dir, tip) = match check.unconfirmed_store {
+        Some(store) => {
+            wtr.inspection = WorktreeInspection::Unconfirmed;
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::StatusCheck),
+            );
+            (store, check.head_oid)
+        }
+        None => {
+            inspect_status(runner, wt_canon, opts, rebuildable, wtr);
+            (wt_canon, Some("HEAD"))
+        }
+    };
+
+    if check.detached
+        && let Some(tip) = tip
+    {
+        check_detached_commits(runner, git_dir, tip, wtr);
     }
 
     if check.collect_tip_timestamps {
@@ -1276,8 +1321,8 @@ fn inspect_active_worktree(
                     wtr.vs_base = BaseComparison::Failed;
                 }
                 BaseStoreStatus::Resolved => {
-                    if let Some(oid) = check.base_oid {
-                        match compare_against_base(runner, wt_canon, oid, "HEAD") {
+                    if let (Some(oid), Some(tip)) = (check.base_oid, tip) {
+                        match compare_against_base(runner, git_dir, oid, tip) {
                             Ok(ab) => wtr.vs_base = BaseComparison::Compared(ab),
                             Err(_) => {
                                 wtr.vs_base = BaseComparison::Failed;
@@ -1308,7 +1353,7 @@ fn inspect_store_stashes(
     // `entry_dir` may be a bare repository, or a folder whose `.git` file only points at one.
     let stash_wt = worktrees
         .iter()
-        .find(|wt| !wt.bare && !wt.stale)
+        .find(|wt| !wt.bare && wt.folder_confirmed())
         .and_then(|wt| wt.canon_path.as_deref());
 
     if let Some(dir) = stash_wt {
@@ -1524,7 +1569,7 @@ fn audit_store(
                         detached: false,
                         head_unborn: true,
                         head_oid: None,
-                        recorded_commit: None,
+                        unconfirmed_store: None,
                         collect_tip_timestamps: false,
                         batch_tips: None,
                         base_status: BaseStoreStatus::NotRequested,
@@ -1600,10 +1645,27 @@ fn audit_store(
                         None => Occupant::Own,
                     })
                 };
+                // What is there is confirmed only once Git itself opens it. A regular `.git`
+                // file needs no such check for this registration's own checkout: where it is
+                // broken Git stops, but past a broken `.git` link it can go on to a parent.
+                let pointer_file =
+                    || fs::symlink_metadata(wt.path.join(".git")).is_ok_and(|meta| meta.is_file());
+                let occupant = occupant.and_then(|found| {
+                    let unopened = match found {
+                        Occupant::Own => index > 0 && !pointer_file(),
+                        Occupant::SameStore | Occupant::OtherStore => true,
+                        Occupant::NotACheckout => false,
+                    };
+                    if unopened && !git_opens(runner, &wt.path) {
+                        Err(ErrorKind::InvalidData.into())
+                    } else {
+                        Ok(found)
+                    }
+                });
                 match occupant {
                     Ok(Occupant::Own) => continue,
                     Ok(Occupant::OtherStore) => {
-                        wt.replaced = Some(Replacement::Checkout);
+                        wt.replaced = Some(Replacement::OtherRepository);
                         continue;
                     }
                     Ok(Occupant::NotACheckout) => {
@@ -1611,7 +1673,7 @@ fn audit_store(
                         continue;
                     }
                     Ok(Occupant::SameStore) => replaced.push(PorcelainWorktree {
-                        replaced: Some(Replacement::Checkout),
+                        replaced: Some(Replacement::SameRepository),
                         ..wt.clone()
                     }),
                     // Whose checkout this is cannot be told, so no branch is shown for it.
@@ -1797,11 +1859,7 @@ fn audit_store(
                         detached: wt.detached,
                         head_unborn: wt.head_unborn,
                         head_oid: wt.head_oid.as_deref(),
-                        recorded_commit: wt
-                            .head_oid
-                            .as_deref()
-                            .filter(|_| unverified.contains(&wt.path))
-                            .map(|oid| (entry_dir, oid)),
+                        unconfirmed_store: unverified.contains(&wt.path).then_some(entry_dir),
                         collect_tip_timestamps: true,
                         batch_tips: batch_tips.as_ref(),
                         base_status,

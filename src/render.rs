@@ -301,6 +301,13 @@ fn plural(n: usize, singular: &'static str, plural: &'static str) -> &'static st
     if n == 1 { singular } else { plural }
 }
 
+const FOLDER_UNCONFIRMED: &str = "folder not confirmed as this worktree; changed files not checked";
+
+fn status_not_run(wt: &WorktreeReport, f: &Finding) -> bool {
+    wt.inspection == WorktreeInspection::Unconfirmed
+        && f.failure_context == Some(FailureContext::StatusCheck)
+}
+
 fn effective_inspection(wt: &WorktreeReport) -> WorktreeInspection {
     if wt.bare {
         WorktreeInspection::SkippedBare
@@ -545,7 +552,7 @@ fn format_store_next_check(st: &StoreReport, f: &Finding) -> String {
     let active_wts: Vec<&WorktreeReport> = st
         .worktrees
         .iter()
-        .filter(|w| !w.bare && !w.stale)
+        .filter(|w| !w.bare && w.folder_confirmed())
         .collect();
 
     match f.code {
@@ -595,7 +602,7 @@ fn format_worktree_next_check(st: &StoreReport, wt: &WorktreeReport, f: &Finding
     let active_wts: Vec<&WorktreeReport> = st
         .worktrees
         .iter()
-        .filter(|w| !w.bare && !w.stale)
+        .filter(|w| !w.bare && w.folder_confirmed())
         .collect();
 
     match f.code {
@@ -633,6 +640,7 @@ fn format_verbose_worktree_status(wt: &WorktreeReport) -> String {
         WorktreeInspection::SkippedStale => "skipped (stale)".to_owned(),
         WorktreeInspection::SkippedRepoFilter => "skipped (repo filter)".to_owned(),
         WorktreeInspection::StatusFailed => "incomplete (status failed)".to_owned(),
+        WorktreeInspection::Unconfirmed => "incomplete (folder not confirmed)".to_owned(),
         WorktreeInspection::Inspected => {
             let wt_review = wt
                 .findings
@@ -692,6 +700,9 @@ fn format_compact_ok_worktree(wt: &WorktreeReport, path_ctx: &PathDisplayContext
             format!("{label}{tags} (skipped: repo filter)")
         }
         WorktreeInspection::StatusFailed => format!("{label}{tags} (incomplete: status failed)"),
+        WorktreeInspection::Unconfirmed => {
+            format!("{label}{tags} (incomplete: folder not confirmed)")
+        }
         WorktreeInspection::Inspected => {
             let detached_clean = wt
                 .findings
@@ -849,6 +860,7 @@ fn format_overview_state_cell(wt: &WorktreeReport) -> String {
         WorktreeInspection::SkippedStale => "stale".to_owned(),
         WorktreeInspection::SkippedRepoFilter => "skipped".to_owned(),
         WorktreeInspection::StatusFailed => "failed".to_owned(),
+        WorktreeInspection::Unconfirmed => "unchecked".to_owned(),
         WorktreeInspection::Inspected => {
             let dirty_count = wt
                 .findings
@@ -1324,9 +1336,20 @@ pub fn format_finding_plain(
 /// What both views say about a registration whose folder no longer holds its checkout.
 /// A branch's commits are counted where the branch is listed.
 fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
-    let lead = match wt.replaced {
-        Some(Replacement::NotACheckout) => "this folder is no longer a checkout",
-        _ => "another checkout now sits in this folder",
+    // Nothing shows that another repository's checkout ever took over: a copied repository
+    // lists folders that never held its own.
+    let (lead, holds) = match wt.replaced {
+        Some(Replacement::OtherRepository) => (
+            "this registration points to another repository's checkout",
+            "it records",
+        ),
+        Some(Replacement::NotACheckout) => {
+            ("this folder is no longer a checkout", "the old one had")
+        }
+        _ => (
+            "another checkout now sits in this folder",
+            "the old one had",
+        ),
     };
     let unpushed = wt
         .findings
@@ -1335,13 +1358,20 @@ fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
         .and_then(|f| f.commit_count);
     match (unpushed, &wt.head) {
         (Some(n), _) => format!(
-            "{lead}; the old one had {n} {} not on any remote (detached, stale registration)",
+            "{lead}; {holds} {n} {} not on any remote (detached, stale registration)",
             plural(n, "commit", "commits")
         ),
-        (None, WorktreeHead::Branch(br)) => format!(
-            "{lead}; the old one was on branch {} (stale registration)",
-            branch_display_name(br, redacted)
-        ),
+        (None, WorktreeHead::Branch(br)) => {
+            let was = if wt.replaced == Some(Replacement::OtherRepository) {
+                "it records"
+            } else {
+                "the old one was on"
+            };
+            format!(
+                "{lead}; {was} branch {} (stale registration)",
+                branch_display_name(br, redacted)
+            )
+        }
         _ => format!("{lead} (stale registration)"),
     }
 }
@@ -1674,6 +1704,8 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     && !wt.live_processes.is_empty()
                 {
                     format_short_processes(&wt.live_processes, report.collectors.processes)
+                } else if status_not_run(wt, f) {
+                    FOLDER_UNCONFIRMED.to_owned()
                 } else if f.failure_context == Some(FailureContext::StatusSkippedRepoFilter) {
                     has_skipped_files = true;
                     // The repository's own filter skips the whole check; a submodule's does not.
@@ -1806,8 +1838,13 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
             wt_review[old].clear();
             wt_review[now].push(replaced_registration_phrase(wt, report.redacted));
             wt_has_detached_phrase[now] |= wt_has_detached_phrase[old];
+            let which = if wt.replaced == Some(Replacement::OtherRepository) {
+                "stale"
+            } else {
+                "old"
+            };
             for phrase in std::mem::take(&mut wt_unknown[old]) {
-                wt_unknown[now].push(format!("old registration: {phrase}"));
+                wt_unknown[now].push(format!("{which} registration: {phrase}"));
             }
         }
 
@@ -2238,6 +2275,9 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                 }
                 printed_wt_finding = true;
                 let mut detail = format_finding_detail(f);
+                if status_not_run(wt, f) {
+                    detail = format!("{FOLDER_UNCONFIRMED}; {}", f.certainty.as_str());
+                }
                 if f.code == EvidenceCode::StaleWorktreeRegistration
                     && let Some(new) = st
                         .worktrees
@@ -2324,6 +2364,12 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                     }
                     WorktreeInspection::StatusFailed => {
                         let _ = writeln!(out, "  - {wt_label}{tags}: incomplete (status failed)");
+                    }
+                    WorktreeInspection::Unconfirmed => {
+                        let _ = writeln!(
+                            out,
+                            "  - {wt_label}{tags}: incomplete (folder not confirmed)"
+                        );
                     }
                     WorktreeInspection::Inspected => {
                         let summary = format_clean_worktree_summary(wt);

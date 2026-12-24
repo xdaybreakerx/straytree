@@ -399,13 +399,16 @@ pub enum WorktreeInspection {
     SkippedStale,
     SkippedRepoFilter,
     StatusFailed,
+    /// The folder is not confirmed as this registration's checkout, so Git was not run in it.
+    Unconfirmed,
 }
 
 /// Why an existing folder no longer holds the checkout of the registration that lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replacement {
-    /// Another checkout is there.
-    Checkout,
+    /// Another checkout of this repository is there.
+    SameRepository,
+    OtherRepository,
     NotACheckout,
 }
 
@@ -434,6 +437,14 @@ pub struct WorktreeReport {
     pub replaced: Option<Replacement>,
     /// `worktree_id` in the same store of the checkout now in this registration's folder.
     pub replaced_by: Option<String>,
+}
+
+impl WorktreeReport {
+    /// Whether this is known to be the registration's own checkout. Without that, nothing
+    /// reported for it may come from running Git in the folder.
+    pub fn folder_confirmed(&self) -> bool {
+        !self.stale && self.inspection != WorktreeInspection::Unconfirmed
+    }
 }
 
 #[derive(Debug, Clone)]

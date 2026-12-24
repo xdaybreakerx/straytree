@@ -415,38 +415,78 @@ fn foreign_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
     Ok(claimed_registration(dir, common_dir)?.filter(|registered| !is_same_dir(registered, dir)))
 }
 
-/// Pairs each missing registration with the folder it moved to, both as indexes into `wts`.
+/// Sets `moved_to` where a missing registration has certainly moved to another entry.
 ///
-/// `claims` maps a registered folder to the other folders whose `.git` points at that
-/// registration. Anything short of one missing entry and one claimant stays unlinked.
-fn link_moved_worktrees(
-    wts: &[PorcelainWorktree],
-    wt_canons: &[PathBuf],
-    claims: &BTreeMap<PathBuf, Vec<PathBuf>>,
-) -> BTreeMap<usize, usize> {
-    let mut links = BTreeMap::new();
-    for (registered, claimants) in claims {
-        let (Some(claimant), 1) = (claimants.first(), claimants.len()) else {
+/// Runs once every store is audited, because a folder that any store led the scan into may
+/// claim another store's registration. `inspected` holds every directory the scan looked in.
+/// Anything short of one missing entry and one claimant among them all stays unlinked.
+fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet<PathBuf>) {
+    let listed = stores
+        .iter()
+        .flat_map(|(_, st)| st.worktrees.iter().filter_map(|wt| wt.canon_path.clone()));
+    // Git answers for the nearest checkout around the directory it runs in.
+    let folders: BTreeSet<PathBuf> = inspected
+        .into_iter()
+        .chain(listed)
+        .filter_map(|dir| {
+            dir.ancestors()
+                .find(|a| has_git_entry(a))
+                .map(canonical_path)
+        })
+        .collect();
+
+    for (common_dir, st) in stores {
+        if st.worktree_list_failed {
             continue;
-        };
-        let mut entries = wts
-            .iter()
-            .enumerate()
-            .filter(|(_, wt)| canonical_or_ancestor_path(&wt.path) == *registered);
-        let (Some((old, wt)), None) = (entries.next(), entries.next()) else {
+        }
+        let mut claims: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
+        let mut claims_complete = true;
+        for dir in &folders {
+            match foreign_registration(dir, common_dir) {
+                Ok(None) => {}
+                Ok(Some(registered)) => {
+                    let claimants = claims.entry(registered).or_default();
+                    if !claimants.iter().any(|other| is_same_dir(other, dir)) {
+                        claimants.push(dir);
+                    }
+                }
+                // This folder could be a second claimant of any registration.
+                Err(_) => claims_complete = false,
+            }
+        }
+        if !claims_complete {
             continue;
-        };
-        // The old folder must be verifiably gone, not merely unreadable.
-        let gone =
-            fs::symlink_metadata(&wt.path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
-        let new = wt_canons
-            .iter()
-            .position(|canon| is_same_dir(canon, claimant));
-        if let (true, Some(new)) = (gone, new) {
-            links.insert(old, new);
+        }
+
+        for (registered, claimants) in claims {
+            let [claimant] = claimants.as_slice() else {
+                continue;
+            };
+            let mut entries = st.worktrees.iter().enumerate().filter(|(_, wt)| {
+                wt.canon_path
+                    .as_deref()
+                    .is_some_and(|path| canonical_or_ancestor_path(path) == registered)
+            });
+            let (Some((old, wt)), None) = (entries.next(), entries.next()) else {
+                continue;
+            };
+            // The old folder must be verifiably gone, not merely unreadable.
+            let gone = wt.stale
+                && wt.canon_path.as_deref().is_some_and(|path| {
+                    fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                });
+            let new = st.worktrees.iter().find(|wt| {
+                wt.canon_path
+                    .as_deref()
+                    .is_some_and(|path| is_same_dir(path, claimant))
+            });
+            if let (true, Some(new)) = (gone, new) {
+                let new = new.worktree_id.clone();
+                st.worktrees[old].moved_to = Some(new);
+            }
         }
     }
-    links
 }
 
 /// Describes a discovered directory missing from `git worktree list`: a linked worktree
@@ -647,14 +687,12 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     };
 
     let mut stores_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    let mut unresolved: Vec<PathBuf> = Vec::new();
     for (dir, res) in resolved {
         match res {
             Ok(common) => {
                 stores_map.entry(common).or_default().push(dir);
             }
             Err(_) => {
-                unresolved.push(dir);
                 unscoped_errors.push(
                     Finding::simple(
                         EvidenceCode::GitCommandFailed,
@@ -670,7 +708,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     let store_pairs: Vec<(PathBuf, Vec<PathBuf>)> = stores_map.into_iter().collect();
 
     // Audit unique stores concurrently into pre-indexed deterministic slots.
-    let mut stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
+    let stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
         store_pairs
             .iter()
             .enumerate()
@@ -679,7 +717,6 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                     &runner,
                     common_dir,
                     store_dirs,
-                    &unresolved,
                     &discovered_set,
                     &canon_roots,
                     idx + 1,
@@ -705,7 +742,6 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                             &runner,
                             common_dir,
                             store_dirs,
-                            &unresolved,
                             &discovered_set,
                             &canon_roots,
                             i + 1,
@@ -726,6 +762,14 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
             .flatten()
             .collect()
     };
+
+    let mut paired: Vec<(&Path, StoreReport)> = store_pairs
+        .iter()
+        .map(|(common_dir, _)| common_dir.as_path())
+        .zip(stores)
+        .collect();
+    link_moved_worktrees(&mut paired, runner.inspected_dirs());
+    let mut stores: Vec<StoreReport> = paired.into_iter().map(|(_, st)| st).collect();
 
     let mut active_wt_roots: Vec<PathBuf> = Vec::new();
     for st in &stores {
@@ -1173,7 +1217,6 @@ fn audit_store(
     runner: &GitRunner,
     common_dir: &Path,
     store_dirs: &[PathBuf],
-    unresolved: &[PathBuf],
     discovered: &BTreeSet<PathBuf>,
     canon_roots: &[PathBuf],
     store_num: usize,
@@ -1392,24 +1435,6 @@ fn audit_store(
                     ),
                 }
             }
-            // Claims come from disk alone, so a folder that Git lists, or that Git could not
-            // resolve or inspect, still counts against a certain match.
-            let mut claims: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-            let mut claims_complete = true;
-            let listed_paths = wts.iter().map(|wt| &wt.path);
-            for dir in store_dirs.iter().chain(listed_paths).chain(unresolved) {
-                match foreign_registration(dir, common_dir) {
-                    Ok(None) => {}
-                    Ok(Some(registered)) => {
-                        let claimants = claims.entry(registered).or_default();
-                        if !claimants.iter().any(|other| is_same_dir(other, dir)) {
-                            claimants.push(canonical_path(dir));
-                        }
-                    }
-                    // This folder could be a second claimant of any registration.
-                    Err(_) => claims_complete = false,
-                }
-            }
             // A listed folder can hold another registration's checkout, after one worktree
             // is moved onto another's path. Its HEAD is the one its `.git` file leads to.
             for wt in &mut wts[..listed] {
@@ -1443,11 +1468,6 @@ fn audit_store(
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
             let checkouts: BTreeSet<PathBuf> =
                 discovered.iter().chain(&wt_canons).cloned().collect();
-            let moved = if claims_complete {
-                link_moved_worktrees(&wts, &wt_canons, &claims)
-            } else {
-                BTreeMap::new()
-            };
             let batch_tips: Option<BTreeMap<String, i64>> = {
                 let unique_oids: BTreeSet<&str> = wts
                     .iter()
@@ -1505,7 +1525,7 @@ fn audit_store(
                     },
                     outside_cached: OutsideCachedCount::NotApplicable,
                     tip_committed: TipTimestamp::NotApplicable,
-                    moved_to: moved.get(&wt_idx).map(|new| format!("wt-{:02}", new + 1)),
+                    moved_to: None,
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable
                     } else {

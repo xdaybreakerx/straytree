@@ -728,3 +728,88 @@ fn pointer_file_of_the_largest_size_git_accepts_is_a_claimant() {
 
     assert_eq!(entry(&fx.scan(), &old).moved_to, None);
 }
+
+/// Another repository, `workspace/<name>`, with a registered worktree outside the scan root.
+fn other_repository(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
+    let repo = fx.ws.join(name);
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "first"]);
+    let outside = fx.root.join(format!("{name}-outside"));
+    git(
+        &repo,
+        &["worktree", "add", "-b", "side", outside.to_str().unwrap()],
+    );
+    (repo, outside)
+}
+
+fn assert_no_link_whatever_the_jobs(roots: &[PathBuf]) {
+    for jobs in [1, 8] {
+        let report = audit_roots(
+            roots,
+            &AuditOptions {
+                jobs: Some(jobs),
+                ..AuditOptions::default()
+            },
+        );
+        for wt in report.stores.iter().flat_map(|st| &st.worktrees) {
+            assert_eq!(wt.moved_to, None, "jobs {jobs}: {wt:?}");
+        }
+    }
+}
+
+#[test]
+fn claim_from_another_repository_outside_the_scan_root_prevents_the_link() {
+    // One name sorts before `app` and one after, so both store orders are covered.
+    for name in ["aaa", "zzz"] {
+        let fx = Fixture::new();
+        let old = fx.add_worktree("alpha", false);
+        let new = fx.mv(&old, "workspace/moved");
+        let (_, outside) = other_repository(&fx, name);
+        fs::copy(new.join(".git"), outside.join(".git")).unwrap();
+
+        assert_no_link_whatever_the_jobs(std::slice::from_ref(&fx.ws));
+    }
+}
+
+#[test]
+fn claim_from_a_submodule_outside_the_scan_root_prevents_the_link() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("alpha", false);
+    let new = fx.mv(&old, "workspace/moved");
+    let (repo, outside) = other_repository(&fx, "zzz");
+    let source = fx.root.join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-b", "main"]);
+    git(&source, &["commit", "--allow-empty", "-m", "first"]);
+    git(
+        &outside,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&outside, &["commit", "-m", "add submodule"]);
+    assert!(repo.exists());
+    fs::copy(new.join(".git"), outside.join("sub/.git")).unwrap();
+
+    assert_no_link_whatever_the_jobs(std::slice::from_ref(&fx.ws));
+}
+
+#[test]
+fn claim_from_the_checkout_around_a_scan_root_prevents_the_link() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("alpha", false);
+    let new = fx.mv(&old, "workspace/moved");
+    let around = fx.root.join("around");
+    let inner = around.join("inner");
+    fs::create_dir_all(inner.join("repo")).unwrap();
+    git(&inner.join("repo"), &["init", "-b", "main"]);
+    fs::copy(new.join(".git"), around.join(".git")).unwrap();
+
+    assert_no_link_whatever_the_jobs(&[fx.ws.clone(), inner]);
+}

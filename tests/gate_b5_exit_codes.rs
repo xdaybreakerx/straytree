@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -551,5 +551,55 @@ fn unknown_config_keys_are_config_errors() {
         !String::from_utf8(out.stderr)
             .unwrap()
             .contains("exclude_dir")
+    );
+}
+
+#[test]
+fn closed_output_pipe_keeps_the_scan_exit_code() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let (_, repo) = init_origin_and_clone(tmp.path(), &ws, "app");
+    for expected in [0, 1] {
+        for args in [&["--json"][..], &["--verbose"][..], &[][..]] {
+            let mut child = Command::new(BIN)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .arg(&ws)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stdout.take());
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(expected), "{args:?}: {stderr}");
+            assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        }
+        fs::write(repo.join("draft.md"), "work\n").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_report_exits_2_with_a_reason() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    init_origin_and_clone(tmp.path(), &ws, "app");
+    let out = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg(&ws)
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("could not write the report")
     );
 }

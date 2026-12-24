@@ -1,4 +1,4 @@
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -97,6 +97,12 @@ fn exit_usage_error(err: clap::Error) -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
+fn write_report(report: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(report.as_bytes())?;
+    out.flush()
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -171,19 +177,25 @@ fn main() -> ExitCode {
         },
     );
 
-    if cli.json {
+    let output = if cli.json {
         match serde_json::to_string_pretty(&report) {
-            Ok(out) => println!("{out}"),
+            Ok(json) => json + "\n",
             Err(e) => {
                 eprintln!("encode error: {e}");
                 return ExitCode::from(2);
             }
         }
-        return ExitCode::from(report.exit_code as u8);
+    } else {
+        render_human_report(&report, cli.verbose, should_use_color(cli.color))
+    };
+    match write_report(&output) {
+        // The reader, such as `head`, stopped early. The scan result still stands.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => {
+            eprintln!("{BIN_NAME}: could not write the report: {e}");
+            return ExitCode::from(2);
+        }
+        Ok(()) => {}
     }
-
-    let use_color = should_use_color(cli.color);
-    print!("{}", render_human_report(&report, cli.verbose, use_color));
-
     ExitCode::from(report.exit_code as u8)
 }

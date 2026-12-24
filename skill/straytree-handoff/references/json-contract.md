@@ -46,6 +46,8 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 
 ## `summary` object (`Summary`)
 
+`ok`, `review` and `unknown` count repositories (`stores[]`). The totals that end the human output count worktrees instead, so the two differ. The human header also counts a replaced or moved registration that it shows with another row as an old registration, not a worktree; `worktrees_scanned` counts every entry.
+
 | Field | Type | Notes |
 | :--- | :--- | :--- |
 | `ok` | int | Count of **stores** with `status == "ok"` |

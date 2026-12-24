@@ -358,8 +358,12 @@ fn nothing_found_is_never_said_of_a_checkout_with_something_to_report() {
         assert!(!row.contains("nothing found"), "{text}");
     }
     let ignored = common::row(&text, "notes");
-    assert!(ignored.contains("1 other ignored file"), "{text}");
-    assert!(!ignored.contains("nothing found"), "{text}");
+    assert!(
+        ignored.contains("nothing found · 1 ignored file or folder"),
+        "{text}"
+    );
+    assert!(!ignored.contains("other ignored"), "{text}");
+    assert!(ignored.contains("status --short --ignored"), "{text}");
     assert!(
         common::row(&text, "quiet").contains("nothing found"),
         "{text}"

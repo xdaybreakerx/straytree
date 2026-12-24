@@ -53,6 +53,8 @@ Straytree can't tell whether an agent or person is still using a worktree.
 More: --verbose for details and commands, --json for tools, --help for other options.
 ```
 
+The three totals count worktrees and add up to the number in the first line. A line above them names anything listed that is not a worktree, such as a branch that is not checked out. A replaced or moved registration shown with another row is counted separately, as an old registration.
+
 ## See more detail
 
 `--verbose` lists the same work by repository, including checkouts and branches with nothing to report:
@@ -65,7 +67,7 @@ app · last fetch 3 days ago
                          git -C ~/repos/app log --oneline HEAD --not --remotes
   app-feature  feature   nothing found · upstream set · last commit 9 days ago
   app-hotfix   detached  2 commits not on any remote · last commit 6 days ago
-                         git -C ~/repos/app-hotfix log --oneline -5 HEAD --not --remotes
+                         git -C ~/repos/app-hotfix log --oneline HEAD --not --remotes
   Branches not checked out
     spike  1 commit not on any remote, no upstream set · last commit 2 days ago
            git -C ~/repos/app log --oneline refs/heads/spike --not --remotes

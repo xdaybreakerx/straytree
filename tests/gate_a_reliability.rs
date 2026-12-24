@@ -257,7 +257,8 @@ fn gate_a_stash_list_failure_never_reports_false_clean_and_retains_dirty_finding
     let human_ok = run_cli(&["--verbose", "--color=never", ws.to_str().unwrap()], None);
     assert_eq!(human_ok.status.code(), Some(1));
     let human_ok_out = String::from_utf8_lossy(&human_ok.stdout);
-    assert!(human_ok_out.contains("repo: 1 stash, shared by every worktree"));
+    assert!(human_ok_out.contains("repo: 1 stash"));
+    assert!(!human_ok_out.contains("shared by every worktree"));
     assert!(human_ok_out.contains(" stash list\n"));
 
     let short_ok = run_cli(&["--color=never", ws.to_str().unwrap()], None);

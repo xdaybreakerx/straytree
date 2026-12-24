@@ -71,7 +71,7 @@ pub const EVIDENCE_PHRASES: &[(&str, &str)] = &[
     ),
     (
         "ignored_unclassified_present",
-        "other ignored files present",
+        "ignored files or folders present",
     ),
     ("live_process_in_worktree", "running process in worktree"),
     ("missing_remote", "no remote configured"),
@@ -125,7 +125,7 @@ pub fn evidence_base_phrase(code: EvidenceCode) -> &'static str {
         EvidenceCode::StaleWorktreeRegistration => "worktree folder missing (stale registration)",
         EvidenceCode::SharedStashPresent => "stash present",
         EvidenceCode::IgnoredPossibleLocalConfig => "ignored file looks like local config",
-        EvidenceCode::IgnoredUnclassifiedPresent => "other ignored files present",
+        EvidenceCode::IgnoredUnclassifiedPresent => "ignored files or folders present",
         EvidenceCode::LiveProcessInWorktree => "running process in worktree",
         EvidenceCode::MissingRemote => "no remote configured",
         EvidenceCode::MissingFetchRefspec => "no fetch refspec configured",
@@ -535,7 +535,10 @@ pub fn format_finding_plain(
         },
         EvidenceCode::IgnoredPossibleLocalConfig => format_local_config(f, redacted, 3),
         EvidenceCode::IgnoredUnclassifiedPresent => match f.count {
-            Some(n) => format!("{n} other ignored {}", plural(n, "file", "files")),
+            Some(n) => format!(
+                "{n} ignored {}",
+                plural(n, "file or folder", "files or folders")
+            ),
             None => evidence_base_phrase(f.code).to_owned(),
         },
         EvidenceCode::LiveProcessInWorktree => match f.count {
@@ -575,46 +578,55 @@ fn is_replaced(wt: &WorktreeReport) -> bool {
     wt.replaced.is_some() && wt.moved_to.is_none()
 }
 
-/// What both views say about a registration whose folder no longer holds its checkout.
-/// A branch's commits are counted where the branch is listed.
-fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
-    // Nothing shows that another repository's checkout ever took over: a copied repository
-    // lists folders that never held its own.
-    let (lead, holds) = match wt.replaced {
-        Some(Replacement::OtherRepository) => (
-            "this registration points to another repository's checkout",
-            "it records",
-        ),
-        Some(Replacement::NotACheckout) => {
-            ("this folder is no longer a checkout", "the old one had")
-        }
-        _ => (
-            "another checkout now sits in this folder",
-            "the old one had",
-        ),
-    };
+/// What a view says about a registration whose folder no longer holds its checkout. The
+/// summary says it on the row of whatever is in the folder; `--verbose` on a row of its own,
+/// whose head already names a branch or a detached commit. A branch's commits are counted
+/// where the branch is listed.
+fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool, own_row: bool) -> String {
     let unpushed = wt
         .findings
         .iter()
         .find(|f| f.code == EvidenceCode::DetachedTipOutsideCachedRefs)
-        .and_then(|f| f.commit_count);
-    match (unpushed, &wt.head) {
-        (Some(n), _) => format!(
-            "{lead}; {holds} {n} {} not on any remote (detached, stale registration)",
-            plural(n, "commit", "commits")
-        ),
-        (None, WorktreeHead::Branch(br)) => {
-            let was = if wt.replaced == Some(Replacement::OtherRepository) {
-                "it records"
-            } else {
-                "the old one was on"
+        .and_then(|f| f.commit_count)
+        .map(|n| format!("{n} {} not on any remote", plural(n, "commit", "commits")));
+    let branch = match &wt.head {
+        WorktreeHead::Branch(br) => Some(branch_display_name(br, redacted)),
+        _ => None,
+    };
+    let now = match wt.replaced {
+        // Nothing shows that another repository's checkout ever took over: a copied
+        // repository lists folders that never held its own.
+        Some(Replacement::OtherRepository) => {
+            let lead = "this registration points to another repository's checkout";
+            return match (unpushed, branch) {
+                (Some(commits), _) => {
+                    format!("{lead}; it records {commits} (detached, stale registration)")
+                }
+                (None, Some(br)) => {
+                    format!("{lead}; it records branch {br} (stale registration)")
+                }
+                (None, None) => format!("{lead} (stale registration)"),
             };
-            format!(
-                "{lead}; {was} branch {} (stale registration)",
-                branch_display_name(br, redacted)
-            )
         }
-        _ => format!("{lead} (stale registration)"),
+        Some(Replacement::NotACheckout) => "is no longer a checkout",
+        _ => "now holds a different checkout",
+    };
+    if own_row {
+        let holds = match unpushed {
+            Some(commits) => format!("still records {commits}"),
+            None => "is still recorded".to_owned(),
+        };
+        return format!("the folder {now}; this registration {holds}");
+    }
+    let records = match (&unpushed, branch) {
+        (Some(commits), _) => format!("still records {commits} (detached)"),
+        (None, Some(br)) => format!("still records branch {br}"),
+        (None, None) => "is still recorded".to_owned(),
+    };
+    if wt.replaced == Some(Replacement::NotACheckout) {
+        format!("this folder is no longer a checkout; its registration {records}")
+    } else {
+        format!("old registration for this folder {records}")
     }
 }
 
@@ -654,7 +666,7 @@ fn format_short_missing_upstream(
         ),
         // Zero means nothing if there was no usable remote to compare with.
         Some(OutsideCachedCount::Count(0)) if remote_compared(st) => {
-            "no upstream set, 0 commits not on any remote".to_owned()
+            "no upstream set, no unpushed commits".to_owned()
         }
         _ => "no upstream set, unpushed commits unknown".to_owned(),
     };
@@ -942,6 +954,16 @@ struct Groups {
     couldnt_check: Vec<(String, String)>,
     nothing_found: Vec<(String, String)>,
     nothing_found_has_collector_facts: bool,
+    /// Every checkout is counted once, under the first heading that lists it.
+    worktrees_need_look: usize,
+    worktrees_unchecked: usize,
+    worktrees_nothing_found: usize,
+    /// Registrations shown with another row, not as worktrees of their own.
+    old_registrations: usize,
+    /// Rows under the headings that are a branch, a repository or the scan itself.
+    other_rows: usize,
+    /// Worktrees listed under both of the first two headings.
+    listed_twice: usize,
 }
 
 /// A branch label is only usable in a command if it is the branch's real name. Git forbids
@@ -1001,7 +1023,10 @@ fn finding_fact(
         EvidenceCode::UnbornBranch => Some(Inspect::Status),
         EvidenceCode::StaleWorktreeRegistration => Some(Inspect::Worktrees),
         EvidenceCode::SharedStashPresent => {
-            full.push_str(", shared by every worktree");
+            let working = st.worktrees.iter().filter(|w| !w.bare && !w.stale);
+            if working.count() > 1 {
+                full.push_str(", shared by every worktree");
+            }
             Some(Inspect::Stashes)
         }
         EvidenceCode::MissingRemote => Some(Inspect::Remotes),
@@ -1085,11 +1110,12 @@ fn worktree_row<'a>(
         row.facts.retain(|f| f.severity != Severity::Review);
         row.facts.insert(
             0,
-            Fact::new(
-                Severity::Review,
-                replaced_registration_phrase(wt, report.redacted),
-                Some(inspect),
-            ),
+            Fact {
+                severity: Severity::Review,
+                short: replaced_registration_phrase(wt, report.redacted, false),
+                full: replaced_registration_phrase(wt, report.redacted, true),
+                inspect: Some(inspect),
+            },
         );
     }
     if wt.weight_incomplete && !wt.bare && !wt.stale {
@@ -1376,6 +1402,8 @@ fn overview<'a>(report: &'a Report, path_ctx: &PathDisplayContext) -> Overview<'
 fn group_rows(overview: &Overview) -> Groups {
     let mut groups = Groups::default();
     for repo in &overview.repos {
+        // A moved folder's old entry has no row left at all.
+        groups.old_registrations += repo.store.worktrees.len() - repo.worktrees.len();
         let replaced_into = |row: &Row| {
             let now = row
                 .worktree
@@ -1388,6 +1416,7 @@ fn group_rows(overview: &Overview) -> Groups {
         };
         for (idx, row) in repo.worktrees.iter().enumerate() {
             if replaced_into(row).is_some() {
+                groups.old_registrations += 1;
                 continue;
             }
             let mut review = row.phrases(Severity::Review);
@@ -1416,21 +1445,25 @@ fn group_rows(overview: &Overview) -> Groups {
                         .map(|phrase| format!("old registration: {phrase}")),
                 );
                 // The phrase already says `detached` where it reports commits.
-                if old.facts.iter().any(|f| f.full.contains("(detached")) {
+                if old.facts.iter().any(|f| f.short.contains("(detached")) {
                     tags.retain(|t| t != "detached");
                 }
             }
             let extras: Vec<String> = tags.iter().chain(&row.collected).cloned().collect();
             if review.is_empty() && unknown.is_empty() {
                 groups.nothing_found_has_collector_facts |= !row.collected.is_empty();
+                groups.worktrees_nothing_found += 1;
                 groups
                     .nothing_found
                     .push((row.label.clone(), extras.join(" · ")));
                 continue;
             }
             if review.is_empty() {
+                groups.worktrees_unchecked += 1;
                 unknown.extend(extras);
             } else {
+                groups.worktrees_need_look += 1;
+                groups.listed_twice += usize::from(!unknown.is_empty());
                 review.extend(extras);
                 groups
                     .needs_look
@@ -1457,6 +1490,7 @@ fn group_rows(overview: &Overview) -> Groups {
                 let mut parts = row.phrases(severity);
                 if !parts.is_empty() {
                     parts.extend(extras.iter().cloned());
+                    groups.other_rows += 1;
                     group.push((label.clone(), parts.join(" · ")));
                 }
             }
@@ -1468,29 +1502,36 @@ fn group_rows(overview: &Overview) -> Groups {
             Severity::Unknown => &mut groups.couldnt_check,
             Severity::Ok => continue,
         };
+        groups.other_rows += 1;
         group.push(("scan root".to_owned(), fact.short.clone()));
     }
     groups
 }
 
-fn write_header(out: &mut String, report: &Report, path_ctx: &PathDisplayContext) {
-    let repo_word = plural(report.summary.stores_scanned, "repo", "repos");
-    let wt_word = plural(report.summary.worktrees_scanned, "worktree", "worktrees");
+fn write_header(out: &mut String, report: &Report, groups: &Groups, path_ctx: &PathDisplayContext) {
+    let repos = report.summary.stores_scanned;
+    let worktrees =
+        groups.worktrees_need_look + groups.worktrees_unchecked + groups.worktrees_nothing_found;
+    let mut counts = format!(
+        "{repos} {}, {worktrees} {}",
+        plural(repos, "repo", "repos"),
+        plural(worktrees, "worktree", "worktrees")
+    );
+    if groups.old_registrations > 0 {
+        let n = groups.old_registrations;
+        let _ = write!(
+            counts,
+            ", {n} old {}",
+            plural(n, "registration", "registrations")
+        );
+    }
 
     if !report.redacted && path_ctx.roots.len() == 1 {
         let root_str = path_ctx.roots[0].to_string_lossy();
         let root_display = format_display_path(&root_str, true, &[], &path_ctx.home_dirs);
-        let _ = writeln!(
-            out,
-            "Straytree · {root_display} · {} {repo_word}, {} {wt_word}",
-            report.summary.stores_scanned, report.summary.worktrees_scanned
-        );
+        let _ = writeln!(out, "Straytree · {root_display} · {counts}");
     } else {
-        let _ = writeln!(
-            out,
-            "Straytree · {} {repo_word}, {} {wt_word}",
-            report.summary.stores_scanned, report.summary.worktrees_scanned
-        );
+        let _ = writeln!(out, "Straytree · {counts}");
         if !report.redacted && path_ctx.roots.len() > 1 {
             for (idx, root) in path_ctx.roots.iter().enumerate() {
                 let root_str = root.to_string_lossy();
@@ -1590,13 +1631,30 @@ fn write_footer(
         out,
         "Straytree can't tell whether an agent or person is still using a worktree."
     );
+    // The totals count worktrees. Say what that leaves out, so that they cannot read as all.
+    if groups.other_rows > 0 {
+        let n = groups.other_rows;
+        let _ = writeln!(
+            out,
+            "Not in the totals below, which count worktrees: {n} {} for a branch, repository or scan.",
+            plural(n, "entry", "entries")
+        );
+    }
+    if groups.listed_twice > 0 {
+        let n = groups.listed_twice;
+        let _ = writeln!(
+            out,
+            "{n} {} counted as needing a look also couldn't be fully checked.",
+            plural(n, "worktree", "worktrees")
+        );
+    }
     let _ = writeln!(
         out,
         "{} {} · {} couldn't check · {} nothing found (exit {})",
-        groups.needs_look.len(),
-        plural(groups.needs_look.len(), "needs a look", "need a look"),
-        groups.couldnt_check.len(),
-        groups.nothing_found.len(),
+        groups.worktrees_need_look,
+        plural(groups.worktrees_need_look, "needs a look", "need a look"),
+        groups.worktrees_unchecked,
+        groups.worktrees_nothing_found,
         report.exit_code
     );
 }
@@ -1610,9 +1668,10 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
         couldnt_check,
         nothing_found,
         nothing_found_has_collector_facts,
+        ..
     } = &groups;
     let mut out = String::new();
-    write_header(&mut out, report, &path_ctx);
+    write_header(&mut out, report, &groups, &path_ctx);
 
     // Render non-empty groups in strict order: Needs a look -> Couldn't check -> Nothing found
     if !needs_look.is_empty() {
@@ -1755,7 +1814,7 @@ fn inspection_commands(target: &Target, facts: &[&Fact]) -> Vec<String> {
             Inspect::Unpushed(rev) => {
                 format!("log --oneline {} --not --remotes", shell_quote(rev))
             }
-            Inspect::DetachedCommits => "log --oneline -5 HEAD --not --remotes".to_owned(),
+            Inspect::DetachedCommits => "log --oneline HEAD --not --remotes".to_owned(),
             // `git stash list` needs a working tree.
             Inspect::Stashes if target.bare => {
                 "rev-list --walk-reflogs --count refs/stash".to_owned()
@@ -1835,15 +1894,6 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
             }
         }
     }
-    // Informational findings. They are not work to look at, but they are not nothing.
-    if let Some(wt) = row.worktree {
-        parts.extend(
-            wt.findings
-                .iter()
-                .filter(|f| f.severity == Severity::Ok)
-                .map(|f| format_finding_plain(f, report.redacted, false, false)),
-        );
-    }
     if parts.is_empty() {
         let bare = row.worktree.is_some_and(|wt| wt.bare);
         parts.push(if bare {
@@ -1851,6 +1901,20 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
         } else {
             "nothing found".to_owned()
         });
+    }
+    // Informational findings. They are not work to look at, but they are worth knowing.
+    if let Some(wt) = row.worktree {
+        let beside_config = wt
+            .findings
+            .iter()
+            .any(|f| f.code == EvidenceCode::IgnoredPossibleLocalConfig);
+        for f in wt.findings.iter().filter(|f| f.severity == Severity::Ok) {
+            let mut phrase = format_finding_plain(f, report.redacted, false, false);
+            if f.code == EvidenceCode::IgnoredUnclassifiedPresent && beside_config {
+                phrase = phrase.replacen(" ignored ", " other ignored ", 1);
+            }
+            parts.push(phrase);
+        }
     }
     parts.extend(
         row.tags
@@ -2050,7 +2114,16 @@ fn write_repo(
             Some(wt) => target(wt.path.as_deref(), wt.bare),
             None => repo_target(),
         };
-        let facts: Vec<&Fact> = row.facts.iter().collect();
+        // Ignored files are not work to look at, but the row counts them.
+        let ignored = row
+            .worktree
+            .is_some_and(|wt| {
+                wt.findings
+                    .iter()
+                    .any(|f| f.code == EvidenceCode::IgnoredUnclassifiedPresent)
+            })
+            .then(|| Fact::new(Severity::Ok, "", Some(Inspect::Ignored)));
+        let facts: Vec<&Fact> = row.facts.iter().chain(&ignored).collect();
         write_detail_row(
             out,
             2,
@@ -2088,7 +2161,7 @@ fn render_verbose_human_report(report: &Report, use_color: bool) -> String {
     let overview = overview(report, &path_ctx);
     let groups = group_rows(&overview);
     let mut out = String::new();
-    write_header(&mut out, report, &path_ctx);
+    write_header(&mut out, report, &groups, &path_ctx);
 
     let incomplete = |status| {
         if status == CollectorStatus::Incomplete {
@@ -2444,7 +2517,7 @@ mod tests {
             main_worktree_path: None,
         };
         let phrase = |st: &StoreReport| format_short_missing_upstream(st, &meta, true, false);
-        let zero = "no upstream set, 0 commits not on any remote";
+        let zero = "no upstream set, no unpushed commits";
         let unknown = "no upstream set, unpushed commits unknown";
         let finding = |code| Finding::simple(code, Severity::Unknown, Certainty::Unavailable);
 

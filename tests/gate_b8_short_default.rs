@@ -938,10 +938,7 @@ fn missing_upstream_says_whether_commits_are_on_a_remote() {
 
     let text = short_view(&["--color=never", ws.to_str().unwrap()]);
     for (branch, phrase) in [
-        (
-            "none-missing",
-            "no upstream set, 0 commits not on any remote",
-        ),
+        ("none-missing", "no upstream set, no unpushed commits"),
         (
             "some-missing",
             "2 commits not on any remote, no upstream set",

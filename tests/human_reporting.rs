@@ -374,7 +374,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     // 1. The summary counts the same rows as the default view.
     assert!(
-        human.contains("1 couldn't check") && human.contains("(exit 2)"),
+        human.contains("also couldn't be fully checked") && human.contains("(exit 2)"),
         "missing summary line:\n{human}"
     );
 
@@ -448,7 +448,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     let ext = common::row(&unredacted, &ext_canon.display().to_string());
     assert!(
         ext.contains(&format!(
-            "git -C {} log --oneline -5 HEAD --not --remotes",
+            "git -C {} log --oneline HEAD --not --remotes",
             ext_canon.display()
         )),
         "{unredacted}"
@@ -719,7 +719,7 @@ fn clean_ok_stores_are_discoverable_with_cached_ref_caveats_and_bare_distinction
         ("store-01/wt-01", "store-01/wt-01 · br-01 · nothing found"),
         (
             "store-02/wt-01",
-            "store-02/wt-01 · detached · detached HEAD on a remote commit",
+            "store-02/wt-01 · detached · nothing found · detached HEAD on a remote commit",
         ),
         (
             "store-03/wt-01",
@@ -790,9 +790,12 @@ fn multi_store_and_unscoped_error_summary_counts_and_squash_caveat() {
         text.contains("\nScan\n  could not read directory or file (permission or I/O error)\n"),
         "unscoped failure must be listed:\n{text}"
     );
-    // Two rows with work, two things unchecked, two clean checkouts.
+    // Three worktrees; the branch and the unreadable folder are not worktrees.
     assert!(
-        text.contains("2 need a look · 2 couldn't check · 2 nothing found (exit 2)"),
+        text.contains("which count worktrees: 2 entries for a branch, repository or scan.")
+            && text
+                .contains("1 worktree counted as needing a look also couldn't be fully checked.")
+            && text.contains("1 needs a look · 0 couldn't check · 2 nothing found (exit 2)"),
         "summary mismatch:\n{text}"
     );
 }

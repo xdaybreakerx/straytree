@@ -773,23 +773,63 @@ fn clean_scan_notes_cached_refs_only_when_a_remote_was_compared() {
     assert!(text.contains("0 need a look"), "{text}");
     assert!(text.contains(CLEAN_NOTE), "{text}");
 
+    // No remote and no commits: nothing is said about remotes.
     let without = tmp.path().join("without-remote");
     let local = without.join("local");
     fs::create_dir_all(&local).unwrap();
     git_setup(&local, &["init", "-b", "main"]);
-    commit(&local, "a.txt");
     let text = short_view(&["--color=never", without.to_str().unwrap()]);
     assert!(text.contains("no remote configured"), "{text}");
     assert!(!text.contains("Compared with your last fetch"), "{text}");
+}
 
-    // Unpushed commits in the repository without a remote add nothing to compare:
-    // the note stays the clean one, about the repository that has a remote.
-    let both = short_view(&[
-        "--color=never",
-        with_remote.to_str().unwrap(),
-        without.to_str().unwrap(),
-    ]);
-    assert!(both.contains(CLEAN_NOTE), "{both}");
+#[test]
+fn no_summary_makes_a_remote_claim_without_the_cached_refs_note() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let clean = root.join("clean");
+    init_origin_and_clone(root, &clean, "app");
+
+    let no_remote = root.join("no-remote");
+    let local = no_remote.join("local");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    commit(&local, "a.txt");
+
+    let detached = root.join("detached");
+    let local = detached.join("local");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    commit(&local, "a.txt");
+    git_setup(&local, &["checkout", "--detach"]);
+    commit(&local, "b.txt");
+
+    // A bare clone has a remote but no fetch refspec.
+    let no_refspec = root.join("no-refspec");
+    let (origin, _) = init_origin_and_clone(root, &root.join("seed"), "hub");
+    fs::create_dir_all(&no_refspec).unwrap();
+    git_setup(
+        &no_refspec,
+        &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
+    );
+
+    for ws in [&clean, &no_remote, &detached, &no_refspec] {
+        for redact in [false, true] {
+            let mut args = vec!["--color=never"];
+            if redact {
+                args.push("--redact");
+            }
+            args.push(ws.to_str().unwrap());
+            let text = short_view(&args);
+            let claims = text.contains("on any remote");
+            assert_eq!(claims, ws != &clean, "{text}");
+            assert!(
+                text.contains("Compared with your last fetch only."),
+                "{text}"
+            );
+        }
+    }
 }
 
 #[test]

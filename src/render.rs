@@ -1639,7 +1639,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     continue;
                 }
                 if f.code == EvidenceCode::DetachedTipOutsideCachedRefs {
-                    has_unpushed_finding |= remote_compared(st);
+                    has_unpushed_finding = true;
                     wt_has_detached_phrase[idx] = true;
                 }
                 if f.code == EvidenceCode::InaccessiblePath {
@@ -1682,7 +1682,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                 continue;
             }
             if f.code == EvidenceCode::BranchOutsideCachedRefs {
-                has_unpushed_finding |= remote_compared(st);
+                has_unpushed_finding = true;
                 // The missing-upstream phrase for this branch already gives the count.
                 let id = f.branch.as_ref().map(|b| &b.branch_id);
                 if st.findings.iter().any(|other| {
@@ -1943,7 +1943,8 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
 
     // Footer: relevant caveats once, sessions caveat always, summary line, More hint
     let _ = writeln!(out);
-    if compared_with_remotes {
+    // Any claim about commits on a remote needs the note, even with nothing to compare.
+    if compared_with_remotes || has_unpushed_finding {
         let squash = if has_unpushed_finding {
             ", and unpushed commits may already be squash-merged or rebased"
         } else {

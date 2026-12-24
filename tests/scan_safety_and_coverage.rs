@@ -1,9 +1,12 @@
-//! Regression tests: work inside the scan roots is reported or explicitly left unchecked.
+//! Regression tests for two promises: a scan never runs a program named in repository
+//! config, and work inside the scan roots is reported or explicitly left unchecked.
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use straytree::audit::{AuditOptions, audit_roots};
 use straytree::config::UserConfig;
@@ -78,6 +81,22 @@ impl Fixture {
         }
     }
 
+    fn canary(&self) -> PathBuf {
+        self.root.join("CANARY")
+    }
+
+    /// An executable that records that it ran, then behaves like `body`.
+    fn canary_program(&self, name: &str, body: &str) -> String {
+        let path = self.root.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\ntouch '{}'\n{body}\n", self.canary().display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
     /// Adds `name` as a submodule of `parent` and pushes the result.
     fn add_submodule(&self, parent: &Path, name: &str) -> PathBuf {
         let origin = clone_with_origin(self, &self.root.join("seeds").join(name));
@@ -128,6 +147,94 @@ fn has(findings: &[Finding], code: EvidenceCode) -> bool {
 
 fn has_failure(findings: &[Finding], context: FailureContext) -> bool {
     findings.iter().any(|f| f.failure_context == Some(context))
+}
+
+#[test]
+fn configured_signature_verifier_never_runs_or_breaks_the_scan() {
+    let fx = Fixture::new();
+    let repo = fx.ws.join("signed");
+    clone_with_origin(&fx, &repo);
+
+    // Write a commit that claims a signature, without needing a key.
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let raw = format!(
+        "tree {tree}\n\
+         author F <f@example.invalid> 1700000000 +0000\n\
+         committer F <f@example.invalid> 1700000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n fixture\n -----END PGP SIGNATURE-----\n\
+         \nsigned\n"
+    );
+    let mut child = git_command(&repo, &["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let oid = String::from_utf8(out.stdout).unwrap();
+    git(&repo, &["update-ref", "refs/heads/main", oid.trim()]);
+    git(&repo, &["push", "--force", "origin", "main"]);
+    // `git stash list` is a log too.
+    fs::write(repo.join("README.md"), "stashed\n").unwrap();
+    git(&repo, &["stash", "push"]);
+
+    let verifier = fx.canary_program("verifier", "echo 'gpg: Good signature' >&2");
+    git(&repo, &["config", "gpg.program", &verifier]);
+    git(&repo, &["config", "log.showSignature", "true"]);
+
+    // The fixture is only meaningful if plain Git would run the verifier.
+    git(&repo, &["log", "-1"]);
+    assert!(fx.canary().exists(), "fixture does not reach the verifier");
+    fs::remove_file(fx.canary()).unwrap();
+
+    let report = scan(&fx.ws);
+    assert!(!fx.canary().exists(), "scan ran the repository's verifier");
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(report.stores[0].stashes, Some(1));
+    assert!(!has_failure(
+        &worktree(&report, &repo).1.findings,
+        FailureContext::TipTimestampCheck
+    ));
+}
+
+#[test]
+fn submodule_filters_never_run_and_parent_findings_survive() {
+    for nested in [false, true] {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        clone_with_origin(&fx, &app);
+        let mut submodule = fx.add_submodule(&app, "lib");
+        if nested {
+            submodule = fx.add_submodule(&submodule, "inner");
+        }
+        commit_file(&submodule, ".gitattributes", "*.txt filter=fixture\n");
+        commit_file(&submodule, "data.txt", "before\n");
+        let filter = fx.canary_program("filter", "cat");
+        git(&submodule, &["config", "filter.fixture.clean", &filter]);
+        fs::write(submodule.join("data.txt"), "after!\n").unwrap();
+        fs::write(app.join("draft.md"), "parent work\n").unwrap();
+
+        git(&app, &["status"]);
+        assert!(fx.canary().exists(), "fixture does not reach the filter");
+        fs::remove_file(fx.canary()).unwrap();
+
+        let report = scan(&fx.ws);
+        assert!(!fx.canary().exists(), "scan ran a submodule filter");
+        assert_eq!(report.exit_code, 2);
+        let parent = &worktree(&report, &app).1.findings;
+        assert!(has(parent, EvidenceCode::DirtyWorktree));
+        assert!(has_failure(parent, FailureContext::StatusSkippedRepoFilter));
+        assert!(has_failure(
+            &worktree(&report, &submodule).1.findings,
+            FailureContext::StatusSkippedRepoFilter
+        ));
+    }
 }
 
 #[test]

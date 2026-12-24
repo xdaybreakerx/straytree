@@ -18,8 +18,8 @@ use crate::collectors::{
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, PorcelainWorktree, parse_absolute_dir, parse_bare_stash_ref,
-    parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
+    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, PorcelainWorktree, parse_absolute_dir,
+    parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
     parse_for_each_ref_branches_with_committer, parse_inside_work_tree, parse_remotes,
     parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
     parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
@@ -748,7 +748,23 @@ fn inspect_active_worktree(
         "--ignored=matching",
         "--untracked-files=normal",
     ];
-    let status = runner.run_bytes(wt_canon, &STATUS_ARGS);
+    let status = match runner.run_bytes(wt_canon, &STATUS_ARGS) {
+        // Keep this checkout's own findings and report the submodule contents as unchecked.
+        Err(GitError::UnsafeSubmoduleFilter) => {
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::StatusSkippedRepoFilter),
+            );
+            let mut args = STATUS_ARGS.to_vec();
+            args.push(IGNORE_SUBMODULE_CONTENTS);
+            runner.run_bytes(wt_canon, &args)
+        }
+        other => other,
+    };
     match status.and_then(|bytes| {
         parse_status_porcelain_z(
             &bytes,

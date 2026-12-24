@@ -140,5 +140,6 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 
 - `vs_base` is `{status: compared|base_not_present|failed, ahead?, behind?, contained?}`. `contained` uses cached refs only, and `false` may still mean squash-merged or a stale fetch. `base_not_present` is informational. `failed` comes with a `git_command_failed` finding and exit 2.
 - `null` (`outside_cached_count`, `tip_committed_unix`) means the value could not be established, and a matching `git_command_failed` exists. Never read `null` as zero.
+- `status_skipped_repo_filter` means file changes were not checked because a Git filter is configured. When only a submodule configures one, the parent worktree keeps its own `dirty_worktree` finding alongside it.
 - `label` values are sanitized branch names, present only in unredacted output. `branch_id`, `worktree_id` and `store_id` are positional within one scan; don't compare them across scans.
 - Redaction keeps IDs, counts, booleans, statuses and timestamps. Treat timestamps as low-risk metadata, not as anonymous.

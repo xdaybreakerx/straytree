@@ -69,6 +69,8 @@ A scan does not look for repositories in:
 
 A folder that cannot be read gives exit 2.
 
+Scans block the hooks, filters, signature verifiers and similar programs that repository config can name. If a repository or one of its submodules configures a Git filter, the affected file check is skipped and reported as incomplete.
+
 ## Project status
 
 Private and unreleased. The scanner has been tested on macOS and Linux ARM64.

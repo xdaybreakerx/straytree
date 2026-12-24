@@ -920,6 +920,7 @@ exec "{real_git}" "$@"
             "protocol.ext.allow=never",
             "safe.bareRepository=all",
             "submodule.recurse=false",
+            "log.showSignature=false",
         ] {
             assert!(
                 arg_line.contains(required_flag),

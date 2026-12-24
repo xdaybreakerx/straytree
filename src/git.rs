@@ -21,6 +21,8 @@ pub enum GitError {
     NonZero(Option<i32>),
     #[error("status skipped because a repository filter could execute")]
     UnsafeFilter,
+    #[error("status would enter a submodule whose filter could execute")]
+    UnsafeSubmoduleFilter,
     #[error("git produced malformed output: {0}")]
     MalformedOutput(&'static str),
 }
@@ -52,7 +54,13 @@ pub const HARDENED_GIT_ARGS: &[&str] = &[
     "safe.bareRepository=all",
     "-c",
     "submodule.recurse=false",
+    // `git log` and `git stash list` would otherwise run the configured `gpg.program`.
+    "-c",
+    "log.showSignature=false",
 ];
+
+/// Keeps `git status` out of submodule work trees. Moved submodule HEADs are still reported.
+pub const IGNORE_SUBMODULE_CONTENTS: &str = "--ignore-submodules=dirty";
 
 /// Runs a prepared command with bounded execution and pipe draining.
 pub fn run_output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, GitError> {
@@ -141,8 +149,15 @@ impl GitRunner {
     /// and empty output (never log raw stderr).
     pub fn run_output(&self, dir: &Path, args: &[&str]) -> Result<Output, GitError> {
         // Status can invoke clean/process drivers even with hooks and fsmonitor disabled.
-        if args.first() == Some(&"status") && self.has_configured_filter(dir)? {
-            return Err(GitError::UnsafeFilter);
+        // It also runs a second `git status` in each submodule, which reads that
+        // submodule's own config.
+        if args.first() == Some(&"status") {
+            if self.has_configured_filter(dir)? {
+                return Err(GitError::UnsafeFilter);
+            }
+            if !args.contains(&IGNORE_SUBMODULE_CONTENTS) && self.submodule_filter_possible(dir)? {
+                return Err(GitError::UnsafeSubmoduleFilter);
+            }
         }
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(dir)
@@ -193,6 +208,33 @@ impl GitRunner {
         }
     }
 
+    /// Whether any checked-out submodule below `dir` configures a filter, or cannot be
+    /// inspected well enough to rule one out.
+    fn submodule_filter_possible(&self, dir: &Path) -> Result<bool, GitError> {
+        let list = |repo: &Path| {
+            self.run_bytes(repo, &["ls-files", "--stage", "-z"])
+                .and_then(|bytes| parse_gitlink_paths(&bytes))
+                .map(|links| {
+                    links
+                        .into_iter()
+                        .map(|link| repo.join(link))
+                        .filter(|path| std::fs::symlink_metadata(path.join(".git")).is_ok())
+                        .collect::<Vec<PathBuf>>()
+                })
+        };
+        let mut pending = list(dir)?;
+        while let Some(submodule) = pending.pop() {
+            if self.has_configured_filter(&submodule).unwrap_or(true) {
+                return Ok(true);
+            }
+            match list(&submodule) {
+                Ok(nested) => pending.extend(nested),
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// Runs `git` with hardened read-only, local-only flags, sanitized env, and a timeout.
     pub fn run_bytes(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
         let output = self.run_output(dir, args)?;
@@ -229,6 +271,28 @@ fn bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, GitError> {
             std::str::from_utf8(bytes).map_err(|_| GitError::MalformedOutput("non-UTF-8 path"))?;
         Ok(PathBuf::from(s))
     }
+}
+
+/// Parses `git ls-files --stage -z` and returns the paths of gitlinks (submodules).
+pub fn parse_gitlink_paths(out: &[u8]) -> Result<Vec<PathBuf>, GitError> {
+    if out.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(records) = out.strip_suffix(b"\0") else {
+        return Err(GitError::MalformedOutput(
+            "ls-files output missing NUL terminator",
+        ));
+    };
+    let mut paths = Vec::new();
+    for record in records.split(|&b| b == 0) {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return Err(GitError::MalformedOutput("missing tab in ls-files record"));
+        };
+        if record.starts_with(b"160000 ") {
+            paths.push(bytes_to_pathbuf(&record[tab + 1..])?);
+        }
+    }
+    Ok(paths)
 }
 
 /// Parses `git rev-parse --is-inside-work-tree`.
@@ -877,6 +941,21 @@ mod tests {
         assert!(parse_absolute_dir(multi.as_bytes()).is_err());
         let with_nul = format!("{}\0\n", valid_dir.display());
         assert!(parse_absolute_dir(with_nul.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn parse_gitlink_paths_returns_only_submodules() {
+        let oid = "a".repeat(40);
+        let listing =
+            format!("100644 {oid} 0\tREADME\0160000 {oid} 0\tlibs/a b\0100755 {oid} 0\t160000 x\0");
+        assert_eq!(
+            parse_gitlink_paths(listing.as_bytes()).unwrap(),
+            vec![PathBuf::from("libs/a b")]
+        );
+        assert!(parse_gitlink_paths(b"").unwrap().is_empty());
+        assert!(parse_gitlink_paths(b"160000 abc 0\tsub").is_err());
+        assert!(parse_gitlink_paths(b"160000 abc 0 sub\0").is_err());
+        assert!(parse_gitlink_paths(b"160000 abc 0\t\0").is_err());
     }
 
     #[test]

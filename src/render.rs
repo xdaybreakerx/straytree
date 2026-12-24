@@ -856,8 +856,13 @@ fn format_overview_state_cell(wt: &WorktreeReport) -> String {
                 .iter()
                 .find(|f| f.code == EvidenceCode::DirtyWorktree)
                 .and_then(|f| f.count);
+            let partly_skipped = wt
+                .findings
+                .iter()
+                .any(|f| f.failure_context == Some(FailureContext::StatusSkippedRepoFilter));
             match dirty_count {
                 Some(n) => format!("dirty {n}"),
+                None if partly_skipped => "skipped".to_owned(),
                 None => "clean".to_owned(),
             }
         }

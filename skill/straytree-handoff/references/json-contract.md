@@ -52,7 +52,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | `review` | int | Count of **stores** with `status == "review"`. **Can be `0` while `review` findings exist inside `unknown` stores.** |
 | `unknown` | int | Count of **stores** with `status == "unknown"` |
 | `stores_scanned` | int | Total deduplicated stores (`ok + review + unknown`) |
-| `worktrees_scanned` | int | Total `worktrees[]` entries across all stores: registered worktrees plus checkouts found where no registration points |
+| `worktrees_scanned` | int | Total `worktrees[]` entries across all stores: registered worktrees plus checkouts found where no registration points. A folder with a replaced registration counts twice |
 | `worktrees_outside_root` | int | Registered worktrees whose canonical path lies outside the scan root(s) |
 | `reclaimable_cache_bytes` | int | Sum of known rebuildable cache bytes; **`0` placeholder when `collectors.weight == "not_requested"`** |
 | `live_processes` | int | Total matched live processes; **`0` placeholder when `collectors.processes == "not_requested"`** |
@@ -75,12 +75,13 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | Field | Type | Always present | Notes |
 | :--- | :--- | :---: | :--- |
 | `worktree_id` | string | yes | Positional opaque ID within its store (`wt-01`, `wt-02`, ...) |
-| `path` | string | unredacted only | Canonical worktree path; **omitted when `redacted: true`**. Canonicalize orchestrator paths before joining. |
+| `path` | string | unredacted only | Canonical worktree path; **omitted when `redacted: true`**. Canonicalize orchestrator paths before joining. Not unique: an entry with `replaced_by` has the same path as the entry it names |
 | `outside_scan_root` | bool | yes | `true` if the registered worktree sits outside every scanned root |
 | `bare` | bool | when `true` | Omitted when `false` |
 | `detached` | bool | when `true` | Omitted when `false` |
-| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable`. A folder moved by hand has a second entry at its current path when that path was scanned; if it was moved onto another registered path, that path's entry is the moved folder, reported with the `head` its `.git` file leads to |
-| `moved_to` | string | on some `stale` entries | `worktree_id`, in the same store, of the entry this missing folder moved to. Set only when the old folder is gone and exactly one folder's `.git` still points at this registration, counting every folder the scan looked into, for any store, including outside the scanned paths; branch and commit are not used. `.git` is read as Git reads it, including folders Git could not resolve; if one cannot be read safely (permissions, or not a regular file), nothing in the store is linked. A `.git` file over Git's 1 MiB limit claims nothing. Omitted otherwise, which does not show the folder was deleted: it may be outside the scanned paths, or several copies may claim it |
+| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable`, or holds another checkout (`replaced_by`). A folder moved by hand has a second entry at its current path when that path was scanned; if it was moved or copied onto another registered path, that path's entry is the checkout now there, reported with the `head` its `.git` file leads to, and the registration it replaced has a `stale` entry of its own with `replaced_by` |
+| `moved_to` | string | on some `stale` entries | `worktree_id`, in the same store, of the entry this missing folder moved to. Set only when the old folder is gone, or holds another checkout (`replaced_by`), and exactly one folder's `.git` still points at this registration, counting every folder the scan looked into, for any store, including outside the scanned paths; branch and commit are not used. `.git` is read as Git reads it, including folders Git could not resolve; if one cannot be read safely (permissions, or not a regular file), nothing in the store is linked. A `.git` file over Git's 1 MiB limit claims nothing. Omitted otherwise, which does not show the folder was deleted: it may be outside the scanned paths, or several copies may claim it |
+| `replaced_by` | string | on some `stale` entries | `worktree_id`, in the same store, of the entry now in this registration's folder: that folder's `.git` leads to a different registration of this repository. The entry records what the old registration still holds, at the same path, and always follows the entry it names. Nothing in the folder is evidence about it. With `moved_to` as well, its own folder was found elsewhere. A folder that now holds another repository's checkout is not detected |
 | `reclaimable_cache_bytes` | int | yes | Rebuildable cache bytes in this worktree, excluding checkouts nested inside it; `0` when `--weight` was not requested |
 | `live_process_count` | int | yes | Matched processes with `cwd` inside this worktree, counted for the innermost checkout only; `0` when `--processes` was not requested |
 | `live_processes` | array | when non-empty | `ProcessInfo[]`: `{ pid: int, command: string, ports?: int[] }` (`ports` omitted when empty; CLI args are never emitted) |
@@ -102,7 +103,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | `code` | Typical scope | `severity` | `certainty` | `next_check` |
 | :--- | :--- | :--- | :--- | :--- |
 | `dirty_worktree` | worktree | `review` | `confirmed` | `git status --short` |
-| `detached_tip_outside_cached_refs` | worktree | `review` | `local_cache_only` | `git log --oneline -5 HEAD --not --remotes` |
+| `detached_tip_outside_cached_refs` | worktree | `review` | `local_cache_only` | `git log --oneline -5 HEAD --not --remotes`; omitted on a `stale` entry, which has no checkout to run it in |
 | `detached_head_clean_on_cached_ref` | worktree | `ok` | `local_cache_only` | *(omitted)* |
 | `branch_outside_cached_refs` | store | `review` | `uncertain_may_be_squash_merged_or_stale_fetch` | `git log --oneline --branches --not --remotes` |
 | `branch_missing_upstream` | store | `review` | `confirmed` | `git branch -vv` |
@@ -120,7 +121,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 
 ## Snapshot identity (`--identity-key FILE`)
 
-`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. Positional IDs do not. Compare keyed reports only when their keys and coverage match. `config_digest` covers the Straytree config file, not the user's global Git ignore file, so a change there can move files between `dirty_worktree` and the `ignored_*` codes. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
+`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. `worktree_key` follows the path, except that an entry with `replaced_by` has a different key from the entry now at its path. Positional IDs do not. Compare keyed reports only when their keys and coverage match. `config_digest` covers the Straytree config file, not the user's global Git ignore file, so a change there can move files between `dirty_worktree` and the `ignored_*` codes. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
 
 ## Redaction
 
@@ -133,7 +134,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | :--- | :--- | :--- |
 | top level | `base` | Present with `--base`: `{label?, present_in_stores, absent_in_stores}`. `label` is omitted under `--redact` |
 | `stores[]` | `branches[]` | One per local branch in `br-NN` order: `{branch_id, label?, worktree_id?, has_upstream, outside_cached_count, tip_committed_unix, vs_base?}` |
-| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}`. On a `stale` entry, as recorded by the registration. `unborn` when the recorded branch has no commits, including a branch since deleted; omitted when a detached commit no longer exists |
+| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}`. On a `stale` entry, as recorded by the registration. Omitted when the folder's `HEAD` could not be read, with a `git_command_failed` finding. `unborn` when the recorded branch has no commits, including a branch since deleted; omitted when a detached commit no longer exists |
 | `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given. A `stale` entry has no `vs_base`; its `tip_committed_unix` is omitted when the recorded commit or branch no longer exists, and `null` with a `tip_timestamp_check` finding when the check failed |
 | `findings[]` | `branch` | `{branch_id, label?, worktree_id?}` on branch-scoped findings. Join to `store.branches[]` by `branch_id` |
 | `findings[]` | `dirty_breakdown` | `{total, tracked, staged, unstaged, staged_and_unstaged, conflicts, untracked, untracked_dirs}`; `total == count` |

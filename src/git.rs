@@ -788,6 +788,9 @@ pub struct PorcelainWorktree {
     pub head_unborn: bool,
     pub head_oid: Option<String>,
     pub branch: Option<String>,
+    /// Never set by Git: the folder is now another registration's checkout, and this is
+    /// what the registration that lists it still records.
+    pub replaced: bool,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -837,6 +840,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 head_unborn: false,
                 head_oid: None,
                 branch: None,
+                replaced: false,
             });
             continue;
         }

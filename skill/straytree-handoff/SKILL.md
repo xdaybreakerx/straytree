@@ -63,6 +63,8 @@ Always carry certainty caveats into the handoff summary:
 
 A `stale` entry can be a folder that was moved by hand. When it has `moved_to`, it and the entry with that `worktree_id` in the same store are one worktree: report them once, at the new path, and hold any pruning, which would delete the Git data the moved folder still needs. Do not match entries by branch or commit to decide that a folder moved. When `moved_to` is absent but a match still looks possible (another entry with the same branch as the missing entry's `head`, copies of the folder, a session record naming another path, or parent folders that were not scanned), say it is unconfirmed and hold pruning too.
 
+A `stale` entry with `replaced_by` is a registration whose folder now holds a different worktree of the same repository. Both entries have the same path, so join sessions for the folder to the entry without `replaced_by`. Report what the old registration records (`head`, `tip_committed_unix`, `detached_tip_outside_cached_refs`), and hold pruning: the registration may be all that still points at those commits.
+
 ## 4. Join with orchestrator session evidence
 
 Canonicalize paths (resolve symlinks, expand `~`, normalize macOS `/private/var` vs `/var`) before matching orchestrator records to each `worktree.path` (including `outside_scan_root: true` entries).

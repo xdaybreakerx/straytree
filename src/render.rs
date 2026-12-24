@@ -1320,6 +1320,28 @@ pub fn format_finding_plain(
     }
 }
 
+/// What both views say about the registration whose folder now holds another checkout.
+/// A branch's commits are counted where the branch is listed.
+fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
+    let lead = "another worktree now sits in this folder";
+    let unpushed = wt
+        .findings
+        .iter()
+        .find(|f| f.code == EvidenceCode::DetachedTipOutsideCachedRefs)
+        .and_then(|f| f.commit_count);
+    match (unpushed, &wt.head) {
+        (Some(n), _) => format!(
+            "{lead}; the old one had {n} {} not on any remote (detached, stale registration)",
+            plural(n, "commit", "commits")
+        ),
+        (None, WorktreeHead::Branch(br)) => format!(
+            "{lead}; the old one was on branch {} (stale registration)",
+            branch_display_name(br, redacted)
+        ),
+        _ => format!("{lead} (stale registration)"),
+    }
+}
+
 /// Whether commits in this store were counted against cached remote-tracking refs.
 fn remote_compared(st: &StoreReport) -> bool {
     let no_comparison = st.findings.iter().any(|f| {
@@ -1766,12 +1788,35 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
             }
         }
 
+        // A replaced registration shares its folder's row. One that was moved rather than
+        // lost was dealt with above.
+        for (old, wt) in st.worktrees.iter().enumerate() {
+            if wt.moved_to.is_some() {
+                continue;
+            }
+            if let Some(&now) = wt
+                .replaced_by
+                .as_deref()
+                .and_then(|id| wt_id_to_idx.get(id))
+            {
+                wt_review[old].clear();
+                wt_review[now].push(replaced_registration_phrase(wt, report.redacted));
+                wt_has_detached_phrase[now] |= wt_has_detached_phrase[old];
+                for phrase in std::mem::take(&mut wt_unknown[old]) {
+                    wt_unknown[now].push(format!("old registration: {phrase}"));
+                }
+            }
+        }
+
         // 3. Emit worktree rows into the appropriate groups
         let include_weight = report.collectors.weight != CollectorStatus::NotRequested;
         let include_base = report.collectors.base != CollectorStatus::NotRequested;
 
         for (idx, wt) in st.worktrees.iter().enumerate() {
-            if wt.moved_to.is_some() && wt_review[idx].is_empty() && wt_unknown[idx].is_empty() {
+            if (wt.moved_to.is_some() || wt.replaced_by.is_some())
+                && wt_review[idx].is_empty()
+                && wt_unknown[idx].is_empty()
+            {
                 continue;
             }
             let label = short_worktree_name(st, wt, &path_ctx, report.redacted);
@@ -2201,6 +2246,18 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                         worktree_label(new, &path_ctx)
                     );
                 }
+                if f.code == EvidenceCode::StaleWorktreeRegistration
+                    && let Some(now) = st
+                        .worktrees
+                        .iter()
+                        .find(|w| wt.replaced_by.as_deref() == Some(w.worktree_id.as_str()))
+                {
+                    detail = format!(
+                        "{}; the folder is now {}; {detail}",
+                        replaced_registration_phrase(wt, report.redacted),
+                        worktree_label(now, &path_ctx)
+                    );
+                }
                 let hint = format_worktree_next_check(st, wt, f);
                 let _ = writeln!(
                     out,
@@ -2517,6 +2574,7 @@ mod tests {
             tip_committed: TipTimestamp::NotApplicable,
             vs_base: BaseComparison::NotRequested,
             moved_to: None,
+            replaced_by: None,
         };
 
         let path_ctx = PathDisplayContext {

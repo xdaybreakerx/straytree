@@ -13,6 +13,7 @@ use straytree::config::UserConfig;
 use straytree::model::{
     EvidenceCode, FailureContext, Finding, Report, StoreReport, WorktreeHead, WorktreeReport,
 };
+use straytree::render::render_human_report;
 use tempfile::TempDir;
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {
@@ -257,10 +258,14 @@ fn submodule_filters_never_run_and_parent_findings_survive() {
         let parent = &worktree(&report, &app).1.findings;
         assert!(has(parent, EvidenceCode::DirtyWorktree));
         assert!(has_failure(parent, FailureContext::StatusSkippedRepoFilter));
-        assert!(has_failure(
-            &worktree(&report, &submodule).1.findings,
-            FailureContext::StatusSkippedRepoFilter
-        ));
+        let text = render_human_report(&report, false, false);
+        for row in [
+            "submodule files not checked (possible Git filter)",
+            "files not checked (Git filter configured)",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
+        assert_eq!(text.matches(FILTER_ADVICE).count(), 1, "{text}");
     }
 }
 
@@ -664,3 +669,42 @@ fn bare_hub_with_a_git_pointer_file_reads_stashes() {
     assert_eq!(report.exit_code, 1);
     assert_eq!(report.stores[0].stashes, Some(1));
 }
+
+#[test]
+fn skipped_file_advice_covers_submodules_and_names_what_was_skipped() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    clone_with_origin(&fx, &app);
+    let lib = fx.add_submodule(&app, "lib");
+    git(&lib, &["config", "filter.fixture.clean", "cat"]);
+
+    // The parent's status fails for another reason: its own files are not blamed on a filter.
+    let tree = Command::new("git")
+        .current_dir(&app)
+        .args(["rev-parse", "HEAD^{tree}"])
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let tree = tree.trim();
+    fs::remove_file(app.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+    let report = scan(&fx.ws);
+    assert!(has_failure(
+        &worktree(&report, &app).1.findings,
+        FailureContext::StatusCheck
+    ));
+    let text = render_human_report(&report, false, false);
+    let parent = text
+        .lines()
+        .find(|l| l.starts_with("  app "))
+        .expect("parent row");
+    assert!(
+        parent.contains("submodule files not checked (possible Git filter)"),
+        "{text}"
+    );
+    assert!(!parent.contains("Git filter configured"), "{text}");
+    assert!(text.contains(FILTER_ADVICE), "{text}");
+}
+
+const FILTER_ADVICE: &str = "Straytree doesn't run programs a repository names for Git. \
+     If you trust a skipped repository and its submodules, run git status there.\n";

@@ -300,14 +300,17 @@ fn grouping_order_omits_empty_groups_and_all_clean_says_so_plainly() {
     assert!(txt_clean.contains("Nothing found (2) — all checked worktrees look clean."));
     assert!(txt_clean.contains("0 need a look · 0 couldn't check · 2 nothing found (exit 0)"));
     assert!(
-        !txt_clean.contains("Compared with your last fetch only."),
-        "cached-refs caveat must be omitted when no unpushed commits or --base exist:\n{txt_clean}"
+        txt_clean.contains("Compared with your last fetch only. Nothing was fetched.\n"),
+        "a clean scan with a remote must keep the cached-refs caveat:\n{txt_clean}"
     );
+    assert!(!txt_clean.contains("squash-merged"), "{txt_clean}");
     assert!(
         txt_clean
             .contains("Straytree can't tell whether an agent or person is still using a worktree.")
     );
-    assert!(txt_clean.contains("More: --verbose for details and commands, --json for tools."));
+    assert!(txt_clean.contains(
+        "More: --verbose for details and commands, --json for tools, --help for other options."
+    ));
 
     // 2. Add a dirty file (review) and an unborn/no-remote repo (unknown + review) -> all 3 groups in strict order.
     fs::write(clean1.join("draft.txt"), "wip\n").unwrap();
@@ -632,7 +635,7 @@ fn redaction_leaks_zero_secrets_and_determinism_holds_in_short_default() {
     let stdout = String::from_utf8_lossy(&j1.stdout);
     assert_no_forbidden_words(&stdout, "short redacted");
     assert!(stdout.contains("IDs (store-NN, wt-NN, br-NN)"));
-    assert!(stdout.contains("straytree --weight --base <ref> --config <file> <same paths>"));
+    assert!(stdout.contains("straytree --weight --json --base <ref> --config <file> <same paths>"));
 }
 
 #[test]
@@ -744,4 +747,260 @@ fn outside_root_home_abbreviation_multi_root_and_optional_collectors_in_short_de
     let bad_cfg = run_cli(&["--config", "/no/such/config/file.json"]);
     assert_eq!(bad_cfg.status.code(), Some(78));
     assert!(bad_cfg.stdout.is_empty());
+}
+
+const CLEAN_NOTE: &str = "Compared with your last fetch only. Nothing was fetched.\n";
+
+fn short_view(args: &[&str]) -> String {
+    let out = run_cli(args);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_no_forbidden_words(&text, "short view");
+    text
+}
+
+fn commit(dir: &Path, file: &str) {
+    fs::write(dir.join(file), file).unwrap();
+    git_setup(dir, &["add", file]);
+    git_setup(dir, &["commit", "-m", file]);
+}
+
+#[test]
+fn clean_scan_notes_cached_refs_only_when_a_remote_was_compared() {
+    let tmp = TempDir::new().unwrap();
+    let with_remote = tmp.path().join("with-remote");
+    init_origin_and_clone(tmp.path(), &with_remote, "app");
+    let text = short_view(&["--color=never", with_remote.to_str().unwrap()]);
+    assert!(text.contains("0 need a look"), "{text}");
+    assert!(text.contains(CLEAN_NOTE), "{text}");
+
+    // No remote and no commits: nothing is said about remotes.
+    let without = tmp.path().join("without-remote");
+    let local = without.join("local");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    let text = short_view(&["--color=never", without.to_str().unwrap()]);
+    assert!(text.contains("no remote configured"), "{text}");
+    assert!(!text.contains("Compared with your last fetch"), "{text}");
+}
+
+#[test]
+fn cached_refs_note_follows_what_was_compared_with_remote_refs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let clean = root.join("clean");
+    init_origin_and_clone(root, &clean, "app");
+
+    let no_remote = root.join("no-remote");
+    let local = no_remote.join("local");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    commit(&local, "a.txt");
+
+    let detached = root.join("detached");
+    let local = detached.join("local");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    commit(&local, "a.txt");
+    git_setup(&local, &["checkout", "--detach"]);
+    commit(&local, "b.txt");
+
+    // A bare clone has a remote but no fetch refspec.
+    let no_refspec = root.join("no-refspec");
+    let (origin, _) = init_origin_and_clone(root, &root.join("seed"), "hub");
+    fs::create_dir_all(&no_refspec).unwrap();
+    git_setup(
+        &no_refspec,
+        &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
+    );
+
+    // Leftover remote-tracking refs and no refspec: ahead/behind counts still use them.
+    let leftover = root.join("leftover");
+    fs::create_dir_all(&leftover).unwrap();
+    git_setup(
+        &leftover,
+        &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
+    );
+    git_setup(
+        &leftover.join("hub.git"),
+        &[
+            "fetch",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    let text = short_view(&[
+        "--color=never",
+        "--base",
+        "origin/main",
+        leftover.to_str().unwrap(),
+    ]);
+    assert!(text.contains("behind origin/main"), "{text}");
+    assert!(text.contains(CLEAN_NOTE), "{text}");
+
+    for (ws, noted) in [
+        (&clean, true),
+        (&no_remote, false),
+        (&detached, false),
+        (&no_refspec, true),
+    ] {
+        for redact in [false, true] {
+            let mut args = vec!["--color=never"];
+            if redact {
+                args.push("--redact");
+            }
+            args.push(ws.to_str().unwrap());
+            let text = short_view(&args);
+            let claims = text.contains("on any remote");
+            assert_eq!(claims, ws != &clean, "{text}");
+            // With no remote, "not on any remote" is simply true.
+            assert_eq!(
+                text.contains("Compared with your last fetch only."),
+                noted,
+                "{text}"
+            );
+            if !noted {
+                assert!(!text.contains("squash-merged"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_upstream_says_whether_commits_are_on_a_remote() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    let (_, app) = init_origin_and_clone(tmp.path(), &ws, "app");
+
+    git_setup(&app, &["branch", "--no-track", "none-missing", "main"]);
+    git_setup(&app, &["checkout", "-b", "some-missing"]);
+    commit(&app, "s1.txt");
+    commit(&app, "s2.txt");
+    git_setup(&app, &["checkout", "-b", "count-unknown", "main"]);
+    commit(&app, "u1.txt");
+    let parent = Command::new("git")
+        .current_dir(&app)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let parent = String::from_utf8(parent.stdout).unwrap();
+    let parent = parent.trim();
+    commit(&app, "u2.txt");
+    git_setup(&app, &["checkout", "main"]);
+    // A missing parent commit makes the count fail for this branch only.
+    fs::remove_file(
+        app.join(".git/objects")
+            .join(&parent[..2])
+            .join(&parent[2..]),
+    )
+    .unwrap();
+
+    let text = short_view(&["--color=never", ws.to_str().unwrap()]);
+    for (branch, phrase) in [
+        (
+            "none-missing",
+            "no upstream set, 0 commits not on any remote",
+        ),
+        (
+            "some-missing",
+            "2 commits not on any remote, no upstream set",
+        ),
+        ("count-unknown", "no upstream set, unpushed commits unknown"),
+        (
+            "count-unknown",
+            "could not check branch commits against remotes",
+        ),
+    ] {
+        let label = format!("branch {branch} ");
+        assert!(
+            text.lines()
+                .any(|l| l.contains(&label) && l.ends_with(phrase)),
+            "missing `{phrase}` for {branch}:\n{text}"
+        );
+    }
+    // One phrase per branch, not the count twice.
+    assert_eq!(text.matches("2 commits").count(), 1, "{text}");
+}
+
+#[test]
+fn redacted_hint_command_maps_every_id_in_the_redacted_report() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    let (_, app) = init_origin_and_clone(tmp.path(), &ws, "app");
+    init_origin_and_clone(tmp.path(), &ws, "lib");
+    git_setup(&app, &["branch", "--no-track", "spare", "main"]);
+    let feature = tmp.path().join("feature");
+    git_setup(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat",
+            feature.to_str().unwrap(),
+            "main",
+        ],
+    );
+    commit(&feature, "f.txt");
+
+    let ws_s = ws.to_str().unwrap();
+    let red = short_view(&[
+        "--redact",
+        "--weight",
+        "--timeout",
+        "30",
+        "--jobs",
+        "2",
+        "--color=never",
+        ws_s,
+    ]);
+    let command = red
+        .lines()
+        .find_map(|l| l.split_once("Map locally: straytree "))
+        .expect("redacted hint")
+        .1;
+    let mut args: Vec<&str> = command
+        .strip_suffix(" <same paths>")
+        .unwrap()
+        .split(' ')
+        .collect();
+    assert_eq!(command, "--timeout 30 --weight --json <same paths>");
+    args.push(ws_s);
+    let json: Value = serde_json::from_slice(&run_cli(&args).stdout).unwrap();
+
+    let mut mapped = 0;
+    let mut store = String::new();
+    // Rows read `store-01/wt-01 …` or `store-01 · branch br-02 …`.
+    for token in red
+        .lines()
+        .filter(|l| l.starts_with("  store-") || l.starts_with("  Nothing"))
+        .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+    {
+        let (list, key, name) = match token.split_once('-').map(|(kind, _)| kind) {
+            Some("store") => {
+                store = token.to_owned();
+                continue;
+            }
+            Some("wt") => ("worktrees", "worktree_id", "path"),
+            Some("br") => ("branches", "branch_id", "label"),
+            _ => continue,
+        };
+        let found = json["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["store_id"] == store.as_str())
+            .unwrap_or_else(|| panic!("{store} not mapped"));
+        assert!(found["path"].is_string(), "{store} has no path");
+        assert!(
+            found[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e[key] == token && e[name].is_string()),
+            "{store} {token} not mapped by `{command}`:\n{red}"
+        );
+        mapped += 1;
+    }
+    assert!(mapped >= 4, "expected worktree and branch IDs:\n{red}");
 }

@@ -777,6 +777,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         base_ref_key,
         scan_now_unix,
         has_config: opts.has_config,
+        timeout_secs: opts.timeout.map(|t| t.as_secs()),
     }
 }
 

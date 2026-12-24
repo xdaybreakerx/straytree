@@ -2,9 +2,11 @@
 //! config, and work inside the scan roots is reported or explicitly left unchecked.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -418,6 +420,242 @@ fn bare_repository_carried_inside_a_clone_is_never_opened() {
     let report = scan(&fx.ws);
     assert_eq!(report.summary.stores_scanned, 1);
     assert_eq!(report.stores[0].worktrees.len(), 1);
+}
+
+/// A Git that notes the folder of every call in `git.log`, then runs `before` and the real
+/// Git.
+fn recording_git(fx: &Fixture, before: &str) -> PathBuf {
+    let shim = fx.root.join("recording-git");
+    let log = fx.root.join("git.log");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\npwd -P >> '{}'\n{before}\nexec git \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    common::warm_up(&shim);
+    let _ = fs::remove_file(log);
+    shim
+}
+
+/// Scans with [`recording_git`], and returns the folders Git ran in.
+fn scan_recording(fx: &Fixture, shim: &Path, root: &Path) -> (Report, Vec<PathBuf>) {
+    let log = fx.root.join("git.log");
+    let _ = fs::remove_file(&log);
+    let report = scan_with(
+        root,
+        AuditOptions {
+            git_bin: Some(shim.to_path_buf()),
+            ..AuditOptions::default()
+        },
+    );
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    (report, calls.lines().map(PathBuf::from).collect())
+}
+
+/// Whether `path` is `dir` or below it, however either is spelled.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let id = |p: &Path| fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    path.ancestors().any(|a| id(a) == id(dir))
+}
+
+/// A clone that carries a bare repository as tracked files, under `fixtures/evil.git`.
+fn clone_carrying_a_bare_repository(fx: &Fixture) -> PathBuf {
+    let seed = fx.root.join("seeds/app");
+    let origin = clone_with_origin(fx, &seed);
+    let evil = seed.join("fixtures/evil.git");
+    git(
+        &seed,
+        &["init", "--bare", "-b", "main", "fixtures/evil.git"],
+    );
+    // Git would run this if it opened the repository and then looked at files.
+    let program = fx.canary_program("fsmonitor", "exit 1");
+    git(&evil, &["config", "core.fsmonitor", &program]);
+    // Empty folders are not cloned, and a repository needs these two.
+    fs::write(evil.join("objects/keep"), "").unwrap();
+    fs::write(evil.join("refs/keep"), "").unwrap();
+    git(&seed, &["add", "-f", "fixtures"]);
+    git(&seed, &["commit", "-m", "carry a bare repository"]);
+    git(&seed, &["push"]);
+
+    let app = fx.ws.join("app");
+    git(
+        &fx.root,
+        &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
+    );
+    app
+}
+
+#[test]
+fn tracked_bare_repository_is_never_opened_from_inside_its_checkout() {
+    let fx = Fixture::new();
+    let app = clone_carrying_a_bare_repository(&fx);
+    let evil = app.join("fixtures/evil.git");
+    assert!(evil.join("HEAD").is_file() && evil.join("refs").is_dir());
+    let shim = recording_git(&fx, "");
+
+    let mut roots = vec![
+        app.clone(),
+        app.join("fixtures"),
+        evil.clone(),
+        evil.join("objects"),
+    ];
+    // Where names ignore case, the root need not be spelled as the index has it.
+    if app.join("FIXTURES").exists() {
+        roots.push(app.join("FIXTURES"));
+        roots.push(app.join("FIXTURES/EVIL.GIT"));
+    }
+    for root in roots {
+        let (report, calls) = scan_recording(&fx, &shim, &root);
+        assert_eq!(report.summary.stores_scanned, 1, "{root:?}");
+        assert_eq!(report.summary.worktrees_scanned, 1, "{root:?}");
+        assert_eq!(report.exit_code, 0, "{root:?}");
+        assert!(!calls.is_empty(), "{root:?}");
+        let opened: Vec<_> = calls.iter().filter(|dir| is_inside(dir, &evil)).collect();
+        assert!(opened.is_empty(), "{root:?}: Git ran in {opened:?}");
+        assert!(!fx.canary().exists(), "{root:?}");
+    }
+}
+
+#[test]
+fn scan_root_laid_out_as_a_git_directory_is_never_opened() {
+    let fx = Fixture::new();
+    let seed = fx.root.join("seeds/app");
+    let origin = clone_with_origin(&fx, &seed);
+    git(&seed, &["init", "--bare", "-b", "main", "carried.git"]);
+    let carried = seed.join("carried.git");
+    git(&carried, &["config", "straytree.carried", "yes"]);
+    fs::write(carried.join("objects/keep"), "").unwrap();
+    fs::write(carried.join("refs/keep"), "").unwrap();
+    // Git takes `admin` for a Git directory that shares `carried.git`, config included.
+    fs::create_dir_all(seed.join("admin")).unwrap();
+    fs::write(seed.join("admin/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(seed.join("admin/commondir"), "../carried.git\n").unwrap();
+    git(&seed, &["add", "-f", "admin", "carried.git"]);
+    let library = clone_with_origin(&fx, &fx.root.join("seeds/library"));
+    git(
+        &seed,
+        &["submodule", "add", library.to_str().unwrap(), "admin/sub"],
+    );
+    git(&seed, &["commit", "-m", "carry a Git directory"]);
+    git(&seed, &["push"]);
+    let app = fx.ws.join("app");
+    git(
+        &fx.root,
+        &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
+    );
+    git(&app, &["submodule", "update", "--init"]);
+    fs::write(app.join("draft.txt"), "work\n").unwrap();
+    git(&app, &["add", "draft.txt"]);
+
+    // Git reports the settings it reads in its trace.
+    let trace = fx.root.join("trace.json");
+    let shim = recording_git(
+        &fx,
+        &format!(
+            "export GIT_TRACE2_EVENT='{}' GIT_TRACE2_CONFIG_PARAMS='straytree.*'",
+            trace.display()
+        ),
+    );
+    let read_carried_config =
+        || fs::read_to_string(&trace).is_ok_and(|text| text.contains("straytree.carried"));
+    Command::new(&shim)
+        .args(["ls-files"])
+        .current_dir(app.join("admin"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(read_carried_config(), "fixture does not reach the config");
+
+    let mut roots = vec![app.join("admin")];
+    if app.join("ADMIN").exists() {
+        roots.push(app.join("ADMIN"));
+    }
+    for root in roots {
+        fs::remove_file(&trace).unwrap();
+        let (report, _) = scan_recording(&fx, &shim, &root);
+        assert!(trace.exists(), "{root:?}");
+        assert!(!read_carried_config(), "{root:?}");
+        assert_eq!(report.exit_code, 1, "{root:?}");
+        let (_, wt) = worktree(&report, &app);
+        assert!(has(&wt.findings, EvidenceCode::DirtyWorktree), "{root:?}");
+    }
+}
+
+#[test]
+fn bare_repository_is_not_opened_when_tracking_cannot_be_checked() {
+    let fx = Fixture::new();
+    let app = clone_carrying_a_bare_repository(&fx);
+    let shim = recording_git(&fx, "case \" $* \" in *\" ls-files -z \"*) exit 1;; esac");
+
+    let (report, calls) = scan_recording(&fx, &shim, &app.join("fixtures"));
+    assert_eq!(report.exit_code, 2);
+    assert!(has_failure(
+        &report.unscoped_errors,
+        FailureContext::CommonDirCheck
+    ));
+    let evil = app.join("fixtures/evil.git");
+    assert!(!calls.iter().any(|dir| is_inside(dir, &evil)));
+}
+
+#[test]
+fn untracked_bare_repositories_below_a_home_checkout_are_still_scanned() {
+    let fx = Fixture::new();
+    // A dotfiles repository around the folder of repositories.
+    git(&fx.root, &["init", "-b", "main"]);
+    commit_file(&fx.root, ".profile", "dotfiles\n");
+    let origin = clone_with_origin(&fx, &fx.root.join("seeds/app"));
+    let bare = fx.ws.join("app.git");
+    git(
+        &fx.root,
+        &[
+            "clone",
+            "--bare",
+            origin.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    // Outside the scan root, so only the bare repository leads to it.
+    let linked = fx.root.join("elsewhere");
+    git(
+        &bare,
+        &["worktree", "add", "-b", "feat", linked.to_str().unwrap()],
+    );
+    fs::write(linked.join("draft.txt"), "work\n").unwrap();
+    let shim = recording_git(&fx, "");
+
+    for root in [&fx.ws, &bare] {
+        let (report, calls) = scan_recording(&fx, &shim, root);
+        assert_eq!(report.summary.stores_scanned, 1, "{root:?}");
+        let (_, wt) = worktree(&report, &linked);
+        assert!(has(&wt.findings, EvidenceCode::DirtyWorktree), "{root:?}");
+        assert!(calls.iter().any(|dir| is_inside(dir, &bare)), "{root:?}");
+    }
+}
+
+#[test]
+fn bare_hub_is_scanned_from_the_hub_its_repository_and_a_worktree() {
+    let fx = Fixture::new();
+    let origin = clone_with_origin(&fx, &fx.root.join("seeds/app"));
+    let hub = fx.ws.join("app");
+    fs::create_dir_all(&hub).unwrap();
+    git(
+        &hub,
+        &["clone", "--bare", origin.to_str().unwrap(), ".bare"],
+    );
+    fs::write(hub.join(".git"), "gitdir: ./.bare\n").unwrap();
+    git(&hub, &["worktree", "add", "main", "main"]);
+    fs::write(hub.join("main/draft.txt"), "work\n").unwrap();
+
+    for root in [hub.clone(), hub.join(".bare"), hub.join("main")] {
+        let report = scan(&root);
+        assert_eq!(report.summary.stores_scanned, 1, "{root:?}");
+        let (_, wt) = worktree(&report, &hub.join("main"));
+        assert!(has(&wt.findings, EvidenceCode::DirtyWorktree), "{root:?}");
+    }
 }
 
 #[test]

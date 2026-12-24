@@ -197,6 +197,8 @@ fn has_git_entry(dir: &Path) -> bool {
 /// Checkouts are walked too, because clones and submodules inside them are separate
 /// repositories. Bare repositories are only accepted outside checkouts: a clone can carry
 /// a bare repository, config included, as ordinary tracked files, but never a `.git` entry.
+/// A root inside a checkout needs [`join_enclosing_checkout`] as well, because the walk
+/// does not see what is above the root.
 fn discover_under_root(
     root: &Path,
     rebuildable: &BTreeSet<String>,
@@ -255,12 +257,80 @@ fn enclosing_checkout(root: &Path) -> Option<&Path> {
     root.ancestors().skip(1).find(|dir| has_git_entry(dir))
 }
 
-/// Whether the repository containing `dir` tracks anything below it. A failed check counts
-/// as yes, so the repository is still reported.
-fn has_tracked_files(runner: &GitRunner, dir: &Path) -> bool {
+/// The files tracked by the repository at `checkout`, relative to it.
+fn tracked_files(runner: &GitRunner, checkout: &Path) -> Result<Vec<PathBuf>, GitError> {
     runner
-        .run_bytes(dir, &["ls-files", "-z", "--", "."])
-        .map_or(true, |out| !out.is_empty())
+        .run_bytes(checkout, &["ls-files", "-z"])?
+        .split(|&b| b == 0)
+        .filter(|file| !file.is_empty())
+        .map(bytes_to_pathbuf)
+        .collect()
+}
+
+/// Whether any of the `tracked` files of `checkout` is below `dir`, a folder inside it.
+/// Folders are matched on disk, so that the case or form of a name makes no difference.
+/// An answer that cannot be had counts as yes.
+fn tracks_below(tracked: &[PathBuf], checkout: &Path, dir: &Path) -> bool {
+    let (Ok(inner), Some(id)) = (dir.strip_prefix(checkout), folder_id(dir)) else {
+        return true;
+    };
+    let depth = inner.components().count();
+    let at_depth: BTreeSet<PathBuf> = tracked
+        .iter()
+        .map(|file| file.components().take(depth).collect())
+        .collect();
+    at_depth.iter().any(|part| {
+        let part = checkout.join(part);
+        // A tracked link to `dir` is not a file below it.
+        fs::symlink_metadata(&part).is_ok_and(|meta| meta.is_dir())
+            && folder_id(&part).as_ref() == Some(&id)
+    })
+}
+
+/// Whether `outer`, the checkout around `root`, is scanned along with what was `found`
+/// under the root. It is if nothing was found, or if it tracks files there, so that a
+/// dotfiles repository in the home directory does not join every scan.
+///
+/// This also removes from `found` the bare repositories that `outer` tracks files in:
+/// those arrive with a clone, config included. If that cannot be checked, they are all
+/// removed and the scan is marked incomplete.
+///
+/// Git runs only in `outer`, never in the root, and only if something was found. Git takes
+/// a folder laid out as a Git directory for one, and reads the config that it leads to.
+fn join_enclosing_checkout(
+    runner: &GitRunner,
+    outer: &Path,
+    root: &Path,
+    found: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<Finding>,
+) -> bool {
+    if found.is_empty() {
+        return true;
+    }
+    let tracked = tracked_files(runner, outer);
+    let tracked_below = |dir: &Path| match &tracked {
+        Ok(files) => tracks_below(files, outer, dir),
+        Err(_) => true,
+    };
+    let carried: Vec<PathBuf> = found
+        .iter()
+        .filter(|dir| !has_git_entry(dir) && is_bare_repo_dir(dir) && tracked_below(dir))
+        .cloned()
+        .collect();
+    if !carried.is_empty() && tracked.is_err() {
+        errors.push(
+            Finding::simple(
+                EvidenceCode::GitCommandFailed,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            )
+            .with_failure(FailureContext::CommonDirCheck),
+        );
+    }
+    for dir in &carried {
+        found.remove(dir);
+    }
+    found.is_empty() || tracked_below(root)
 }
 
 /// A checkout on disk that `git worktree list` does not report at its real path.
@@ -519,8 +589,13 @@ fn folder_occupant(dir: &Path, common_dir: &Path) -> io::Result<Occupant> {
     Ok(Occupant::OtherStore)
 }
 
+#[cfg(unix)]
+type FolderId = (u64, u64);
+#[cfg(not(unix))]
+type FolderId = PathBuf;
+
 /// Identifies a folder however its path is spelled or linked to.
-fn folder_id(dir: &Path) -> Option<impl Ord> {
+fn folder_id(dir: &Path) -> Option<FolderId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1003,12 +1078,10 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     let mut discovered_set: BTreeSet<PathBuf> = BTreeSet::new();
 
     for root in &canon_roots {
-        let found = discover_under_root(root, &rebuildable, &opts.config, &mut unscoped_errors);
-        // A root below a checkout still belongs to it. When the root holds other
-        // repositories, only report the outer one if it tracks files here, so a dotfiles
-        // repository in the home directory does not join every scan.
+        let mut found = discover_under_root(root, &rebuildable, &opts.config, &mut unscoped_errors);
+        // A root below a checkout still belongs to it.
         if let Some(outer) = enclosing_checkout(root)
-            && (found.is_empty() || has_tracked_files(&runner, root))
+            && join_enclosing_checkout(&runner, outer, root, &mut found, &mut unscoped_errors)
         {
             discovered_set.insert(outer.to_path_buf());
         }

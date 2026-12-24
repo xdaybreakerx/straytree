@@ -25,7 +25,7 @@ def check(root):
 
     flags = set(re.findall(rb"--[a-z-]+", run("--help")))
     require(flags == set(b"--json --redact --weight --processes --verbose --timeout --jobs "
-                         b"--config --color --base --identity-key --help".split()), "review CLI changes")
+                         b"--config --color --base --identity-key --version --help".split()), "review CLI changes")
     require(b"\x1b" not in run("--color=never", "--verbose"), "ANSI in plain text")
     for invalid in (None, '{"default_jobs":"' + secret + '"}'):
         if invalid:

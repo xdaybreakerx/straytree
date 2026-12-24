@@ -1,6 +1,6 @@
 # Security and privacy
 
-Report suspected security issues in GitHub issues. Include the platform, the Git version, the Straytree version (`generator.version` in `--json` output) and a minimal reproduction using a disposable repository. Anyone who can see the repository can read an issue, so leave out credentials, identity keys, real scans and private repository contents.
+Report suspected security issues in GitHub issues. Include the platform, the Git version, the Straytree version (`straytree --version`) and a minimal reproduction using a disposable repository. Issues are public: anyone on the internet can read them. Leave out credentials, identity keys, real scans, personal paths and private repository contents.
 
 Straytree inspects local Git data. Use trusted scan roots. Registered worktrees can point outside those roots. A report describes the evidence available at scan time and cannot establish that work is backed up or disposable.
 

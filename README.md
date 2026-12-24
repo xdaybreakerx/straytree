@@ -18,13 +18,25 @@ It runs locally and is read-only. It follows registered worktrees, including che
 
 ## Install
 
-You need Git and Rust 1.88 or newer. From a local checkout of this repository:
+You need Git 2.36 or newer and Rust 1.88 or newer. Straytree is built from source. It is not on crates.io, and there are no ready-made binaries.
+
+```sh
+cargo install --git https://github.com/xdaybreakerx/straytree --tag v0.1.0 --locked
+```
+
+Or, from a local checkout of this repository:
 
 ```sh
 cargo install --path . --locked
 ```
 
-To build without installing, run `cargo build --release --locked` and use `target/release/straytree`.
+To build without installing, run `cargo build --release --locked` and use `target/release/straytree`. `straytree --version` prints the version you have.
+
+## Platforms
+
+macOS and Linux are supported and tested in CI (Linux on x86-64).
+
+Windows is not supported. The program compiles for Windows, but it has never been run or tested there. The test suite does not build there, `--processes` has no Windows version, and the protections against programs named in repository settings are untested there. The Linux version inside WSL is the likely way to use Straytree on Windows, and that is untested too.
 
 ## Check your work
 
@@ -39,16 +51,18 @@ The default output is a short summary, grouped by what needs a look:
 ```text
 Straytree · ~/repos · 2 repos, 4 worktrees
 
-Needs a look (3)
-  app          1 commit not on any remote (main)
-  app-hotfix   2 commits not on any remote (detached)
-  lib          1 untracked file
+Needs a look (4)
+  app                  looks like local config: .env (ignored file) · 1 commit not on any remote (main)
+  app-hotfix           2 commits not on any remote (detached)
+  app · branch spike   1 commit not on any remote, no upstream set
+  lib                  1 untracked file
 
 Nothing found (1)
   app-feature
 
 Compared with your last fetch only. Nothing was fetched, and unpushed commits may already be squash-merged or rebased.
 Straytree can't tell whether an agent or person is still using a worktree.
+Not in the totals below, which count worktrees: 1 entry for a branch, repository or scan.
 3 need a look · 0 couldn't check · 1 nothing found (exit 1)
 More: --verbose for details and commands, --json for tools, --help for other options.
 ```
@@ -73,7 +87,7 @@ app · last fetch 3 days ago
            git -C ~/repos/app log --oneline refs/heads/spike --not --remotes --
 ```
 
-The commands are Git's and the system's reading commands, and work from any folder. They do follow each repository's own Git settings, which can start other programs such as a pager, fsmonitor or signature checker, so run them only in repositories you trust. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. Where a folder is missing, replaced or not confirmed as that worktree, no command runs in it: the recorded commit is listed from the repository by its ID. A replaced registration gets its own row, marked `(old registration)` or `(stale registration)`. With `--redact`, IDs replace paths and names and there are no commands.
+The commands are Git's and the system's reading commands, and work from any folder. They do follow each repository's own Git settings, which can start other programs such as a pager, fsmonitor or signature checker, so run them only in repositories you trust. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. Where a folder is missing, replaced or not confirmed as that worktree, no command runs in it: the recorded commit is listed from the repository by its ID. If a worktree's folder now holds something else, what Git still records for that worktree gets its own row, unless the scan found the worktree somewhere else. The row is marked `(old registration)` when another worktree of the same repository is in the folder, and `(stale registration)` when not. With `--redact`, IDs replace paths and names and there are no commands.
 
 Add options before or after the directories.
 
@@ -158,13 +172,13 @@ IDs such as `store-01` apply to one scan. To compare scans, pass the same `--ide
 
 ## What a scan covers
 
-A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder does not hold that worktree's checkout, but another worktree, another repository or no checkout at all, the scan also reports what the old registration records, including detached commits that are not on any remote.
+A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. The exception is a subfolder that holds other repositories but no file tracked by the one around it: then only the repositories inside are reported, so that a dotfiles repository in your home folder does not join every scan. An untracked draft in that subfolder is not mentioned, and the scan can exit 0. Scan the repository's top folder to include it. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder does not hold that worktree's checkout, but another worktree, another repository or no checkout at all, the scan also reports what the old registration records, including detached commits that are not on any remote.
 
 A scan does not look for repositories in:
 
 - dependency and cache folders such as `node_modules` and `.venv`, or `build`, `dist` and `target` inside a checkout
 - folders named by `exclude_dirs` in your [config file](#config-file)
-- bare repositories stored inside a checkout, because their config can arrive with a clone
+- bare repositories stored inside a checkout, because their config can arrive with a clone. A scan that starts below the checkout's top folder still skips the ones with tracked files, but can open untracked ones. A worktree that you made from such a repository is still followed
 - worktrees outside the directories you name, beyond the worktree itself
 
 A folder that cannot be read gives exit 2.
@@ -173,10 +187,10 @@ Files matched by your global Git ignore file count as ignored, not as untracked 
 
 Scans block the hooks, filters, signature verifiers and similar programs that repository config can name. If a repository or one of its submodules configures a Git filter, the affected file check is skipped and reported as incomplete.
 
+If a repository uses Git's split index, Git updates the timestamp of the shared index file when it reads it, but not its contents.
+
 ## Project status
 
-Unreleased, and the repository is private for now. [MIT licence](LICENSE).
-
-CI tests macOS, and Linux on x86-64. Windows is untested.
+v0.1.0 is the first release. The JSON schema is 0.3. Both are still before 1.0, so flags and output may change between versions. [MIT licence](LICENSE).
 
 Report bugs and ask questions in GitHub issues. See [security](SECURITY.md) before reporting a security problem, and [contributing](CONTRIBUTING.md) for local checks.

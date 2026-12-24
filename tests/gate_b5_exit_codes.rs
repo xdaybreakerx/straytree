@@ -189,10 +189,10 @@ fn usage_errors_return_64_with_empty_stdout_and_exact_final_stderr_line() {
     let too_long_base = "a".repeat(256);
 
     let cases: Vec<(&str, Vec<&str>)> = vec![
-        // Unknown flags (including version flags since no version flag exists).
+        // Unknown flags. Only the long `--version` exists.
         ("unknown long flag", vec!["--no-such-flag", ws]),
         ("unknown short flag", vec!["-z", ws]),
-        ("unknown --version", vec!["--version"]),
+        ("unknown --versions", vec!["--versions"]),
         ("unknown -V", vec!["-V"]),
         // Invalid values.
         ("invalid --base empty", vec!["--base", "", ws]),
@@ -337,7 +337,7 @@ fn config_errors_return_78_with_empty_stdout_exact_stderr_and_redaction() {
 }
 
 #[test]
-fn help_exits_0_and_documents_exit_codes_without_adding_version() {
+fn help_exits_0_and_documents_exit_codes_and_version() {
     for flag in ["--help", "-h"] {
         let out = run_cli(&[flag]);
         assert_eq!(
@@ -357,8 +357,8 @@ fn help_exits_0_and_documents_exit_codes_without_adding_version() {
             "{flag}: expected exit-code footer in help output:\n{stdout}"
         );
         assert!(
-            !stdout.contains("--version"),
-            "{flag}: must not add a --version flag:\n{stdout}"
+            stdout.contains("--version"),
+            "{flag}: expected --version in help output:\n{stdout}"
         );
     }
 }
@@ -449,6 +449,37 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
             "incomplete scan exit 2 must not print no-scan error line:\n{stderr}"
         );
     }
+}
+
+#[test]
+fn version_prints_one_line_and_runs_no_scan() {
+    let tmp = TempDir::new().unwrap();
+    let sentinel_bin = tmp.path().join("sentinel-bin");
+    fs::create_dir_all(&sentinel_bin).unwrap();
+    let git_invoked = tmp.path().join("git-was-invoked");
+    let fake_git = sentinel_bin.join("git");
+    fs::write(
+        &fake_git,
+        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_s = ws.to_str().unwrap();
+
+    let out = run_cli_with_path(&["--version", ws_s], &sentinel_bin);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("straytree {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(out.stderr.is_empty());
+    assert!(!git_invoked.exists(), "--version ran a scan");
+
+    // A scan of the same folder does call Git, so the check above can fail.
+    run_cli_with_path(&[ws_s], &sentinel_bin);
+    assert!(git_invoked.exists());
 }
 
 #[test]

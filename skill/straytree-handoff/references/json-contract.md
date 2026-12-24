@@ -1,6 +1,6 @@
 # Straytree JSON Contract (`schema_version: "0.3"`)
 
-Pre-release: 0.3 is the only schema. Earlier 0.1/0.2 outputs were development versions and are not supported.
+0.3 is the only supported schema, and it may change before 1.0. Earlier 0.1/0.2 outputs were development versions and are not supported.
 
 Every field below was verified against the Straytree Rust release binary (`target/release/straytree`) run on synthetic temporary repositories and cross-checked against `src/model.rs`, `bench/gate_b.py`, and `bench/gate_c.py`.
 

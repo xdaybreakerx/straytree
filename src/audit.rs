@@ -31,8 +31,8 @@ use crate::identity::{
 use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, Certainty,
     CollectorStatus, CollectorSummary, EvidenceCode, FailureContext, Finding, GeneratorInfo,
-    IdentityInfo, OutsideCachedCount, Report, SCHEMA_VERSION, ScanScope, Severity, StoreReport,
-    Summary, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
+    IdentityInfo, OutsideCachedCount, Replacement, Report, SCHEMA_VERSION, ScanScope, Severity,
+    StoreReport, Summary, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -353,6 +353,11 @@ fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
     resolved
 }
 
+/// The path in the contents of a `.git` file.
+fn gitdir_line(bytes: &[u8]) -> Option<PathBuf> {
+    pointer_path(bytes.strip_prefix(b"gitdir: ")?, b"\r\n")
+}
+
 /// The checkout folder named by the registration of this store that `dir/.git` leads to.
 ///
 /// This follows how Git itself reads `.git`, so that a folder Git treats as a checkout of
@@ -371,11 +376,7 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
             Err(e) if e.kind() == ErrorKind::FileTooLarge => return Ok(None),
             result => result?,
         };
-        let Some(path) = bytes
-            .as_deref()
-            .and_then(|bytes| bytes.strip_prefix(b"gitdir: "))
-            .and_then(|rest| pointer_path(rest, b"\r\n"))
-        else {
+        let Some(path) = bytes.as_deref().and_then(gitdir_line) else {
             return Ok(None);
         };
         dir.join(path)
@@ -402,17 +403,86 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
     if recorded.as_os_str().len() > MAX_RECORDED_PATH {
         return Err(ErrorKind::InvalidData.into());
     }
-    let recorded = resolve_forgiving(&git_dir, &recorded);
+    // Drop the `.git` before resolving: it may be a symlink, and the question is which
+    // folder it is in, not where it points.
     let folder = match recorded.parent() {
         Some(parent) if recorded.ends_with(".git") => parent,
         _ => &recorded,
     };
-    Ok(Some(canonical_or_ancestor_path(folder)))
+    let folder = resolve_forgiving(&git_dir, folder);
+    Ok(Some(canonical_or_ancestor_path(&folder)))
 }
 
 /// The registered folder `dir` is a checkout of, when that is some other folder.
 fn foreign_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(claimed_registration(dir, common_dir)?.filter(|registered| !is_same_dir(registered, dir)))
+}
+
+/// What the folder of a linked registration holds.
+enum Occupant {
+    /// The registration's own checkout.
+    Own,
+    /// Another checkout of the same repository.
+    SameStore,
+    /// Some other repository's checkout.
+    OtherStore,
+    NotACheckout,
+}
+
+/// The Git directory that `dir/.git` is or points to, resolved on disk. Anything that names
+/// none, or cannot be read, is an error.
+fn named_git_dir(dir: &Path) -> io::Result<PathBuf> {
+    let dot_git = dir.join(".git");
+    let target = if fs::metadata(&dot_git)?.is_dir() {
+        dot_git
+    } else {
+        let bytes = read_pointer_file(&dot_git)?;
+        let path = bytes.as_deref().and_then(gitdir_line);
+        dir.join(path.ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?)
+    };
+    fs::canonicalize(target)
+}
+
+/// Whether Git opens what `dir/.git` names, rather than refusing it or answering for a
+/// repository further up.
+fn git_opens(runner: &GitRunner, dir: &Path) -> bool {
+    let opened = runner
+        .run_bytes(dir, &["rev-parse", "--path-format=absolute", "--git-dir"])
+        .and_then(|out| parse_absolute_dir(&out));
+    matches!(
+        (opened, named_git_dir(dir)),
+        (Ok(opened), Ok(named)) if is_same_dir(&opened, &named)
+    )
+}
+
+/// What the existing folder `dir`, listed by a linked registration of this store, holds.
+///
+/// Anything unreadable or odd is an error. A checkout reported here still has to be one
+/// that Git opens.
+fn folder_occupant(dir: &Path, common_dir: &Path) -> io::Result<Occupant> {
+    if let Some(registered) = claimed_registration(dir, common_dir)? {
+        return Ok(if is_same_dir(&registered, dir) {
+            Occupant::Own
+        } else {
+            Occupant::SameStore
+        });
+    }
+    if if_present(fs::symlink_metadata(dir.join(".git")))?.is_none() {
+        return Ok(Occupant::NotACheckout);
+    }
+    // A dangling pointer is what a moved repository leaves behind, so it proves nothing.
+    let git_dir = named_git_dir(dir)?;
+    if is_same_dir(&git_dir, common_dir) {
+        return Ok(Occupant::SameStore);
+    }
+    // A registration of this store that names no folder says nothing either way.
+    if git_dir
+        .parent()
+        .is_some_and(|parent| is_same_dir(parent, &common_dir.join("worktrees")))
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(Occupant::OtherStore)
 }
 
 /// Sets `moved_to` where a missing registration has certainly moved to another entry.
@@ -462,28 +532,46 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
             let [claimant] = claimants.as_slice() else {
                 continue;
             };
-            let mut entries = st.worktrees.iter().enumerate().filter(|(_, wt)| {
-                wt.canon_path
-                    .as_deref()
-                    .is_some_and(|path| canonical_or_ancestor_path(path) == registered)
-            });
-            let (Some((old, wt)), None) = (entries.next(), entries.next()) else {
+            let mut entries: Vec<usize> = (0..st.worktrees.len())
+                .filter(|&i| {
+                    st.worktrees[i]
+                        .canon_path
+                        .as_deref()
+                        .is_some_and(|path| canonical_or_ancestor_path(path) == registered)
+                })
+                .collect();
+            // A replaced folder is listed twice, and the registration is the replaced entry.
+            if entries
+                .iter()
+                .any(|&i| st.worktrees[i].replaced_by.is_some())
+            {
+                entries.retain(|&i| st.worktrees[i].replaced_by.is_some());
+            }
+            let &[old] = entries.as_slice() else {
                 continue;
             };
-            // The old folder must be verifiably gone, not merely unreadable.
-            let gone = wt.stale
-                && wt.canon_path.as_deref().is_some_and(|path| {
-                    fs::symlink_metadata(path)
-                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-                });
-            let new = st.worktrees.iter().find(|wt| {
+            let wt = &st.worktrees[old];
+            // The old folder must verifiably hold something else or be gone, not merely
+            // be unreadable.
+            let gone = wt.replaced.is_some()
+                || wt.stale
+                    && wt.canon_path.as_deref().is_some_and(|path| {
+                        fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                    });
+            let new = st.worktrees.iter().position(|wt| {
                 wt.canon_path
                     .as_deref()
                     .is_some_and(|path| is_same_dir(path, claimant))
             });
             if let (true, Some(new)) = (gone, new) {
-                let new = new.worktree_id.clone();
-                st.worktrees[old].moved_to = Some(new);
+                st.worktrees[old].moved_to = Some(st.worktrees[new].worktree_id.clone());
+                // One worktree's commits are reported once, where its folder is now.
+                let detached = |f: &Finding| f.code == EvidenceCode::DetachedTipOutsideCachedRefs;
+                if st.worktrees[new].findings.iter().any(detached) {
+                    st.worktrees[old].findings.retain(|f| !detached(f));
+                    st.worktrees[old].outside_cached = OutsideCachedCount::NotApplicable;
+                }
             }
         }
     }
@@ -528,6 +616,142 @@ fn inspect_unlisted_checkout(
         },
         is_main: is_same_dir(&git_dir, common_dir),
     }))
+}
+
+/// The stores, by common Git directory, with the discovered directories that lead to each.
+type StorePairs = Vec<(PathBuf, Vec<PathBuf>)>;
+
+/// Audits every store that the discovered directories belong to.
+fn audit_discovered(
+    runner: &GitRunner,
+    discovered_set: &BTreeSet<PathBuf>,
+    canon_roots: &[PathBuf],
+    jobs: usize,
+    opts: &AuditOptions,
+    rebuildable: &BTreeSet<String>,
+    unscoped_errors: &mut Vec<Finding>,
+) -> (StorePairs, Vec<StoreReport>) {
+    let discovered: Vec<PathBuf> = discovered_set.iter().cloned().collect();
+
+    type ResolvedStore = (PathBuf, Result<PathBuf, GitError>);
+
+    // Resolve --git-common-dir concurrently with deterministic deduplication.
+    let resolved: Vec<ResolvedStore> = if jobs <= 1 || discovered.len() <= 1 {
+        discovered
+            .into_iter()
+            .map(|dir| {
+                let res = resolve_common_dir(runner, &dir);
+                (dir, res)
+            })
+            .collect()
+    } else {
+        let worker_count = jobs.min(discovered.len());
+        let next_idx = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<ResolvedStore>>> =
+            Mutex::new((0..discovered.len()).map(|_| None).collect());
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= discovered.len() {
+                            break;
+                        }
+                        let dir = discovered[i].clone();
+                        let res = resolve_common_dir(runner, &dir);
+                        if let Ok(mut guard) = slots.lock() {
+                            guard[i] = Some((dir, res));
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    let mut stores_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for (dir, res) in resolved {
+        match res {
+            Ok(common) => {
+                stores_map.entry(common).or_default().push(dir);
+            }
+            Err(_) => {
+                unscoped_errors.push(
+                    Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    )
+                    .with_failure(FailureContext::CommonDirCheck),
+                );
+            }
+        }
+    }
+
+    let store_pairs: StorePairs = stores_map.into_iter().collect();
+
+    // Audit unique stores concurrently into pre-indexed deterministic slots.
+    let stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
+        store_pairs
+            .iter()
+            .enumerate()
+            .map(|(idx, (common_dir, store_dirs))| {
+                audit_store(
+                    runner,
+                    common_dir,
+                    store_dirs,
+                    discovered_set,
+                    canon_roots,
+                    idx + 1,
+                    opts,
+                    rebuildable,
+                )
+            })
+            .collect()
+    } else {
+        let worker_count = jobs.min(store_pairs.len());
+        let next_idx = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<StoreReport>>> = Mutex::new(vec![None; store_pairs.len()]);
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= store_pairs.len() {
+                            break;
+                        }
+                        let (ref common_dir, ref store_dirs) = store_pairs[i];
+                        let st = audit_store(
+                            runner,
+                            common_dir,
+                            store_dirs,
+                            discovered_set,
+                            canon_roots,
+                            i + 1,
+                            opts,
+                            rebuildable,
+                        );
+                        if let Ok(mut guard) = slots.lock() {
+                            guard[i] = Some(st);
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    (store_pairs, stores)
 }
 
 pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
@@ -643,124 +867,31 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         discovered_set.extend(found);
     }
 
-    let discovered: Vec<PathBuf> = discovered_set.iter().cloned().collect();
-
-    type ResolvedStore = (PathBuf, Result<PathBuf, GitError>);
-
-    // Resolve --git-common-dir concurrently with deterministic deduplication.
-    let resolved: Vec<ResolvedStore> = if jobs <= 1 || discovered.len() <= 1 {
-        discovered
-            .into_iter()
-            .map(|dir| {
-                let res = resolve_common_dir(&runner, &dir);
-                (dir, res)
-            })
-            .collect()
-    } else {
-        let worker_count = jobs.min(discovered.len());
-        let next_idx = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<ResolvedStore>>> =
-            Mutex::new((0..discovered.len()).map(|_| None).collect());
-        thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= discovered.len() {
-                            break;
-                        }
-                        let dir = discovered[i].clone();
-                        let res = resolve_common_dir(&runner, &dir);
-                        if let Ok(mut guard) = slots.lock() {
-                            guard[i] = Some((dir, res));
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_inner()
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-
-    let mut stores_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    for (dir, res) in resolved {
-        match res {
-            Ok(common) => {
-                stores_map.entry(common).or_default().push(dir);
-            }
-            Err(_) => {
-                unscoped_errors.push(
-                    Finding::simple(
-                        EvidenceCode::GitCommandFailed,
-                        Severity::Unknown,
-                        Certainty::Unavailable,
-                    )
-                    .with_failure(FailureContext::CommonDirCheck),
-                );
-            }
-        }
-    }
-
-    let store_pairs: Vec<(PathBuf, Vec<PathBuf>)> = stores_map.into_iter().collect();
-
-    // Audit unique stores concurrently into pre-indexed deterministic slots.
-    let stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
-        store_pairs
+    // A clone or another repository's worktree can take a registered folder outside the
+    // scan roots. It is followed like that folder was, so another pass audits it too.
+    let discovery_errors = unscoped_errors.len();
+    let (store_pairs, stores) = loop {
+        unscoped_errors.truncate(discovery_errors);
+        let (store_pairs, stores) = audit_discovered(
+            &runner,
+            &discovered_set,
+            &canon_roots,
+            jobs,
+            opts,
+            &rebuildable,
+            &mut unscoped_errors,
+        );
+        let newcomers: Vec<PathBuf> = stores
             .iter()
-            .enumerate()
-            .map(|(idx, (common_dir, store_dirs))| {
-                audit_store(
-                    &runner,
-                    common_dir,
-                    store_dirs,
-                    &discovered_set,
-                    &canon_roots,
-                    idx + 1,
-                    opts,
-                    &rebuildable,
-                )
-            })
-            .collect()
-    } else {
-        let worker_count = jobs.min(store_pairs.len());
-        let next_idx = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<StoreReport>>> = Mutex::new(vec![None; store_pairs.len()]);
-        thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= store_pairs.len() {
-                            break;
-                        }
-                        let (ref common_dir, ref store_dirs) = store_pairs[i];
-                        let st = audit_store(
-                            &runner,
-                            common_dir,
-                            store_dirs,
-                            &discovered_set,
-                            &canon_roots,
-                            i + 1,
-                            opts,
-                            &rebuildable,
-                        );
-                        if let Ok(mut guard) = slots.lock() {
-                            guard[i] = Some(st);
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_inner()
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .collect()
+            .flat_map(|st| &st.worktrees)
+            .filter(|wt| wt.replaced == Some(Replacement::OtherRepository))
+            .filter_map(|wt| wt.canon_path.clone())
+            .filter(|dir| !discovered_set.contains(dir) && has_git_entry(dir))
+            .collect();
+        if newcomers.is_empty() {
+            break (store_pairs, stores);
+        }
+        discovered_set.extend(newcomers);
     };
 
     let mut paired: Vec<(&Path, StoreReport)> = store_pairs
@@ -795,7 +926,8 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         let proc_res = collect_live_processes(&active_wt_roots, timeout);
         for st in &mut stores {
             for wt in &mut st.worktrees {
-                if let Some(ref cp) = wt.canon_path
+                if !wt.stale
+                    && let Some(ref cp) = wt.canon_path
                     && let Some(procs) = proc_res.by_worktree.get(cp)
                     && !procs.is_empty()
                 {
@@ -945,10 +1077,61 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     }
 }
 
+/// Counts the commits of a detached `rev` that are on no cached remote ref. Without a
+/// confirmed folder there is no checkout to call clean, or to run `next_check` in.
+fn check_detached_commits(runner: &GitRunner, dir: &Path, rev: &str, wtr: &mut WorktreeReport) {
+    match runner
+        .run_bytes(
+            dir,
+            &["rev-list", "--count", rev, "--not", "--remotes", "--"],
+        )
+        .and_then(|bytes| parse_rev_list_count(&bytes))
+    {
+        Err(_) => {
+            wtr.outside_cached = OutsideCachedCount::Unknown;
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::DetachedCommitCheck),
+            );
+        }
+        Ok(n) if n > 0 => {
+            wtr.outside_cached = OutsideCachedCount::Count(n);
+            let mut finding = Finding::with_commits(
+                EvidenceCode::DetachedTipOutsideCachedRefs,
+                Severity::Review,
+                Certainty::LocalCacheOnly,
+                n,
+            );
+            if !wtr.folder_confirmed() {
+                finding.next_check = None;
+            }
+            wtr.findings.push(finding);
+        }
+        Ok(_) => {
+            wtr.outside_cached = OutsideCachedCount::Count(0);
+            if wtr.folder_confirmed() {
+                wtr.findings.push(Finding::simple(
+                    EvidenceCode::DetachedHeadCleanOnCachedRef,
+                    Severity::Ok,
+                    Certainty::LocalCacheOnly,
+                ));
+            }
+        }
+    }
+}
+
 struct ActiveWorktreeCheck<'a> {
     detached: bool,
     head_unborn: bool,
     head_oid: Option<&'a str>,
+    /// Set when the folder is not confirmed as this registration's checkout. Git may then
+    /// answer there for a parent checkout, so it is run here, in the store, on the recorded
+    /// commit and never in the folder.
+    unconfirmed_store: Option<&'a Path>,
     collect_tip_timestamps: bool,
     batch_tips: Option<&'a BTreeMap<String, i64>>,
     base_status: BaseStoreStatus,
@@ -957,27 +1140,14 @@ struct ActiveWorktreeCheck<'a> {
     checkouts: &'a BTreeSet<PathBuf>,
 }
 
-fn inspect_active_worktree(
+/// Changed and ignored files, read by `git status` in the checkout itself.
+fn inspect_status(
     runner: &GitRunner,
     wt_canon: &Path,
-    check: &ActiveWorktreeCheck<'_>,
     opts: &AuditOptions,
     rebuildable: &BTreeSet<String>,
     wtr: &mut WorktreeReport,
 ) {
-    if opts.weight {
-        let weight = measure_rebuildable_weight(wt_canon, rebuildable, check.checkouts);
-        wtr.reclaimable_cache_bytes = weight.bytes;
-        if weight.had_inaccessible {
-            wtr.weight_incomplete = true;
-            wtr.findings.push(Finding::simple(
-                EvidenceCode::InaccessiblePath,
-                Severity::Unknown,
-                Certainty::Unavailable,
-            ));
-        }
-    }
-
     const STATUS_ARGS: [&str; 5] = [
         "status",
         "--porcelain=v1",
@@ -1066,44 +1236,52 @@ fn inspect_active_worktree(
             }
         }
     }
+}
 
-    if check.detached {
-        match runner
-            .run_bytes(
-                wt_canon,
-                &["rev-list", "--count", "HEAD", "--not", "--remotes", "--"],
-            )
-            .and_then(|bytes| parse_rev_list_count(&bytes))
-        {
-            Err(_) => {
-                wtr.outside_cached = OutsideCachedCount::Unknown;
-                wtr.findings.push(
-                    Finding::simple(
-                        EvidenceCode::GitCommandFailed,
-                        Severity::Unknown,
-                        Certainty::Unavailable,
-                    )
-                    .with_failure(FailureContext::DetachedCommitCheck),
-                );
-            }
-            Ok(n) if n > 0 => {
-                wtr.outside_cached = OutsideCachedCount::Count(n);
-                wtr.findings.push(Finding::with_commits(
-                    EvidenceCode::DetachedTipOutsideCachedRefs,
-                    Severity::Review,
-                    Certainty::LocalCacheOnly,
-                    n,
-                ));
-            }
-            Ok(_) => {
-                wtr.outside_cached = OutsideCachedCount::Count(0);
-                wtr.findings.push(Finding::simple(
-                    EvidenceCode::DetachedHeadCleanOnCachedRef,
-                    Severity::Ok,
-                    Certainty::LocalCacheOnly,
-                ));
-            }
+fn inspect_active_worktree(
+    runner: &GitRunner,
+    wt_canon: &Path,
+    check: &ActiveWorktreeCheck<'_>,
+    opts: &AuditOptions,
+    rebuildable: &BTreeSet<String>,
+    wtr: &mut WorktreeReport,
+) {
+    if opts.weight {
+        let weight = measure_rebuildable_weight(wt_canon, rebuildable, check.checkouts);
+        wtr.reclaimable_cache_bytes = weight.bytes;
+        if weight.had_inaccessible {
+            wtr.weight_incomplete = true;
+            wtr.findings.push(Finding::simple(
+                EvidenceCode::InaccessiblePath,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            ));
         }
+    }
+
+    let (git_dir, tip) = match check.unconfirmed_store {
+        Some(store) => {
+            wtr.inspection = WorktreeInspection::Unconfirmed;
+            wtr.findings.push(
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::StatusCheck),
+            );
+            (store, check.head_oid)
+        }
+        None => {
+            inspect_status(runner, wt_canon, opts, rebuildable, wtr);
+            (wt_canon, Some("HEAD"))
+        }
+    };
+
+    if check.detached
+        && let Some(tip) = tip
+    {
+        check_detached_commits(runner, git_dir, tip, wtr);
     }
 
     if check.collect_tip_timestamps {
@@ -1143,8 +1321,8 @@ fn inspect_active_worktree(
                     wtr.vs_base = BaseComparison::Failed;
                 }
                 BaseStoreStatus::Resolved => {
-                    if let Some(oid) = check.base_oid {
-                        match compare_against_base(runner, wt_canon, oid, "HEAD") {
+                    if let (Some(oid), Some(tip)) = (check.base_oid, tip) {
+                        match compare_against_base(runner, git_dir, oid, tip) {
                             Ok(ab) => wtr.vs_base = BaseComparison::Compared(ab),
                             Err(_) => {
                                 wtr.vs_base = BaseComparison::Failed;
@@ -1175,7 +1353,7 @@ fn inspect_store_stashes(
     // `entry_dir` may be a bare repository, or a folder whose `.git` file only points at one.
     let stash_wt = worktrees
         .iter()
-        .find(|wt| !wt.bare && !wt.stale)
+        .find(|wt| !wt.bare && wt.folder_confirmed())
         .and_then(|wt| wt.canon_path.as_deref());
 
     if let Some(dir) = stash_wt {
@@ -1373,6 +1551,8 @@ fn audit_store(
                     outside_cached: OutsideCachedCount::Unknown,
                     tip_committed: TipTimestamp::Unknown,
                     moved_to: None,
+                    replaced: None,
+                    replaced_by: None,
                     vs_base: match base_status {
                         BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
                         BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
@@ -1389,6 +1569,7 @@ fn audit_store(
                         detached: false,
                         head_unborn: true,
                         head_oid: None,
+                        unconfirmed_store: None,
                         collect_tip_timestamps: false,
                         batch_tips: None,
                         base_status: BaseStoreStatus::NotRequested,
@@ -1435,45 +1616,114 @@ fn audit_store(
                     ),
                 }
             }
-            // A listed folder can hold another registration's checkout, after one worktree
-            // is moved onto another's path. Its HEAD is the one its `.git` file leads to.
-            for wt in &mut wts[..listed] {
-                let foreign = matches!(foreign_registration(&wt.path, common_dir), Ok(Some(_)));
-                if wt.bare || wt.prunable || !foreign {
+            // A listed folder may no longer hold the registration's checkout: a worktree
+            // moved or copied onto it, a clone, or nothing at all. The registration then
+            // gets a `stale` entry, and another checkout of this repository there is read
+            // from the folder's own `.git`.
+            let mut replaced = Vec::new();
+            let mut unverified = BTreeSet::new();
+            let common_dir_failure = || {
+                Finding::simple(
+                    EvidenceCode::GitCommandFailed,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                )
+                .with_failure(FailureContext::CommonDirCheck)
+            };
+            for (index, wt) in wts[..listed].iter_mut().enumerate() {
+                // A missing folder is stale in any case.
+                if wt.bare || !wt.path.exists() {
                     continue;
                 }
-                match inspect_unlisted_checkout(runner, &wt.path, common_dir) {
-                    Ok(None) => {}
-                    Ok(Some(found)) => {
-                        wt.detached = found.worktree.detached;
-                        wt.head_unborn = found.worktree.head_unborn;
-                        wt.head_oid = found.worktree.head_oid;
-                        wt.branch = found.worktree.branch;
+                // The main checkout has no registration to replace, and Git may list the
+                // Git directory in its place.
+                let occupant = if index > 0 {
+                    folder_occupant(&wt.path, common_dir)
+                } else {
+                    foreign_registration(&wt.path, common_dir).map(|other| match other {
+                        Some(_) => Occupant::SameStore,
+                        None => Occupant::Own,
+                    })
+                };
+                // What is there is confirmed only once Git itself opens it. A regular `.git`
+                // file needs no such check for this registration's own checkout: where it is
+                // broken Git stops, but past a broken `.git` link it can go on to a parent.
+                let pointer_file =
+                    || fs::symlink_metadata(wt.path.join(".git")).is_ok_and(|meta| meta.is_file());
+                let occupant = occupant.and_then(|found| {
+                    let unopened = match found {
+                        Occupant::Own => index > 0 && !pointer_file(),
+                        Occupant::SameStore | Occupant::OtherStore => true,
+                        Occupant::NotACheckout => false,
+                    };
+                    if unopened && !git_opens(runner, &wt.path) {
+                        Err(ErrorKind::InvalidData.into())
+                    } else {
+                        Ok(found)
                     }
-                    Err(_) => findings.push(
-                        Finding::simple(
-                            EvidenceCode::GitCommandFailed,
-                            Severity::Unknown,
-                            Certainty::Unavailable,
-                        )
-                        .with_failure(FailureContext::CommonDirCheck),
-                    ),
+                });
+                match occupant {
+                    Ok(Occupant::Own) => continue,
+                    Ok(Occupant::OtherStore) => {
+                        wt.replaced = Some(Replacement::OtherRepository);
+                        continue;
+                    }
+                    Ok(Occupant::NotACheckout) => {
+                        wt.replaced = Some(Replacement::NotACheckout);
+                        continue;
+                    }
+                    Ok(Occupant::SameStore) => replaced.push(PorcelainWorktree {
+                        replaced: Some(Replacement::SameRepository),
+                        ..wt.clone()
+                    }),
+                    // Whose checkout this is cannot be told, so no branch is shown for it.
+                    // A detached commit is still the registration's to report.
+                    Err(_) => {
+                        if !wt.prunable {
+                            wt.branch = None;
+                            unverified.insert(wt.path.clone());
+                            findings.push(common_dir_failure());
+                        }
+                        continue;
+                    }
                 }
+                let found = inspect_unlisted_checkout(runner, &wt.path, common_dir);
+                if found.is_err() {
+                    findings.push(common_dir_failure());
+                }
+                // Unread, the folder's HEAD is unknown: the replaced one must not stand in.
+                let found = found.ok().flatten().map(|found| found.worktree);
+                let found = found.unwrap_or_default();
+                wt.prunable = false;
+                wt.detached = found.detached;
+                wt.head_unborn = found.head_unborn;
+                wt.head_oid = found.head_oid;
+                wt.branch = found.branch;
             }
             main_worktree_path = wts
                 .first()
                 .filter(|wt| !wt.bare)
                 .map(|wt| canonical_path(&wt.path));
-            wts.sort_by(|a, b| a.path.cmp(&b.path));
+            wts.extend(replaced);
+            // A replaced registration follows the checkout now in its folder.
+            wts.sort_by_key(|wt| (wt.path.clone(), wt.replaced.is_some()));
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
-            let checkouts: BTreeSet<PathBuf> =
-                discovered.iter().chain(&wt_canons).cloned().collect();
+            let kept = wts
+                .iter()
+                .zip(&wt_canons)
+                .filter(|(wt, _)| wt.replaced.is_none())
+                .map(|(_, canon)| canon);
+            let checkouts: BTreeSet<PathBuf> = discovered.iter().chain(kept).cloned().collect();
             let batch_tips: Option<BTreeMap<String, i64>> = {
                 let unique_oids: BTreeSet<&str> = wts
                     .iter()
                     .zip(&wt_canons)
                     .filter(|(wt, canon)| {
-                        !wt.bare && !wt.prunable && canon.exists() && !wt.head_unborn
+                        !wt.bare
+                            && !wt.prunable
+                            && wt.replaced.is_none()
+                            && canon.exists()
+                            && !wt.head_unborn
                     })
                     .filter_map(|(wt, _)| wt.head_oid.as_deref())
                     .collect();
@@ -1496,12 +1746,22 @@ fn audit_store(
             for (wt_idx, (wt, wt_canon)) in wts.into_iter().zip(wt_canons).enumerate() {
                 let wt_key_path = canonical_or_ancestor_path(&wt.path);
                 let outside = !is_within_any_root(&wt_canon, canon_roots);
+                // The checkout of this store now in a replaced folder sorts just before it.
+                let replaced_by = worktrees
+                    .last()
+                    .filter(|now: &&WorktreeReport| {
+                        wt.replaced.is_some() && now.canon_path.as_ref() == Some(&wt_canon)
+                    })
+                    .map(|now| now.worktree_id.clone());
                 let mut wtr = WorktreeReport {
                     worktree_id: format!("wt-{:02}", wt_idx + 1),
-                    worktree_key: opts
-                        .identity_key
-                        .as_ref()
-                        .map(|k| k.worktree_key(common_dir, &wt_key_path)),
+                    worktree_key: opts.identity_key.as_ref().map(|k| {
+                        if replaced_by.is_some() {
+                            k.replaced_worktree_key(common_dir, &wt_key_path)
+                        } else {
+                            k.worktree_key(common_dir, &wt_key_path)
+                        }
+                    }),
                     path: (!opts.redact).then(|| wt_canon.to_string_lossy().into_owned()),
                     outside_scan_root: outside,
                     bare: wt.bare,
@@ -1526,6 +1786,8 @@ fn audit_store(
                     outside_cached: OutsideCachedCount::NotApplicable,
                     tip_committed: TipTimestamp::NotApplicable,
                     moved_to: None,
+                    replaced: wt.replaced,
+                    replaced_by,
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable
                     } else {
@@ -1539,7 +1801,7 @@ fn audit_store(
                     wt_branch_refs.push((None, false));
                     continue;
                 }
-                if wt.prunable || !wt_canon.exists() {
+                if wt.replaced.is_some() || wt.prunable || !wt_canon.exists() {
                     wtr.stale = true;
                     wtr.head = WorktreeHead::NotApplicable;
                     wtr.inspection = WorktreeInspection::SkippedStale;
@@ -1575,6 +1837,8 @@ fn audit_store(
                         }
                         if wt.detached && wtr.tip_committed != TipTimestamp::NotApplicable {
                             wtr.head = WorktreeHead::Detached;
+                            // Only the registration may still hold these commits.
+                            check_detached_commits(runner, entry_dir, oid, &mut wtr);
                         }
                     }
                     worktrees.push(wtr);
@@ -1595,6 +1859,7 @@ fn audit_store(
                         detached: wt.detached,
                         head_unborn: wt.head_unborn,
                         head_oid: wt.head_oid.as_deref(),
+                        unconfirmed_store: unverified.contains(&wt.path).then_some(entry_dir),
                         collect_tip_timestamps: true,
                         batch_tips: batch_tips.as_ref(),
                         base_status,

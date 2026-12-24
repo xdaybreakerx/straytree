@@ -10,7 +10,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::collectors::{canonical_path, is_possible_local_config};
-use crate::model::{BaseAheadBehind, DirtyBreakdown};
+use crate::model::{BaseAheadBehind, DirtyBreakdown, Replacement};
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -788,6 +788,9 @@ pub struct PorcelainWorktree {
     pub head_unborn: bool,
     pub head_oid: Option<String>,
     pub branch: Option<String>,
+    /// Never set by Git: the folder no longer holds this registration's checkout, and these
+    /// fields are what the registration still records.
+    pub replaced: Option<Replacement>,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -837,6 +840,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 head_unborn: false,
                 head_oid: None,
                 branch: None,
+                replaced: None,
             });
             continue;
         }

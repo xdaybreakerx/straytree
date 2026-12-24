@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, CollectorStatus,
-    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo, Report,
-    Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
+    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo,
+    Replacement, Report, Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection,
+    WorktreeReport,
 };
 
 /// All `EvidenceCode` variants in canonical order (for table-driven tests and cross-tool parity).
@@ -300,6 +301,13 @@ fn plural(n: usize, singular: &'static str, plural: &'static str) -> &'static st
     if n == 1 { singular } else { plural }
 }
 
+const FOLDER_UNCONFIRMED: &str = "folder not confirmed as this worktree; changed files not checked";
+
+fn status_not_run(wt: &WorktreeReport, f: &Finding) -> bool {
+    wt.inspection == WorktreeInspection::Unconfirmed
+        && f.failure_context == Some(FailureContext::StatusCheck)
+}
+
 fn effective_inspection(wt: &WorktreeReport) -> WorktreeInspection {
     if wt.bare {
         WorktreeInspection::SkippedBare
@@ -544,7 +552,7 @@ fn format_store_next_check(st: &StoreReport, f: &Finding) -> String {
     let active_wts: Vec<&WorktreeReport> = st
         .worktrees
         .iter()
-        .filter(|w| !w.bare && !w.stale)
+        .filter(|w| !w.bare && w.folder_confirmed())
         .collect();
 
     match f.code {
@@ -594,7 +602,7 @@ fn format_worktree_next_check(st: &StoreReport, wt: &WorktreeReport, f: &Finding
     let active_wts: Vec<&WorktreeReport> = st
         .worktrees
         .iter()
-        .filter(|w| !w.bare && !w.stale)
+        .filter(|w| !w.bare && w.folder_confirmed())
         .collect();
 
     match f.code {
@@ -632,6 +640,7 @@ fn format_verbose_worktree_status(wt: &WorktreeReport) -> String {
         WorktreeInspection::SkippedStale => "skipped (stale)".to_owned(),
         WorktreeInspection::SkippedRepoFilter => "skipped (repo filter)".to_owned(),
         WorktreeInspection::StatusFailed => "incomplete (status failed)".to_owned(),
+        WorktreeInspection::Unconfirmed => "incomplete (folder not confirmed)".to_owned(),
         WorktreeInspection::Inspected => {
             let wt_review = wt
                 .findings
@@ -691,6 +700,9 @@ fn format_compact_ok_worktree(wt: &WorktreeReport, path_ctx: &PathDisplayContext
             format!("{label}{tags} (skipped: repo filter)")
         }
         WorktreeInspection::StatusFailed => format!("{label}{tags} (incomplete: status failed)"),
+        WorktreeInspection::Unconfirmed => {
+            format!("{label}{tags} (incomplete: folder not confirmed)")
+        }
         WorktreeInspection::Inspected => {
             let detached_clean = wt
                 .findings
@@ -848,6 +860,7 @@ fn format_overview_state_cell(wt: &WorktreeReport) -> String {
         WorktreeInspection::SkippedStale => "stale".to_owned(),
         WorktreeInspection::SkippedRepoFilter => "skipped".to_owned(),
         WorktreeInspection::StatusFailed => "failed".to_owned(),
+        WorktreeInspection::Unconfirmed => "unchecked".to_owned(),
         WorktreeInspection::Inspected => {
             let dirty_count = wt
                 .findings
@@ -1320,6 +1333,49 @@ pub fn format_finding_plain(
     }
 }
 
+/// What both views say about a registration whose folder no longer holds its checkout.
+/// A branch's commits are counted where the branch is listed.
+fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
+    // Nothing shows that another repository's checkout ever took over: a copied repository
+    // lists folders that never held its own.
+    let (lead, holds) = match wt.replaced {
+        Some(Replacement::OtherRepository) => (
+            "this registration points to another repository's checkout",
+            "it records",
+        ),
+        Some(Replacement::NotACheckout) => {
+            ("this folder is no longer a checkout", "the old one had")
+        }
+        _ => (
+            "another checkout now sits in this folder",
+            "the old one had",
+        ),
+    };
+    let unpushed = wt
+        .findings
+        .iter()
+        .find(|f| f.code == EvidenceCode::DetachedTipOutsideCachedRefs)
+        .and_then(|f| f.commit_count);
+    match (unpushed, &wt.head) {
+        (Some(n), _) => format!(
+            "{lead}; {holds} {n} {} not on any remote (detached, stale registration)",
+            plural(n, "commit", "commits")
+        ),
+        (None, WorktreeHead::Branch(br)) => {
+            let was = if wt.replaced == Some(Replacement::OtherRepository) {
+                "it records"
+            } else {
+                "the old one was on"
+            };
+            format!(
+                "{lead}; {was} branch {} (stale registration)",
+                branch_display_name(br, redacted)
+            )
+        }
+        _ => format!("{lead} (stale registration)"),
+    }
+}
+
 /// Whether commits in this store were counted against cached remote-tracking refs.
 fn remote_compared(st: &StoreReport) -> bool {
     let no_comparison = st.findings.iter().any(|f| {
@@ -1648,6 +1704,8 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     && !wt.live_processes.is_empty()
                 {
                     format_short_processes(&wt.live_processes, report.collectors.processes)
+                } else if status_not_run(wt, f) {
+                    FOLDER_UNCONFIRMED.to_owned()
                 } else if f.failure_context == Some(FailureContext::StatusSkippedRepoFilter) {
                     has_skipped_files = true;
                     // The repository's own filter skips the whole check; a submodule's does not.
@@ -1766,12 +1824,39 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
             }
         }
 
+        // A replaced registration says so, in the row of its folder's checkout where this
+        // store has one. One that was moved rather than lost was dealt with above.
+        for (old, wt) in st.worktrees.iter().enumerate() {
+            if wt.replaced.is_none() || wt.moved_to.is_some() {
+                continue;
+            }
+            let now = wt
+                .replaced_by
+                .as_deref()
+                .and_then(|id| wt_id_to_idx.get(id))
+                .map_or(old, |&now| now);
+            wt_review[old].clear();
+            wt_review[now].push(replaced_registration_phrase(wt, report.redacted));
+            wt_has_detached_phrase[now] |= wt_has_detached_phrase[old];
+            let which = if wt.replaced == Some(Replacement::OtherRepository) {
+                "stale"
+            } else {
+                "old"
+            };
+            for phrase in std::mem::take(&mut wt_unknown[old]) {
+                wt_unknown[now].push(format!("{which} registration: {phrase}"));
+            }
+        }
+
         // 3. Emit worktree rows into the appropriate groups
         let include_weight = report.collectors.weight != CollectorStatus::NotRequested;
         let include_base = report.collectors.base != CollectorStatus::NotRequested;
 
         for (idx, wt) in st.worktrees.iter().enumerate() {
-            if wt.moved_to.is_some() && wt_review[idx].is_empty() && wt_unknown[idx].is_empty() {
+            if (wt.moved_to.is_some() || wt.replaced_by.is_some())
+                && wt_review[idx].is_empty()
+                && wt_unknown[idx].is_empty()
+            {
                 continue;
             }
             let label = short_worktree_name(st, wt, &path_ctx, report.redacted);
@@ -2190,6 +2275,9 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                 }
                 printed_wt_finding = true;
                 let mut detail = format_finding_detail(f);
+                if status_not_run(wt, f) {
+                    detail = format!("{FOLDER_UNCONFIRMED}; {}", f.certainty.as_str());
+                }
                 if f.code == EvidenceCode::StaleWorktreeRegistration
                     && let Some(new) = st
                         .worktrees
@@ -2199,6 +2287,23 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                     detail = format!(
                         "folder moved to {}; {detail}",
                         worktree_label(new, &path_ctx)
+                    );
+                }
+                if f.code == EvidenceCode::StaleWorktreeRegistration
+                    && wt.replaced.is_some()
+                    && wt.moved_to.is_none()
+                {
+                    let now = st
+                        .worktrees
+                        .iter()
+                        .find(|w| wt.replaced_by.as_deref() == Some(w.worktree_id.as_str()))
+                        .map(|now| {
+                            format!("; the folder is now {}", worktree_label(now, &path_ctx))
+                        })
+                        .unwrap_or_default();
+                    detail = format!(
+                        "{}{now}; {detail}",
+                        replaced_registration_phrase(wt, report.redacted)
                     );
                 }
                 let hint = format_worktree_next_check(st, wt, f);
@@ -2259,6 +2364,12 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                     }
                     WorktreeInspection::StatusFailed => {
                         let _ = writeln!(out, "  - {wt_label}{tags}: incomplete (status failed)");
+                    }
+                    WorktreeInspection::Unconfirmed => {
+                        let _ = writeln!(
+                            out,
+                            "  - {wt_label}{tags}: incomplete (folder not confirmed)"
+                        );
                     }
                     WorktreeInspection::Inspected => {
                         let summary = format_clean_worktree_summary(wt);
@@ -2517,6 +2628,8 @@ mod tests {
             tip_committed: TipTimestamp::NotApplicable,
             vs_base: BaseComparison::NotRequested,
             moved_to: None,
+            replaced: None,
+            replaced_by: None,
         };
 
         let path_ctx = PathDisplayContext {

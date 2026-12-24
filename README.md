@@ -172,13 +172,13 @@ IDs such as `store-01` apply to one scan. To compare scans, pass the same `--ide
 
 ## What a scan covers
 
-A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder does not hold that worktree's checkout, but another worktree, another repository or no checkout at all, the scan also reports what the old registration records, including detached commits that are not on any remote.
+A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. The exception is a subfolder that holds other repositories but no file tracked by the one around it: then only the repositories inside are reported, so that a dotfiles repository in your home folder does not join every scan. An untracked draft in that subfolder is not mentioned, and the scan can exit 0. Scan the repository's top folder to include it. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder does not hold that worktree's checkout, but another worktree, another repository or no checkout at all, the scan also reports what the old registration records, including detached commits that are not on any remote.
 
 A scan does not look for repositories in:
 
 - dependency and cache folders such as `node_modules` and `.venv`, or `build`, `dist` and `target` inside a checkout
 - folders named by `exclude_dirs` in your [config file](#config-file)
-- bare repositories stored inside a checkout, because their config can arrive with a clone
+- bare repositories stored inside a checkout, because their config can arrive with a clone. A scan that starts below the checkout's top folder still skips the ones with tracked files, but can open untracked ones
 - worktrees outside the directories you name, beyond the worktree itself
 
 A folder that cannot be read gives exit 2.
@@ -186,6 +186,8 @@ A folder that cannot be read gives exit 2.
 Files matched by your global Git ignore file count as ignored, not as untracked work. Nothing else is read from your own Git config.
 
 Scans block the hooks, filters, signature verifiers and similar programs that repository config can name. If a repository or one of its submodules configures a Git filter, the affected file check is skipped and reported as incomplete.
+
+If a repository uses Git's split index, Git updates the timestamp of the shared index file when it reads it, but not its contents.
 
 ## Project status
 

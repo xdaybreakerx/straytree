@@ -421,6 +421,8 @@ pub struct WorktreeReport {
     pub outside_cached: OutsideCachedCount,
     pub tip_committed: TipTimestamp,
     pub vs_base: BaseComparison,
+    /// `worktree_id` in the same store that this missing registration's folder moved to.
+    pub moved_to: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -577,6 +579,8 @@ struct SerializedWorktree<'a> {
     detached: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_to: Option<&'a str>,
     reclaimable_cache_bytes: u64,
     live_process_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -666,7 +670,7 @@ fn serialize_worktree_head(head: &WorktreeHead) -> Option<SerializedWorktreeHead
 }
 
 fn serialize_worktree_tip(wt: &WorktreeReport) -> Option<Option<i64>> {
-    if wt.bare || wt.stale {
+    if wt.bare {
         return None;
     }
     match wt.tip_committed {
@@ -732,6 +736,7 @@ fn serialize_worktree(wt: &WorktreeReport, redacted: bool) -> SerializedWorktree
         bare: wt.bare,
         detached: wt.detached,
         stale: wt.stale,
+        moved_to: wt.moved_to.as_deref(),
         reclaimable_cache_bytes: wt.reclaimable_cache_bytes,
         live_process_count: wt.live_process_count,
         live_processes: &wt.live_processes,

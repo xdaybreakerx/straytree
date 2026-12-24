@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -18,10 +19,10 @@ use crate::collectors::{
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, PorcelainWorktree, parse_absolute_dir,
-    parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
-    parse_for_each_ref_branches_with_committer, parse_inside_work_tree, parse_remotes,
-    parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
+    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, PorcelainWorktree, bytes_to_pathbuf,
+    parse_absolute_dir, parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps,
+    parse_fetch_refspecs, parse_for_each_ref_branches_with_committer, parse_inside_work_tree,
+    parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
     parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
 };
 use crate::identity::{
@@ -268,6 +269,226 @@ struct UnlistedCheckout {
     is_main: bool,
 }
 
+/// `None` when there is nothing at the path; any other failure leaves the answer open.
+fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Git rejects a larger `.git` file.
+const MAX_POINTER_BYTES: u64 = 1 << 20;
+
+/// The longest registered checkout path that is resolved.
+const MAX_RECORDED_PATH: usize = 4096;
+
+/// Reads a small regular file from a repository, which may be hostile: the open cannot
+/// block, and the type and size are those of the file that was opened.
+///
+/// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
+/// error, and anything else that is not a stable regular file is an error too.
+fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    // Checked first so that a device is not opened at all, and again once open.
+    let regular = |meta: fs::Metadata| {
+        if meta.is_file() {
+            Ok(meta.len())
+        } else {
+            Err(io::Error::from(ErrorKind::InvalidData))
+        }
+    };
+    let Some(meta) = if_present(fs::metadata(path))? else {
+        return Ok(None);
+    };
+    regular(meta)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let Some(file) = if_present(options.open(path))? else {
+        return Ok(None);
+    };
+    let len = regular(file.metadata()?)?;
+    if len > MAX_POINTER_BYTES {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_POINTER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        // It changed while it was read.
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
+}
+
+/// The path in the contents of a Git pointer file, which Git reads as a C string.
+fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
+    let end = bytes.iter().rposition(|b| !trailing.contains(b))? + 1;
+    let path = bytes[..end].split(|&b| b == 0).next()?;
+    bytes_to_pathbuf(path).ok()
+}
+
+/// Resolves `path` on disk as far as it exists, so that `..` after a symlink means what
+/// it means to Git, and keeps the components that are missing.
+fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other);
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// The checkout folder named by the registration of this store that `dir/.git` leads to.
+///
+/// This follows how Git itself reads `.git`, so that a folder Git treats as a checkout of
+/// a registration is never missed. `Ok(None)` means `dir` is certainly not one, and an
+/// error means that cannot be told.
+fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let dot_git = dir.join(".git");
+    let Some(meta) = if_present(fs::metadata(&dot_git))? else {
+        return Ok(None);
+    };
+    let target = if meta.is_dir() {
+        // Possibly a symlink to a registration folder.
+        dot_git
+    } else if meta.is_file() {
+        let bytes = match read_pointer_file(&dot_git) {
+            Err(e) if e.kind() == ErrorKind::FileTooLarge => return Ok(None),
+            result => result?,
+        };
+        let Some(path) = bytes
+            .as_deref()
+            .and_then(|bytes| bytes.strip_prefix(b"gitdir: "))
+            .and_then(|rest| pointer_path(rest, b"\r\n"))
+        else {
+            return Ok(None);
+        };
+        dir.join(path)
+    } else {
+        return Ok(None);
+    };
+    let Some(git_dir) = if_present(fs::canonicalize(target))? else {
+        return Ok(None);
+    };
+    let Some(parent) = git_dir.parent() else {
+        return Ok(None);
+    };
+    if !is_same_dir(parent, &common_dir.join("worktrees")) {
+        return Ok(None);
+    }
+    // Git reads a registration of any size, so one that is too large is an open question.
+    let Some(bytes) = read_pointer_file(&git_dir.join("gitdir"))? else {
+        return Ok(None);
+    };
+    let Some(recorded) = pointer_path(&bytes, b" \t\r\n") else {
+        return Ok(None);
+    };
+    // No real path is this long, and resolving one component at a time would be slow.
+    if recorded.as_os_str().len() > MAX_RECORDED_PATH {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let recorded = resolve_forgiving(&git_dir, &recorded);
+    let folder = match recorded.parent() {
+        Some(parent) if recorded.ends_with(".git") => parent,
+        _ => &recorded,
+    };
+    Ok(Some(canonical_or_ancestor_path(folder)))
+}
+
+/// The registered folder `dir` is a checkout of, when that is some other folder.
+fn foreign_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(claimed_registration(dir, common_dir)?.filter(|registered| !is_same_dir(registered, dir)))
+}
+
+/// Sets `moved_to` where a missing registration has certainly moved to another entry.
+///
+/// Runs once every store is audited, because a folder that any store led the scan into may
+/// claim another store's registration. `inspected` holds every directory the scan looked in.
+/// Anything short of one missing entry and one claimant among them all stays unlinked.
+fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet<PathBuf>) {
+    let listed = stores
+        .iter()
+        .flat_map(|(_, st)| st.worktrees.iter().filter_map(|wt| wt.canon_path.clone()));
+    // Git answers for the nearest checkout around the directory it runs in.
+    let folders: BTreeSet<PathBuf> = inspected
+        .into_iter()
+        .chain(listed)
+        .filter_map(|dir| {
+            dir.ancestors()
+                .find(|a| has_git_entry(a))
+                .map(canonical_path)
+        })
+        .collect();
+
+    for (common_dir, st) in stores {
+        if st.worktree_list_failed {
+            continue;
+        }
+        let mut claims: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
+        let mut claims_complete = true;
+        for dir in &folders {
+            match foreign_registration(dir, common_dir) {
+                Ok(None) => {}
+                Ok(Some(registered)) => {
+                    let claimants = claims.entry(registered).or_default();
+                    if !claimants.iter().any(|other| is_same_dir(other, dir)) {
+                        claimants.push(dir);
+                    }
+                }
+                // This folder could be a second claimant of any registration.
+                Err(_) => claims_complete = false,
+            }
+        }
+        if !claims_complete {
+            continue;
+        }
+
+        for (registered, claimants) in claims {
+            let [claimant] = claimants.as_slice() else {
+                continue;
+            };
+            let mut entries = st.worktrees.iter().enumerate().filter(|(_, wt)| {
+                wt.canon_path
+                    .as_deref()
+                    .is_some_and(|path| canonical_or_ancestor_path(path) == registered)
+            });
+            let (Some((old, wt)), None) = (entries.next(), entries.next()) else {
+                continue;
+            };
+            // The old folder must be verifiably gone, not merely unreadable.
+            let gone = wt.stale
+                && wt.canon_path.as_deref().is_some_and(|path| {
+                    fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                });
+            let new = st.worktrees.iter().find(|wt| {
+                wt.canon_path
+                    .as_deref()
+                    .is_some_and(|path| is_same_dir(path, claimant))
+            });
+            if let (true, Some(new)) = (gone, new) {
+                let new = new.worktree_id.clone();
+                st.worktrees[old].moved_to = Some(new);
+            }
+        }
+    }
+}
+
 /// Describes a discovered directory missing from `git worktree list`: a linked worktree
 /// moved without `git worktree move`, a submodule, or a repository whose Git directory
 /// lives elsewhere. Returns `None` for a bare hub's `.git` pointer, which has no files.
@@ -487,7 +708,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     let store_pairs: Vec<(PathBuf, Vec<PathBuf>)> = stores_map.into_iter().collect();
 
     // Audit unique stores concurrently into pre-indexed deterministic slots.
-    let mut stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
+    let stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
         store_pairs
             .iter()
             .enumerate()
@@ -541,6 +762,14 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
             .flatten()
             .collect()
     };
+
+    let mut paired: Vec<(&Path, StoreReport)> = store_pairs
+        .iter()
+        .map(|(common_dir, _)| common_dir.as_path())
+        .zip(stores)
+        .collect();
+    link_moved_worktrees(&mut paired, runner.inspected_dirs());
+    let mut stores: Vec<StoreReport> = paired.into_iter().map(|(_, st)| st).collect();
 
     let mut active_wt_roots: Vec<PathBuf> = Vec::new();
     for st in &stores {
@@ -970,6 +1199,19 @@ fn inspect_store_stashes(
     parse_rev_list_count(&cnt_out)
 }
 
+/// The committer time of a missing entry's recorded commit, or `None` when the store no
+/// longer has it. Asked one at a time: a missing object would fail the batch for every entry.
+fn recorded_tip(runner: &GitRunner, dir: &Path, oid: &str) -> Result<Option<i64>, GitError> {
+    if resolve_base_commit(runner, dir, oid)?.is_none() {
+        return Ok(None);
+    }
+    let out = runner.run_bytes(dir, &["log", "--no-walk", "--format=%H%x09%ct", oid, "--"])?;
+    match parse_commit_timestamps(&out)?.get(oid) {
+        Some(ts) => Ok(Some(*ts)),
+        None => Err(GitError::MalformedOutput("commit timestamp missing")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_store(
     runner: &GitRunner,
@@ -1130,6 +1372,7 @@ fn audit_store(
                     head: WorktreeHead::Unknown,
                     outside_cached: OutsideCachedCount::Unknown,
                     tip_committed: TipTimestamp::Unknown,
+                    moved_to: None,
                     vs_base: match base_status {
                         BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
                         BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
@@ -1164,6 +1407,7 @@ fn audit_store(
             }
         }
         Ok(mut wts) => {
+            let listed = wts.len();
             for dir in store_dirs {
                 if !has_git_entry(dir) || wts.iter().any(|wt| is_same_dir(&wt.path, dir)) {
                     continue;
@@ -1180,6 +1424,31 @@ fn audit_store(
                         } else {
                             wts.push(found.worktree);
                         }
+                    }
+                    Err(_) => findings.push(
+                        Finding::simple(
+                            EvidenceCode::GitCommandFailed,
+                            Severity::Unknown,
+                            Certainty::Unavailable,
+                        )
+                        .with_failure(FailureContext::CommonDirCheck),
+                    ),
+                }
+            }
+            // A listed folder can hold another registration's checkout, after one worktree
+            // is moved onto another's path. Its HEAD is the one its `.git` file leads to.
+            for wt in &mut wts[..listed] {
+                let foreign = matches!(foreign_registration(&wt.path, common_dir), Ok(Some(_)));
+                if wt.bare || wt.prunable || !foreign {
+                    continue;
+                }
+                match inspect_unlisted_checkout(runner, &wt.path, common_dir) {
+                    Ok(None) => {}
+                    Ok(Some(found)) => {
+                        wt.detached = found.worktree.detached;
+                        wt.head_unborn = found.worktree.head_unborn;
+                        wt.head_oid = found.worktree.head_oid;
+                        wt.branch = found.worktree.branch;
                     }
                     Err(_) => findings.push(
                         Finding::simple(
@@ -1256,6 +1525,7 @@ fn audit_store(
                     },
                     outside_cached: OutsideCachedCount::NotApplicable,
                     tip_committed: TipTimestamp::NotApplicable,
+                    moved_to: None,
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable
                     } else {
@@ -1278,8 +1548,37 @@ fn audit_store(
                         Severity::Review,
                         Certainty::Confirmed,
                     ));
+                    // Report what the registration still records, so the entry can be matched.
+                    // A commit that is gone is left out; a check that fails is reported.
+                    if wt.head_unborn {
+                        wtr.head = WorktreeHead::Unborn;
+                    } else if let Some(oid) = wt.head_oid.as_deref() {
+                        let known = batch_tips.as_ref().and_then(|map| map.get(oid));
+                        let tip = match known {
+                            Some(ts) => Ok(Some(*ts)),
+                            None => recorded_tip(runner, entry_dir, oid),
+                        };
+                        match tip {
+                            Ok(Some(ts)) => wtr.tip_committed = TipTimestamp::Unix(ts),
+                            Ok(None) => {}
+                            Err(_) => {
+                                wtr.tip_committed = TipTimestamp::Unknown;
+                                wtr.findings.push(
+                                    Finding::simple(
+                                        EvidenceCode::GitCommandFailed,
+                                        Severity::Unknown,
+                                        Certainty::Unavailable,
+                                    )
+                                    .with_failure(FailureContext::TipTimestampCheck),
+                                );
+                            }
+                        }
+                        if wt.detached && wtr.tip_committed != TipTimestamp::NotApplicable {
+                            wtr.head = WorktreeHead::Detached;
+                        }
+                    }
                     worktrees.push(wtr);
-                    wt_branch_refs.push((None, false));
+                    wt_branch_refs.push((wt.branch, wt.head_unborn));
                     continue;
                 }
 
@@ -1486,7 +1785,16 @@ fn audit_store(
     // Populate branch HEAD metadata and outside-cached count for active non-detached worktrees.
     if !worktree_list_failed {
         for (wtr, (wt_br_ref, head_unborn)) in worktrees.iter_mut().zip(wt_branch_refs) {
-            if wtr.bare || wtr.stale || wtr.detached {
+            if wtr.bare || wtr.detached {
+                continue;
+            }
+            if wtr.stale {
+                // Only the recorded branch name; there are no files or commits to count.
+                if wtr.tip_committed != TipTimestamp::NotApplicable
+                    && let Some((meta, _)) = wt_br_ref.and_then(|r| branch_lookup.get(&r))
+                {
+                    wtr.head = WorktreeHead::Branch(meta.clone());
+                }
                 continue;
             }
             if head_unborn {
@@ -1561,6 +1869,50 @@ fn compute_store_status(st: &StoreReport) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::{safe_branch_label, validate_base_ref};
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pointer_file_answers_at_once_for_anything_but_a_small_regular_file() {
+        use super::{MAX_POINTER_BYTES, read_pointer_file};
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::{fs, process::Command};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        let kind = |name: &str| read_pointer_file(&at(name)).map_err(|e| e.kind());
+
+        fs::write(at("file"), "gitdir: x\n").unwrap();
+        assert_eq!(kind("file"), Ok(Some(b"gitdir: x\n".to_vec())));
+        assert_eq!(kind("missing"), Ok(None));
+        assert_eq!(kind("file/below"), Ok(None));
+        symlink(at("missing"), at("dangling")).unwrap();
+        assert_eq!(kind("dangling"), Ok(None));
+
+        let fifo = Command::new("mkfifo").arg(at("fifo")).status().unwrap();
+        assert!(fifo.success());
+        fs::create_dir(at("dir")).unwrap();
+        symlink("/dev/zero", at("device")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        for name in ["fifo", "dir", "device", "socket"] {
+            assert_eq!(kind(name), Err(ErrorKind::InvalidData), "{name}");
+        }
+        symlink(at("loop"), at("loop")).unwrap();
+        assert!(kind("loop").is_err());
+
+        fs::write(at("locked"), "x").unwrap();
+        fs::set_permissions(at("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read it anyway.
+        if fs::File::open(at("locked")).is_err() {
+            assert_eq!(kind("locked"), Err(ErrorKind::PermissionDenied));
+        }
+
+        let large = fs::File::create(at("large")).unwrap();
+        large.set_len(MAX_POINTER_BYTES).unwrap();
+        assert!(kind("large").is_ok());
+        large.set_len(MAX_POINTER_BYTES + 1).unwrap();
+        assert_eq!(kind("large"), Err(ErrorKind::FileTooLarge));
+    }
 
     #[test]
     fn validate_base_ref_accepts_valid_and_rejects_invalid() {

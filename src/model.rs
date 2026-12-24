@@ -401,6 +401,14 @@ pub enum WorktreeInspection {
     StatusFailed,
 }
 
+/// Why an existing folder no longer holds the checkout of the registration that lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replacement {
+    /// Another checkout is there.
+    Checkout,
+    NotACheckout,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeReport {
     pub worktree_id: String,
@@ -423,7 +431,8 @@ pub struct WorktreeReport {
     pub vs_base: BaseComparison,
     /// `worktree_id` in the same store that this missing registration's folder moved to.
     pub moved_to: Option<String>,
-    /// `worktree_id` of the checkout that now sits in this registration's folder.
+    pub replaced: Option<Replacement>,
+    /// `worktree_id` in the same store of the checkout now in this registration's folder.
     pub replaced_by: Option<String>,
 }
 

@@ -138,7 +138,7 @@ IDs such as `store-01` apply to one scan. To compare scans, pass the same `--ide
 
 ## What a scan covers
 
-A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder now holds a different worktree of the same repository, the scan also reports what the old registration records, including detached commits that are not on any remote.
+A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder no longer holds that worktree's checkout, because another worktree, a clone or anything else took its place, the scan also reports what the old registration records, including detached commits that are not on any remote.
 
 A scan does not look for repositories in:
 

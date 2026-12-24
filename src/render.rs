@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, CollectorStatus,
-    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo, Report,
-    Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
+    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo,
+    Replacement, Report, Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection,
+    WorktreeReport,
 };
 
 /// All `EvidenceCode` variants in canonical order (for table-driven tests and cross-tool parity).
@@ -1320,10 +1321,13 @@ pub fn format_finding_plain(
     }
 }
 
-/// What both views say about the registration whose folder now holds another checkout.
+/// What both views say about a registration whose folder no longer holds its checkout.
 /// A branch's commits are counted where the branch is listed.
 fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
-    let lead = "another worktree now sits in this folder";
+    let lead = match wt.replaced {
+        Some(Replacement::NotACheckout) => "this folder is no longer a checkout",
+        _ => "another checkout now sits in this folder",
+    };
     let unpushed = wt
         .findings
         .iter()
@@ -1788,23 +1792,22 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
             }
         }
 
-        // A replaced registration shares its folder's row. One that was moved rather than
-        // lost was dealt with above.
+        // A replaced registration says so, in the row of its folder's checkout where this
+        // store has one. One that was moved rather than lost was dealt with above.
         for (old, wt) in st.worktrees.iter().enumerate() {
-            if wt.moved_to.is_some() {
+            if wt.replaced.is_none() || wt.moved_to.is_some() {
                 continue;
             }
-            if let Some(&now) = wt
+            let now = wt
                 .replaced_by
                 .as_deref()
                 .and_then(|id| wt_id_to_idx.get(id))
-            {
-                wt_review[old].clear();
-                wt_review[now].push(replaced_registration_phrase(wt, report.redacted));
-                wt_has_detached_phrase[now] |= wt_has_detached_phrase[old];
-                for phrase in std::mem::take(&mut wt_unknown[old]) {
-                    wt_unknown[now].push(format!("old registration: {phrase}"));
-                }
+                .map_or(old, |&now| now);
+            wt_review[old].clear();
+            wt_review[now].push(replaced_registration_phrase(wt, report.redacted));
+            wt_has_detached_phrase[now] |= wt_has_detached_phrase[old];
+            for phrase in std::mem::take(&mut wt_unknown[old]) {
+                wt_unknown[now].push(format!("old registration: {phrase}"));
             }
         }
 
@@ -2247,15 +2250,20 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                     );
                 }
                 if f.code == EvidenceCode::StaleWorktreeRegistration
-                    && let Some(now) = st
+                    && wt.replaced.is_some()
+                    && wt.moved_to.is_none()
+                {
+                    let now = st
                         .worktrees
                         .iter()
                         .find(|w| wt.replaced_by.as_deref() == Some(w.worktree_id.as_str()))
-                {
+                        .map(|now| {
+                            format!("; the folder is now {}", worktree_label(now, &path_ctx))
+                        })
+                        .unwrap_or_default();
                     detail = format!(
-                        "{}; the folder is now {}; {detail}",
-                        replaced_registration_phrase(wt, report.redacted),
-                        worktree_label(now, &path_ctx)
+                        "{}{now}; {detail}",
+                        replaced_registration_phrase(wt, report.redacted)
                     );
                 }
                 let hint = format_worktree_next_check(st, wt, f);
@@ -2574,6 +2582,7 @@ mod tests {
             tip_committed: TipTimestamp::NotApplicable,
             vs_base: BaseComparison::NotRequested,
             moved_to: None,
+            replaced: None,
             replaced_by: None,
         };
 

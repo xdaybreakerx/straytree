@@ -1,4 +1,4 @@
-//! A registered folder that now holds another registration's checkout: what the old
+//! A registered folder that no longer holds that registration's checkout: what the
 //! registration records is reported, because nothing else may still point at it.
 #![cfg(unix)]
 
@@ -17,7 +17,8 @@ use tempfile::TempDir;
 
 const UNPUSHED: &str = "detached_tip_outside_cached_refs";
 const STALE: &str = "stale_worktree_registration";
-const LEAD: &str = "another worktree now sits in this folder";
+const LEAD: &str = "another checkout now sits in this folder";
+const EMPTIED: &str = "this folder is no longer a checkout";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -382,6 +383,7 @@ fn swapped_folders_link_each_replaced_registration() {
     fs::rename(&aside, &b).unwrap();
 
     let report = fx.scan();
+    // Both registrations are out of date, though both checkouts were found.
     assert_eq!(report.exit_code, 1);
     let (now_a, old_a) = replaced_pair(&report, &a);
     let (now_b, old_b) = replaced_pair(&report, &b);
@@ -397,6 +399,36 @@ fn swapped_folders_link_each_replaced_registration() {
         "{short}"
     );
     assert!(!short.contains(LEAD), "{short}");
+}
+
+#[test]
+fn swapped_branch_folders_suggest_no_missing_work() {
+    let fx = Fixture::new();
+    let a = fx.add_worktree("a", false);
+    let b = fx.add_worktree("b", false);
+    for (folder, branch) in [(&a, "a"), (&b, "b")] {
+        git(folder, &["push", "-u", "origin", branch]);
+    }
+    let aside = fx.ws.join("aside");
+    fs::rename(&a, &aside).unwrap();
+    fs::rename(&b, &a).unwrap();
+    fs::rename(&aside, &b).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(report.exit_code, 1);
+    let [short, verbose] = both_views(&report);
+    assert!(
+        row(&short, "a").ends_with("folder moved here from b (stale registration)"),
+        "{short}"
+    );
+    assert!(
+        row(&short, "b").ends_with("folder moved here from a (stale registration)"),
+        "{short}"
+    );
+    for out in [&short, &verbose] {
+        assert!(!out.contains("folder missing"), "{out}");
+        assert!(!out.contains("the old one"), "{out}");
+    }
 }
 
 #[test]
@@ -584,4 +616,335 @@ fn processes_are_matched_to_the_checkout_not_the_replaced_registration() {
     assert_eq!(now["live_process_count"], 1, "{now}");
     assert_eq!(old["live_process_count"], 0, "{old}");
     assert_eq!(report.summary.live_processes, 1);
+}
+
+/// The only entry of the fixture's own store at `path`.
+fn only_entry(report: &Report, path: &Path) -> Value {
+    let store = store_of(report, "app");
+    let mut found = store["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|wt| wt["path"].as_str() == path.to_str());
+    let wt = found.next().expect("entry").clone();
+    assert!(found.next().is_none(), "{store}");
+    wt
+}
+
+/// The store whose Git directory is under the folder `name`.
+fn store_of(report: &Report, name: &str) -> Value {
+    serde_json::to_value(report).unwrap()["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|st| {
+            st["path"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("/{name}/.git"))
+        })
+        .unwrap_or_else(|| panic!("no store {name}"))
+        .clone()
+}
+
+/// A repository at `path` holding one uncommitted file.
+fn init_with_work(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    git(path, &["init", "-b", "main"]);
+    commit(path, "theirs.txt");
+    fs::write(path.join("draft.txt"), "draft\n").unwrap();
+}
+
+/// `b`'s commit is reported, and the replaced entry names nothing in this store.
+fn assert_replaced_alone(report: &Report, path: &Path, lead: &str) {
+    assert_ne!(report.exit_code, 0);
+    let old = only_entry(report, path);
+    assert_eq!(old["stale"], true, "{old}");
+    assert!(old.get("replaced_by").is_none(), "{old}");
+    assert_holds_unpushed_commit(&old);
+    let [short, verbose] = both_views(report);
+    let phrase = format!(
+        "{lead}; the old one had 1 commit not on any remote (detached, stale registration)"
+    );
+    assert!(short.contains(&phrase), "{short}");
+    assert!(verbose.contains(&phrase), "{verbose}");
+    assert!(!short.contains("folder missing"), "{short}");
+}
+
+#[test]
+fn a_clone_in_the_folder_is_audited_and_the_commit_reported() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    fs::remove_dir_all(&b).unwrap();
+    git(
+        &fx.ws,
+        &["clone", fx.root.join("origin.git").to_str().unwrap(), "b"],
+    );
+    fs::write(b.join("draft.txt"), "draft\n").unwrap();
+
+    let report = fx.scan();
+    assert_replaced_alone(&report, &b, LEAD);
+    let clone = store_of(&report, "b");
+    assert_eq!(
+        clone["worktrees"][0]["findings"][0]["code"],
+        "dirty_worktree"
+    );
+}
+
+#[test]
+fn another_repositorys_checkout_in_the_folder_is_not_read_as_the_old_one() {
+    type Put = fn(&Fixture, &Path);
+    let cases: [(&str, Put); 3] = [
+        ("init", |_, b| init_with_work(b)),
+        ("worktree", |fx, b| {
+            let other = fx.ws.join("other");
+            init_with_work(&other);
+            git(
+                &other,
+                &["worktree", "add", "--detach", b.to_str().unwrap()],
+            );
+        }),
+        ("submodule", |fx, b| {
+            let origin = fx.root.join("origin.git");
+            git(
+                &fx.app,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    origin.to_str().unwrap(),
+                    "sub",
+                ],
+            );
+            // A submodule keeps its Git directory in the superproject.
+            let module = fx.app.join(".git/modules/sub");
+            git(&module, &["config", "core.worktree", b.to_str().unwrap()]);
+            fs::create_dir(b).unwrap();
+            fs::write(b.join(".git"), format!("gitdir: {}\n", module.display())).unwrap();
+        }),
+    ];
+    for (name, put) in cases {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", true);
+        commit(&b, "only-in-b.txt");
+        fs::remove_dir_all(&b).unwrap();
+        put(&fx, &b);
+
+        let report = fx.scan();
+        let old = only_entry(&report, &b);
+        assert_eq!(old["stale"], true, "{name}: {old}");
+        assert_replaced_alone(&report, &b, LEAD);
+    }
+}
+
+#[test]
+fn a_clone_outside_the_scanned_folders_is_still_audited() {
+    let fx = Fixture::new();
+    let outside = fx.root.join("elsewhere/b");
+    git(
+        &fx.app,
+        &["worktree", "add", "--detach", outside.to_str().unwrap()],
+    );
+    commit(&outside, "only-in-b.txt");
+    fs::remove_dir_all(&outside).unwrap();
+    init_with_work(&outside);
+
+    let one = |jobs| {
+        fx.scan_with(AuditOptions {
+            jobs: Some(jobs),
+            now_unix: Some(2_000_000_000),
+            ..AuditOptions::default()
+        })
+    };
+    let report = one(1);
+    assert_replaced_alone(&report, &outside, LEAD);
+    assert_eq!(report.summary.stores_scanned, 2);
+    assert!(
+        serde_json::to_string(&report)
+            .unwrap()
+            .contains("dirty_worktree")
+    );
+    assert_eq!(
+        serde_json::to_value(one(8)).unwrap(),
+        serde_json::to_value(report).unwrap()
+    );
+}
+
+/// Git calls a folder without `.git` prunable, unless the worktree is locked.
+#[test]
+fn a_folder_that_is_no_longer_a_checkout_is_not_called_missing() {
+    for locked in [false, true] {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", true);
+        commit(&b, "only-in-b.txt");
+        if locked {
+            git(&fx.app, &["worktree", "lock", b.to_str().unwrap()]);
+        }
+        fs::remove_dir_all(&b).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(b.join("notes.txt"), "notes\n").unwrap();
+
+        let report = fx.scan();
+        assert_replaced_alone(&report, &b, EMPTIED);
+        assert_eq!(report.exit_code, 1);
+    }
+}
+
+#[test]
+fn a_checkout_moved_away_before_a_clone_took_its_folder_is_linked() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+    init_with_work(&b);
+
+    let report = fx.scan();
+    let old = only_entry(&report, &b);
+    assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
+    assert_eq!(codes(&old), [STALE]);
+    assert_eq!(codes(&only_entry(&report, &moved)), [UNPUSHED]);
+}
+
+#[test]
+fn an_odd_git_entry_is_a_failed_check_not_a_replacement() {
+    type Spoil = fn(&Path);
+    let cases: [(&str, Spoil); 6] = [
+        ("junk", |dot_git| fs::write(dot_git, "junk\n").unwrap()),
+        ("dangling", |dot_git| {
+            fs::write(dot_git, "gitdir: /nowhere/at/all\n").unwrap();
+        }),
+        ("dangling symlink", |dot_git| {
+            std::os::unix::fs::symlink("/nowhere/at/all", dot_git).unwrap();
+        }),
+        ("empty folder", |dot_git| fs::create_dir(dot_git).unwrap()),
+        ("plain folder", |dot_git| {
+            fs::write(dot_git, "gitdir: ..\n").unwrap();
+        }),
+        ("fifo", |dot_git| {
+            let fifo = Command::new("mkfifo").arg(dot_git).status().unwrap();
+            assert!(fifo.success());
+        }),
+    ];
+    for (name, spoil) in cases {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", true);
+        commit(&b, "only-in-b.txt");
+        fs::remove_file(b.join(".git")).unwrap();
+        spoil(&b.join(".git"));
+
+        let report = fx.scan();
+        assert_eq!(report.exit_code, 2, "{name}");
+        let entry = only_entry(&report, &b);
+        // Git itself calls some of these prunable, which is stale as before.
+        assert!(entry.get("replaced_by").is_none(), "{name}: {entry}");
+        assert!(codes(&entry).contains(&UNPUSHED), "{name}: {entry}");
+        let [short, _] = both_views(&report);
+        assert!(!short.contains(LEAD), "{name}: {short}");
+        assert!(!short.contains(EMPTIED), "{name}: {short}");
+    }
+}
+
+#[test]
+fn a_moved_repository_has_not_replaced_its_worktrees() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    fs::rename(&fx.app, fx.ws.join("app-moved")).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(report.exit_code, 2);
+    let store = store_of(&report, "app-moved");
+    for wt in store["worktrees"].as_array().unwrap() {
+        assert!(wt.get("stale").is_none(), "{wt}");
+    }
+    let [short, _] = both_views(&report);
+    assert!(!short.contains(LEAD), "{short}");
+    assert!(!short.contains(EMPTIED), "{short}");
+}
+
+/// Ordinary ways to reach a worktree are never read as a replacement.
+#[test]
+fn ordinary_layouts_are_not_replacements() {
+    let fx = Fixture::new();
+    fx.add_worktree("plain", true);
+
+    // Relative pointers, both ways.
+    let relative = fx.add_worktree("relative", true);
+    fs::write(
+        relative.join(".git"),
+        "gitdir: ../app/.git/worktrees/relative\n",
+    )
+    .unwrap();
+
+    // Registered through a symlinked parent folder.
+    let linked_parent = fx.root.join("alias");
+    std::os::unix::fs::symlink(&fx.ws, &linked_parent).unwrap();
+    git(
+        &fx.app,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked_parent.join("through-link").to_str().unwrap(),
+        ],
+    );
+
+    // Moved away, with a symlink left where it was registered.
+    let pointed = fx.add_worktree("pointed", true);
+    let target = fx.ws.join("pointed-target");
+    fs::rename(&pointed, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &pointed).unwrap();
+
+    // A Git directory kept apart from its checkout, and a bare repository.
+    let apart = fx.ws.join("apart");
+    let store = fx.ws.join("apart.git");
+    git(
+        &fx.root,
+        &[
+            "init",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            store.to_str().unwrap(),
+            apart.to_str().unwrap(),
+        ],
+    );
+    commit(&apart, "apart.txt");
+    let bare = fx.ws.join("hub.git");
+    git(
+        &fx.root,
+        &[
+            "clone",
+            "--bare",
+            fx.root.join("origin.git").to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    for (repo, name) in [(&apart, "from-apart"), (&bare, "from-hub")] {
+        let path = fx.ws.join(name);
+        git(
+            repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap()],
+        );
+    }
+
+    // `fx.root` is canonical; the scan is also run through the path as it was handed out,
+    // which on macOS goes through the `/var` symlink to `/private/var`.
+    for root in [
+        fx.ws.clone(),
+        fx._tmp.path().join("workspace"),
+        linked_parent,
+    ] {
+        let report = audit_roots(&[root], &AuditOptions::default());
+        let json = serde_json::to_string(&report).unwrap();
+        for absent in ["replaced_by", STALE, "common_dir_check"] {
+            assert!(!json.contains(absent), "{absent}: {json}");
+        }
+        let [short, _] = both_views(&report);
+        assert!(!short.contains(LEAD), "{short}");
+        assert!(!short.contains(EMPTIED), "{short}");
+    }
 }

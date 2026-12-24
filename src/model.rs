@@ -446,6 +446,9 @@ pub struct WorktreeReport {
     /// The commit Git lists for this entry. Human output names it in commands where the
     /// folder is not confirmed, so `HEAD` there cannot be used. Never serialised.
     pub recorded_oid: Option<String>,
+    /// The full name of the branch Git lists for this entry, where it is known. Never
+    /// serialised.
+    pub recorded_branch: Option<String>,
 }
 
 impl WorktreeReport {

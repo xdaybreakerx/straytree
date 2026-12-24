@@ -2440,6 +2440,7 @@ mod tests {
             registered: None,
             linked: false,
             recorded_oid: None,
+            recorded_branch: None,
         };
 
         let path_ctx = PathDisplayContext {

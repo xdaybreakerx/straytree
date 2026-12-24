@@ -110,10 +110,15 @@ impl Fixture {
 
     /// A `git` that fails when its folder and arguments match the shell `pattern`.
     fn failing_git(&self, pattern: &str) -> PathBuf {
+        self.fake_git(pattern, "exit 128")
+    }
+
+    /// A `git` that does `action` instead where its folder and arguments match `pattern`.
+    fn fake_git(&self, pattern: &str, action: &str) -> PathBuf {
         let wrapper = self.root.join("git-wrapper");
         fs::write(
             &wrapper,
-            format!("#!/bin/sh\ncase \"$PWD $*\" in {pattern}) exit 128;; esac\nexec git \"$@\"\n"),
+            format!("#!/bin/sh\ncase \"$PWD $*\" in {pattern}) {action};; esac\nexec git \"$@\"\n"),
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1856,4 +1861,212 @@ fn a_link_left_elsewhere_by_a_moved_worktree_keeps_the_move() {
         };
         assert_eq!(at(&b)["moved_to"], at(&moved)["worktree_id"], "{store}");
     }
+}
+
+/// A moved folder shares its registration's `HEAD`, so a match with another is wrong. Only a
+/// stand-in for Git can show the two differing.
+#[test]
+fn a_move_is_not_linked_where_the_two_heads_differ() {
+    for detached in [true, false] {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", detached);
+        commit(&b, "only-in-b.txt");
+        fs::rename(&b, fx.ws.join("moved")).unwrap();
+        let (pattern, answer) = if detached {
+            (
+                "*/moved\\ *rev-parse\\ --verify*HEAD*",
+                git(&fx.app, &["rev-parse", "HEAD"]),
+            )
+        } else {
+            ("*/moved\\ *symbolic-ref*", "refs/heads/main".to_owned())
+        };
+
+        let report = fx.scan_with(AuditOptions {
+            git_bin: Some(fx.fake_git(pattern, &format!("echo {answer}; exit 0"))),
+            ..AuditOptions::default()
+        });
+        let old = only_entry(&report, &b);
+        assert!(old.get("moved_to").is_none(), "{old}");
+        if detached {
+            assert_holds_unpushed_commit(&old);
+        }
+    }
+}
+
+/// Where `Parent` and `PARENT` name one folder, which is where spellings can part.
+fn ignores_case(fx: &Fixture) -> bool {
+    fs::create_dir(fx.ws.join("Parent")).unwrap();
+    fx.ws.join("PARENT").exists()
+}
+
+/// Rewrites the registration `id` to record `ws/<folder>` relative to itself.
+fn record_relative(fx: &Fixture, id: &str, folder: &str) {
+    let gitdir = fx.app.join(".git/worktrees").join(id).join("gitdir");
+    fs::write(gitdir, format!("../../../../{folder}/.git\n")).unwrap();
+}
+
+#[test]
+fn a_relative_move_is_matched_whatever_capitals_its_parent_is_recorded_with() {
+    let fx = Fixture::new();
+    if !ignores_case(&fx) {
+        return;
+    }
+    let b = fx.add_worktree("Parent/b", true);
+    commit(&b, "only-in-b.txt");
+    record_relative(&fx, "b", "PARENT/b");
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(assert_none_missing(&fx, &report), 1);
+    let old: Vec<Value> = worktrees(&report)
+        .into_iter()
+        .filter(|wt| wt["stale"] == true)
+        .collect();
+    assert_eq!(
+        old[0]["moved_to"],
+        only_entry(&report, &moved)["worktree_id"]
+    );
+}
+
+#[test]
+fn capitals_in_relative_registrations_hide_no_commit_behind_a_link() {
+    let fx = Fixture::new();
+    if !ignores_case(&fx) {
+        return;
+    }
+    let [a, b, c] = [("a", "Parent", 3), ("b", "PARENT", 1), ("c", "Parent", 2)].map(
+        |(name, parent, commits)| {
+            let path = fx.add_worktree(&format!("Parent/{name}"), true);
+            for n in 0..commits {
+                commit(&path, &format!("{name}-{n}.txt"));
+            }
+            record_relative(&fx, name, &format!("{parent}/{name}"));
+            path
+        },
+    );
+    fs::rename(&b, fx.ws.join("moved")).unwrap();
+    move_over(&c, &a);
+    std::os::unix::fs::symlink("a", &b).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(assert_none_missing(&fx, &report), 6);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    Move(&'static str, &'static str),
+    Copy(&'static str, &'static str),
+    Delete(&'static str),
+    /// A symlink to the first, at the second.
+    Link(&'static str, &'static str),
+}
+
+const LAYOUTS: &[&[Change]] = {
+    use Change::{Copy, Delete, Link, Move};
+    &[
+        &[],
+        &[Move("b", "moved")],
+        &[Delete("b")],
+        &[Delete("b"), Link("a", "b")],
+        &[Delete("b"), Link("app", "b")],
+        &[Move("b", "moved"), Link("a", "b")],
+        &[Move("b", "moved"), Link("moved", "b")],
+        &[
+            Move("b", "moved"),
+            Delete("a"),
+            Move("c", "a"),
+            Link("a", "b"),
+        ],
+        &[Delete("a"), Move("c", "a")],
+        &[Delete("b"), Copy("a", "b")],
+        &[Move("b", "moved"), Copy("moved", "copy")],
+        &[Move("a", "spare"), Move("b", "a"), Move("spare", "b")],
+    ]
+};
+
+/// Every commit on no remote that a finding covers, on a detached entry or a branch.
+fn reported_commits(fx: &Fixture, report: &Report) -> BTreeSet<String> {
+    let json = serde_json::to_value(report).unwrap();
+    let mut revs = Vec::new();
+    for (store, found) in json["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&report.stores)
+    {
+        for finding in store["findings"].as_array().unwrap() {
+            if finding["code"] == "branch_outside_cached_refs" {
+                revs.push(finding["branch"]["label"].as_str().unwrap().to_owned());
+            }
+        }
+        let entries = store["worktrees"].as_array().unwrap();
+        for (wt, entry) in entries.iter().zip(&found.worktrees) {
+            if codes(wt).contains(&UNPUSHED) {
+                revs.push(entry.recorded_oid.clone().unwrap());
+            }
+        }
+    }
+    revs.iter()
+        .flat_map(|rev| {
+            let commits = git(&fx.app, &["rev-list", rev, "--not", "--remotes"]);
+            commits.lines().map(str::to_owned).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn assert_layout_hides_nothing(changes: &[Change], relative: bool, detached: bool) {
+    let fx = Fixture::new();
+    git(
+        &fx.app,
+        &["config", "worktree.useRelativePaths", &relative.to_string()],
+    );
+    for name in ["a", "b", "c"] {
+        let path = fx.add_worktree(name, detached);
+        commit(&path, &format!("only-in-{name}.txt"));
+    }
+    let at = |name: &str| fx.ws.join(name);
+    for &change in changes {
+        match change {
+            Change::Move(from, to) => fs::rename(at(from), at(to)).unwrap(),
+            Change::Copy(from, to) => {
+                let status = Command::new("cp")
+                    .arg("-R")
+                    .args([at(from), at(to)])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            Change::Delete(name) => fs::remove_dir_all(at(name)).unwrap(),
+            Change::Link(to, from) => std::os::unix::fs::symlink(at(to), at(from)).unwrap(),
+        }
+    }
+
+    let unpushed = unpushed_by_git(&fx);
+    assert_eq!(unpushed.len(), 3, "{changes:?}");
+    let report = fx.scan();
+    let missing: Vec<_> = unpushed
+        .difference(&reported_commits(&fx, &report))
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{changes:?}, relative {relative}, detached {detached}: {missing:?} missing from {:?}",
+        worktrees(&report)
+    );
+}
+
+#[test]
+fn no_layout_leaves_an_unpushed_commit_out() {
+    std::thread::scope(|scope| {
+        for changes in LAYOUTS {
+            scope.spawn(move || {
+                for relative in [false, true] {
+                    for detached in [false, true] {
+                        assert_layout_hides_nothing(changes, relative, detached);
+                    }
+                }
+            });
+        }
+    });
 }

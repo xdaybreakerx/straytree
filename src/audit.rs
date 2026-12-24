@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -332,20 +333,33 @@ fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
     bytes_to_pathbuf(path).ok()
 }
 
-/// Resolves `path` on disk as far as it exists, so that `..` after a symlink means what
-/// it means to Git, and keeps the components that are missing.
+/// Resolves `path` as Git resolves a relative registration: symlinks are read and followed,
+/// so that `..` after one means what it means to Git, and every other component keeps the
+/// spelling it has here, there or not. Canonicalizing would take the spelling on disk, which
+/// can differ on a case-insensitive filesystem.
 fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
+    let owned = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect()
+    };
+    let mut rest = VecDeque::from(owned(&base.join(path)));
     let mut resolved = PathBuf::new();
-    for part in base.join(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
+    // Git gives up on a longer chain of links than this.
+    let mut links_left = 32;
+    while let Some(part) = rest.pop_front() {
+        if part == ".." {
+            resolved.pop();
+        } else if part != "." {
+            resolved.push(&part);
+            if links_left > 0
+                && let Ok(target) = fs::read_link(&resolved)
+            {
+                links_left -= 1;
+                // An absolute target then replaces what is resolved so far.
                 resolved.pop();
-            }
-            other => {
-                resolved.push(other);
-                if let Ok(canon) = fs::canonicalize(&resolved) {
-                    resolved = canon;
+                for part in owned(&target).into_iter().rev() {
+                    rest.push_front(part);
                 }
             }
         }
@@ -416,7 +430,10 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Clai
         Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
         _ => recorded,
     };
-    let resolved = resolve_forgiving(&git_dir, &folder);
+    let Some(id) = git_dir.file_name() else {
+        return Ok(None);
+    };
+    let resolved = resolve_forgiving(&common_dir.join("worktrees").join(id), &folder);
     Ok(Some(Claim {
         // Git lists an absolute path as written, and resolves a relative one.
         listed_as: if folder.is_absolute() {
@@ -641,6 +658,20 @@ fn checkouts_around(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Whether the two entries are known to have different `HEAD`s. A moved folder and its
+/// registration share one Git directory, so then one is not where the other's folder went.
+fn heads_differ(a: &WorktreeReport, b: &WorktreeReport) -> bool {
+    // A branch, or none for a detached commit.
+    let on = |wt: &WorktreeReport| match &wt.recorded_branch {
+        Some(branch) => Some(Some(branch.clone())),
+        None => wt.detached.then_some(None),
+    };
+    on(a).zip(on(b)).is_some_and(|(a, b)| a != b)
+        || (a.recorded_oid.as_ref())
+            .zip(b.recorded_oid.as_ref())
+            .is_some_and(|(a, b)| a != b)
+}
+
 /// Sets `moved_to` where a missing registration has certainly moved to another entry.
 ///
 /// Runs once every store is audited, because a folder that any store led the scan into may
@@ -706,7 +737,10 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
                     .as_deref()
                     .is_some_and(|path| is_same_dir(path, claimant))
             });
-            if let (true, Some(new)) = (gone, new) {
+            if let (true, Some(new)) = (gone, new)
+                // Only ever rejects a match, so that folding cannot hide a commit.
+                && !heads_differ(&st.worktrees[old], &st.worktrees[new])
+            {
                 st.worktrees[old].moved_to = Some(st.worktrees[new].worktree_id.clone());
                 // One worktree's commits are reported once, where its folder is now.
                 let detached = |f: &Finding| f.code == EvidenceCode::DetachedTipOutsideCachedRefs;
@@ -1698,6 +1732,7 @@ fn audit_store(
                     registered: None,
                     linked: false,
                     recorded_oid: None,
+                    recorded_branch: None,
                     vs_base: match base_status {
                         BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
                         BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
@@ -1977,6 +2012,7 @@ fn audit_store(
                     registered: wt.registered.clone(),
                     linked,
                     recorded_oid: wt.head_oid.clone(),
+                    recorded_branch: wt.branch.clone(),
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable
                     } else {

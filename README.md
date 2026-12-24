@@ -55,6 +55,24 @@ More: --verbose for details and commands, --json for tools, --help for other opt
 
 ## See more detail
 
+`--verbose` lists the same work by repository, including checkouts and branches with nothing to report:
+
+```text
+app · last fetch 3 days ago
+  app          main      looks like local config: .env (ignored file) · 1 commit not on any remote
+                         upstream set · last commit 2 days ago
+                         git -C ~/repos/app --no-optional-locks status --short --ignored
+                         git -C ~/repos/app log --oneline HEAD --not --remotes
+  app-feature  feature   nothing found · upstream set · last commit 9 days ago
+  app-hotfix   detached  2 commits not on any remote · last commit 6 days ago
+                         git -C ~/repos/app-hotfix log --oneline -5 HEAD --not --remotes
+  Branches not checked out
+    spike  1 commit not on any remote, no upstream set · last commit 2 days ago
+           git -C ~/repos/app log --oneline refs/heads/spike --not --remotes
+```
+
+The commands only read, and work from any folder. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. With `--redact`, IDs replace paths and names and there are no commands.
+
 Add options before or after the directories.
 
 ```sh
@@ -65,7 +83,7 @@ straytree --weight --processes ~/repos
 | Option | What it does |
 |---|---|
 | **More information** | |
-| `--verbose` | Shows tables for each repository, finding codes, clean repositories and commands to inspect each finding. |
+| `--verbose` | Shows every checkout and branch, grouped by repository, with commands to inspect them. |
 | `--base <REF>` | Shows how far branches and checkouts are ahead of or behind a local ref, such as `origin/main`. Informational only. |
 | `--weight` | Shows the size of known dependency and build cache folders in each worktree. Actual disk savings may vary. |
 | `--processes` | Shows processes whose working directory is in a worktree, and their listening ports. |

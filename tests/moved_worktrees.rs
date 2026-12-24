@@ -2,6 +2,8 @@
 //! registration points at the folder that still claims it, and only when that is certain.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -169,11 +171,13 @@ fn moved_worktree_on_a_branch_is_linked_and_shown_once() {
     assert!(!short.contains("folder missing"), "{short}");
 
     let verbose = render_human_report(&report, true, false);
-    let id = &entry(&report, &new).worktree_id;
+    let moved = common::row(&verbose, "elsewhere/feature");
     assert!(
-        verbose.contains(&format!("folder moved to {id} (elsewhere/feature)")),
+        moved.contains("folder moved here from feature (stale registration)"),
         "{verbose}"
     );
+    assert!(moved.contains(" worktree list --verbose"), "{verbose}");
+    assert!(!verbose.contains("folder missing"), "{verbose}");
     assert!(!verbose.contains("prune"), "{verbose}");
 }
 
@@ -442,7 +446,10 @@ fn redacted_reports_link_by_id_and_leak_nothing() {
         "{short}"
     );
     let verbose = render_human_report(&report, true, false);
-    assert!(verbose.contains("folder moved to wt-"), "{verbose}");
+    assert!(
+        verbose.contains("folder moved here from store-01/wt-"),
+        "{verbose}"
+    );
 
     for output in [&json, &short, &verbose] {
         for secret in [

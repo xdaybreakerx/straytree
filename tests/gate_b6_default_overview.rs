@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -13,7 +15,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 const REDACTED_LINE_1: &str = "IDs (store-NN, wt-NN, br-NN) are positional for this scan only and renumber when repositories, worktrees or branches are added or removed.";
 const REDACTED_LINE_2_PREFIX: &str = "To map them, run the same command locally without --redact: ";
 const VS_BASE_CAVEAT: &str =
-    "VS BASE uses cached refs only; 'not contained' may still be squash-merged or a stale fetch.";
+    "Commits shown as ahead of the base may already be squash-merged or rebased.";
 const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
 
 fn run_cli(args: &[&str]) -> Output {
@@ -128,36 +130,25 @@ fn ok_stores_collapse_by_default_and_expand_with_verbose() {
         "default short report should omit overview tables:\n{def_txt}"
     );
 
-    // --verbose expands EVERY store, including OK ones, with full tables and Root header.
+    // --verbose shows EVERY repository, including ones with nothing to report.
     let verb = run_cli(&["--verbose", "--color=never", ws_s]);
     assert_eq!(verb.status.code(), Some(1));
     let verb_txt = String::from_utf8_lossy(&verb.stdout);
 
     assert!(
-        verb_txt.contains(&format!("Root: {}\n", ws_canon.display())),
-        "--verbose human report missing Root line:\n{verb_txt}"
+        verb_txt.starts_with(&format!(
+            "Straytree · {} · 2 repos, 2 worktrees\n",
+            ws_canon.display()
+        )),
+        "--verbose header must name the scan root:\n{verb_txt}"
     );
+    let dirty = common::repo_block(&verb_txt, "02-dirty-service");
+    assert!(common::row(&dirty, "02-dirty-service").contains("1 untracked file"));
+    let clean = common::repo_block(&verb_txt, "01-clean-service");
     assert!(
-        verb_txt.contains("[REVIEW] store-02 (02-dirty-service/.git)"),
-        "--verbose review store header missing relative path:\n{verb_txt}"
-    );
-    assert!(
-        !verb_txt.contains("clean store(s) inspected with no review/unknown findings"),
-        "--verbose must not collapse OK stores:\n{verb_txt}"
-    );
-    assert!(
-        verb_txt.contains("[OK] store-01 (01-clean-service/.git)"),
-        "--verbose must expand OK store header with relative path:\n{verb_txt}"
-    );
-    assert_eq!(
-        verb_txt.matches("  Worktrees:\n").count(),
-        2,
-        "--verbose must render Worktrees tables for both stores:\n{verb_txt}"
-    );
-    assert_eq!(
-        verb_txt.matches("  Branches:\n").count(),
-        2,
-        "--verbose must render Branches tables for both stores:\n{verb_txt}"
+        common::row(&clean, "01-clean-service")
+            .starts_with("01-clean-service · main · nothing found · upstream set · last commit "),
+        "{verb_txt}"
     );
 }
 
@@ -250,12 +241,8 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
         "not-contained branch must show under --verbose --base:\n{base_txt}"
     );
     assert!(
-        base_txt.contains("(main)"),
+        common::row(&base_txt, "01-many-branches").starts_with("01-many-branches · main · "),
         "checked-out branch must show:\n{base_txt}"
-    );
-    assert!(
-        !base_txt.contains(": vs base:"),
-        "duplicated per-entity vs base bullets must be dropped:\n{base_txt}"
     );
     assert!(
         base_txt.contains(VS_BASE_CAVEAT),
@@ -279,10 +266,12 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
             "--verbose must show branch `{br}`:\n{verb_txt}"
         );
     }
+    // A branch with nothing to report says so, on its one row.
     assert!(
-        !verb_txt.contains("more branch(es) without findings"),
-        "--verbose must not print truncation line:\n{verb_txt}"
+        common::row(&verb_txt, "rel/v1").starts_with("rel/v1 · nothing found · upstream set"),
+        "{verb_txt}"
     );
+    assert_eq!(verb_txt.matches("rel/v1").count(), 1, "{verb_txt}");
 
     // 4. Edge case: detached dirty worktree + 2 clean non-checked-out branches in short default.
     let tmp2 = TempDir::new().unwrap();
@@ -373,68 +362,35 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     assert_eq!(local.status.code(), Some(2));
     let local_txt = String::from_utf8_lossy(&local.stdout);
 
-    let wt_headers: Vec<&str> = local_txt
-        .lines()
-        .filter(|l| l.trim_start().starts_with("WORKTREE"))
-        .collect();
-    assert_eq!(wt_headers.len(), 2);
-    for hdr in wt_headers {
-        assert!(
-            hdr.contains("PATH"),
-            "unredacted worktree table must include PATH column:\n{local_txt}"
-        );
+    assert!(
+        local_txt.starts_with(&format!("Straytree · {} · ", ws_canon.display())),
+        "unredacted report must name the scan root:\n{local_txt}"
+    );
+    for label in [
+        "01-paths-repo",
+        "01-paths-repo/.worktrees/nested",
+        "02-hub-linked",
+        &ext_canon.display().to_string(),
+    ] {
+        common::row(&local_txt, label);
     }
+    common::repo_block(&local_txt, "01-paths-repo");
+    common::repo_block(&local_txt, "02-hub.git");
 
-    assert!(
-        local_txt.contains(&format!("Root: {}\n", ws_canon.display())),
-        "unredacted report must print Root line:\n{local_txt}"
-    );
-    assert!(
-        local_txt.contains("[REVIEW] store-01 (01-paths-repo/.git)"),
-        "store-01 header must show relative store path:\n{local_txt}"
-    );
-    assert!(
-        local_txt.contains("01-paths-repo  "),
-        "main worktree PATH cell must be relative to scan root (`01-paths-repo`):\n{local_txt}"
-    );
-    assert!(
-        local_txt.contains("01-paths-repo/.worktrees/nested"),
-        "nested worktree PATH cell must be relative to scan root (`01-paths-repo/.worktrees/nested`):\n{local_txt}"
-    );
-    assert!(
-        local_txt.contains(&ext_canon.display().to_string()),
-        "external worktree PATH cell must be absolute canonical path:\n{local_txt}"
-    );
-    assert!(
-        local_txt.contains("[UNKNOWN] store-02 (02-hub.git)"),
-        "bare hub header must show relative path (`02-hub.git`):\n{local_txt}"
-    );
-    assert!(
-        local_txt.contains("02-hub-linked"),
-        "bare-linked worktree PATH cell must show relative path (`02-hub-linked`):\n{local_txt}"
-    );
-
-    // Redacted --verbose run omits PATH column and Root line completely and leaks no paths.
+    // Redacted --verbose names no path, anywhere.
     let redacted = run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
     assert_eq!(redacted.status.code(), Some(2));
     let red_txt = String::from_utf8_lossy(&redacted.stdout);
-    assert!(
-        !red_txt.contains("Root:"),
-        "redacted output must not print Root line:\n{red_txt}"
-    );
-    for hdr in red_txt
-        .lines()
-        .filter(|l| l.trim_start().starts_with("WORKTREE"))
-    {
-        assert!(
-            !hdr.contains("PATH"),
-            "redacted worktree table must omit PATH column:\n{red_txt}"
-        );
+    for leaked in [
+        ws_canon.to_str().unwrap(),
+        ".worktrees/nested",
+        "01-paths-repo",
+        "external-wt",
+        "02-hub",
+        "git -C",
+    ] {
+        assert!(!red_txt.contains(leaked), "`{leaked}`:\n{red_txt}");
     }
-    assert!(!red_txt.contains(".worktrees/nested"));
-    assert!(!red_txt.contains("01-paths-repo"));
-    assert!(!red_txt.contains("external-wt"));
-    assert!(!red_txt.contains("02-hub"));
 }
 
 #[test]
@@ -745,32 +701,22 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     let single_txt = String::from_utf8_lossy(&single.stdout);
     assert!(
         single_txt.starts_with(&format!(
-            "Straytree (read-only, local cache only)\nRoot: {}\n",
+            "Straytree · {} · 1 repo, ",
             root_a_canon.display()
         )),
         "single root header mismatch:\n{single_txt}"
     );
-    assert!(single_txt.contains("[REVIEW] store-01 (app/.git)"));
+    assert!(common::row(&single_txt, "app").contains("1 untracked file"));
+    common::row(&single_txt, "app-feature");
+    let in_home = common::row(&single_txt, "~/.codex/worktrees/ext-home");
     assert!(
-        single_txt.contains("(app): dirty_worktree"),
-        "missing relative worktree path on dirty finding:\n{single_txt}"
+        in_home.contains("· detached · ") && in_home.contains("outside scan root"),
+        "outside-root worktree under HOME must keep its markers:\n{single_txt}"
     );
-    assert!(single_txt.contains("app-feature"));
-    assert!(
-        single_txt.contains("~/.codex/worktrees/ext-home"),
-        "outside-root worktree under HOME must abbreviate to ~/...:\n{single_txt}"
-    );
-    assert!(
-        single_txt.contains("(~/.codex/worktrees/ext-home) [outside scan root, detached]"),
-        "outside-root worktree under HOME must keep outside-scan-root marker:\n{single_txt}"
-    );
-    assert!(
-        single_txt.contains(&ext_plain_canon.display().to_string()),
-        "outside-root worktree outside HOME must stay absolute:\n{single_txt}"
-    );
+    common::row(&single_txt, &ext_plain_canon.display().to_string());
     assert!(
         !single_txt.contains(&app_git_canon.display().to_string()),
-        "in-root store path should not repeat full root prefix:\n{single_txt}"
+        "the Git directory is not a checkout to show:\n{single_txt}"
     );
 
     // 2. Single root passed as the repo itself (--verbose): store is `.git`, main wt is `.`, sibling is outside (absolute).
@@ -782,9 +728,8 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
         .expect("run straytree CLI");
     assert_eq!(repo_root.status.code(), Some(1));
     let repo_root_txt = String::from_utf8_lossy(&repo_root.stdout);
-    assert!(repo_root_txt.contains(&format!("Root: {}\n", app_canon.display())));
-    assert!(repo_root_txt.contains("[REVIEW] store-01 (.git)"));
-    assert!(repo_root_txt.contains("(.): dirty_worktree"));
+    assert!(repo_root_txt.starts_with(&format!("Straytree · {} · ", app_canon.display())));
+    assert!(common::row(&repo_root_txt, ".").contains("1 untracked file"));
     assert!(
         repo_root_txt.contains(&fs::canonicalize(&app_sib).unwrap().display().to_string()),
         "sibling worktree outside repo root must stay absolute:\n{repo_root_txt}"
@@ -805,29 +750,20 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     assert_eq!(multi.status.code(), Some(1));
     let multi_txt = String::from_utf8_lossy(&multi.stdout);
     assert!(
-        multi_txt.starts_with(&format!(
-            "Straytree (read-only, local cache only)\nRoot [1]: {}\nRoot [2]: {}\n",
+        multi_txt.contains(&format!(
+            "\nRoot [1]: {}\nRoot [2]: {}\n",
             root_a_canon.display(),
             root_b_canon.display()
         )),
         "multi-root header mismatch:\n{multi_txt}"
     );
+    common::repo_block(&multi_txt, "[1]/app");
+    common::row(&multi_txt, "[1]/app-feature");
     assert!(
-        multi_txt.contains("[REVIEW] store-01 ([1]/app/.git)"),
-        "store in root [1] must have [1]/ prefix:\n{multi_txt}"
+        common::row(&multi_txt, "[2]/lib").contains("nothing found"),
+        "{multi_txt}"
     );
-    assert!(
-        multi_txt.contains("[1]/app-feature"),
-        "worktree in root [1] must have [1]/ prefix:\n{multi_txt}"
-    );
-    assert!(
-        multi_txt.contains("[OK] store-02 ([2]/lib/.git)"),
-        "clean store in root [2] must have [2]/ prefix:\n{multi_txt}"
-    );
-    assert!(
-        multi_txt.contains("~/.codex/worktrees/ext-home"),
-        "outside-root worktree under HOME keeps ~/... in multi-root mode:\n{multi_txt}"
-    );
+    common::row(&multi_txt, "~/.codex/worktrees/ext-home");
 
     // 4. Redacted --verbose human output omits Root lines and paths completely.
     let red = Command::new(BIN)
@@ -844,11 +780,10 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
         .expect("run straytree CLI");
     assert_eq!(red.status.code(), Some(1));
     let red_txt = String::from_utf8_lossy(&red.stdout);
-    assert!(!red_txt.contains("Root:"));
     assert!(!red_txt.contains("Root [1]:"));
     assert!(!red_txt.contains("ext-home"));
     assert!(!red_txt.contains("app-feature"));
-    assert!(red_txt.starts_with("Straytree (read-only, local cache only)\nStores: 2"));
+    assert!(red_txt.starts_with("Straytree · 2 repos, "), "{red_txt}");
 
     // 5. Unredacted JSON output still preserves full absolute canonical paths (never relative or ~).
     let json_out = Command::new(BIN)

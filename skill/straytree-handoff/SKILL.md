@@ -25,7 +25,7 @@ Run locally and **unredacted** so worktree paths can be joined with orchestrator
 - Pass `--weight` only when cache sizes matter and `--processes` only when live processes/ports matter.
 - Add `--redact` **only** when the JSON output will leave the machine (sharing, filing an issue, or passing to an external consumer).
 - **Strictly read-only:** never run `git fetch`, `git worktree prune`, `git worktree remove`, `git stash drop`, `kill`, or any cleanup/mutation command during an audit.
-- **JSON is schema `0.3`:** it includes branch IDs and labels, the dirty breakdown, failure context, tip timestamps and `generator` (see [references/json-contract.md](references/json-contract.md)). Add `--base <ref>` when an integration-branch comparison helps. For humans running the CLI directly, the default output is a short grouped summary (`Needs a look`, `Couldn't check`, `Nothing found`); `--verbose` shows full per-repo tables, finding codes and inspection commands. Unknown flags exit 64 with empty stdout.
+- **JSON is schema `0.3`:** it includes branch IDs and labels, the dirty breakdown, failure context, tip timestamps and `generator` (see [references/json-contract.md](references/json-contract.md)). Add `--base <ref>` when an integration-branch comparison helps. For humans running the CLI directly, the default output is a short grouped summary (`Needs a look`, `Couldn't check`, `Nothing found`); `--verbose` shows every checkout and branch grouped by repository, in the same plain words, with read-only inspection commands. It has no finding codes or positional IDs unless redacted, so agents read `--json`. Unknown flags exit 64 with empty stdout.
 
 ## 3. Interpret the JSON report
 

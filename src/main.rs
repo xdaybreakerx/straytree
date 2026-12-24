@@ -25,7 +25,7 @@ const AFTER_HELP: &str = "Exit codes: 0 ok, 1 review, 2 incomplete (report produ
 #[derive(Debug, Parser)]
 #[command(
     name = BIN_NAME,
-    about = "Read-only local Git worktree auditor (short summary by default; --verbose for tables and commands; --json for tools)",
+    about = "Read-only local Git worktree auditor (short summary by default; --verbose for details and commands; --json for tools)",
     after_help = AFTER_HELP
 )]
 struct Cli {
@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long)]
     processes: bool,
 
-    /// Show full per-repo tables, finding codes, clean repos, and inspection commands
+    /// Show every checkout and branch by repository, with commands to inspect them
     #[arg(long)]
     verbose: bool,
 

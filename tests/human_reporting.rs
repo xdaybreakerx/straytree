@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -370,88 +372,47 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     let human = String::from_utf8_lossy(&redacted_out.stdout);
     assert_no_forbidden_claims(&human, "redacted human");
 
-    // 1. Plain summary distinguishes store statuses vs review findings within incomplete stores.
+    // 1. The summary counts the same rows as the default view.
     assert!(
-        human.contains(
-            "Summary (exit 2):\n  Store statuses: 0 ok, 0 review, 1 incomplete (unknown)\n  Findings: 4 review (4 within 1 incomplete store), 1 unknown"
-        ),
-        "missing plain separated store/finding summary:\n{human}"
-    );
-    assert!(
-        human.contains("| findings: 4 review, 1 unknown"),
-        "missing per-store finding counts:\n{human}"
+        human.contains("1 couldn't check") && human.contains("(exit 2)"),
+        "missing summary line:\n{human}"
     );
 
-    // 2. Flag external/detached worktrees, confirmed missing fetch refspec, remote presence unverified,
-    //    dirty breakdown, branch ID association, and single shared stash.
+    // 2. Flag external/detached worktrees, confirmed missing fetch refspec, dirty and detached
+    //    work, branch association, and a single shared stash.
     assert!(
-        human.contains("Worktrees: 3 (1 outside scan root, 2 detached)"),
-        "missing header external/detached counts:\n{human}"
+        human.starts_with("Straytree · 1 repo, 3 worktrees\n"),
+        "{human}"
     );
+    let main = common::row(&human, &format!("store-01/{clean_id}"));
+    for fact in [
+        "· br-01 · ",
+        "repo: no fetch refspec configured (remote comparison unknown)",
+        "repo: 1 stash, shared by every worktree",
+        "no upstream set",
+    ] {
+        assert!(main.contains(fact), "missing `{fact}`:\n{human}");
+    }
+    let ext = common::row(&human, &format!("store-01/{ext_id}"));
+    for fact in [
+        "· detached · ",
+        "1 commit not on any remote",
+        "outside scan root",
+    ] {
+        assert!(ext.contains(fact), "missing `{fact}`:\n{human}");
+    }
+    let sib = common::row(&human, &format!("store-01/{sib_id}"));
     assert!(
-        human.contains("3 worktree(s) (1 outside scan root, 2 detached), 1 stash(es)"),
-        "missing store external/detached counts:\n{human}"
-    );
-    assert!(
-        human.contains(
-            "store: missing_fetch_refspec (confirmed: no remote fetch refspec configured; remote comparison unknown)"
-        ),
-        "missing confirmed missing_fetch_refspec phrasing:\n{human}"
-    );
-    assert!(
-        human.contains(&format!(
-            "- branch br-01 [checked out in {clean_id}]: branch_missing_upstream (no upstream configured; confirmed)"
-        )),
-        "missing branch ID identification for branch_missing_upstream:\n{human}"
-    );
-    assert!(
-        human.contains(&format!(
-            "- {ext_id} [outside scan root, detached]: detached_tip_outside_cached_refs (1 commit outside cached remotes; remote presence unverified; local cache only; may be squash-merged or stale fetch)"
-        )),
-        "missing external/detached markers or remote-unverified/squash/stale caveat:\n{human}"
-    );
-    assert!(
-        human.contains(&format!(
-            "- {sib_id} [detached]: dirty_worktree (1 path: 0 tracked, 1 untracked; confirmed)"
-        )),
+        sib.contains("· detached · 1 untracked file"),
         "missing detached marker or dirty breakdown:\n{human}"
     );
     assert!(
-        human.contains("shared_stash_present (1 stash; confirmed)"),
-        "missing stash count:\n{human}"
+        human.contains("may already be squash-merged or rebased"),
+        "{human}"
     );
 
-    // 3. Make clean worktrees discoverable in verbose output.
-    assert!(
-        human.contains(&format!("* {clean_id} | status=clean (inspected)")),
-        "clean worktree not discoverable in verbose output:\n{human}"
-    );
-
-    // 4. Scope each suggested check to the right worktree/store and explain local ID mapping.
-    assert!(
-        human.contains(
-            "next [in any checkout of store-01]: git config --get-regexp '^remote\\..*\\.fetch$'"
-        ),
-        "missing store-scoped fetch hint:\n{human}"
-    );
-    assert!(
-        human.contains("next [in any active checkout of store-01]: git stash list"),
-        "missing active-checkout-scoped stash hint:\n{human}"
-    );
-    assert!(
-        human.contains("next [in any checkout of store-01]: git branch -vv"),
-        "missing store-scoped branch hint:\n{human}"
-    );
-    assert!(
-        human.contains(&format!(
-            "next [in {ext_id}]: git log --oneline -5 HEAD --not --remotes"
-        )),
-        "missing external-worktree-scoped log hint:\n{human}"
-    );
-    assert!(
-        human.contains(&format!("next [in {sib_id}]: git status --short")),
-        "missing sibling-worktree-scoped status hint:\n{human}"
-    );
+    // 4. No commands without paths, and explain local ID mapping.
+    assert!(!human.contains("git -C"), "{human}");
     assert!(
         human.contains(
             "IDs (store-NN, wt-NN, br-NN) are positional for this scan only and renumber when repositories, worktrees or branches are added or removed."
@@ -472,41 +433,42 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
         !unredacted.contains("To map them, run the same command locally without --redact"),
         "unredacted output should not include redacted guidance:\n{unredacted}"
     );
-    assert!(
-        unredacted.contains(&format!(
-            "- branch br-01 (main) [checked out in {clean_id}]: branch_missing_upstream (no upstream configured; confirmed)"
-        )),
-        "unredacted local branch label mismatch:\n{unredacted}"
-    );
     let ws_canon = fs::canonicalize(&ws).unwrap();
     let ext_canon = fs::canonicalize(&external).unwrap();
     assert!(
-        unredacted.contains(&format!("Root: {}\n", ws_canon.display())),
-        "unredacted report missing Root line:\n{unredacted}"
+        unredacted.starts_with(&format!("Straytree · {} · ", ws_canon.display())),
+        "unredacted report missing scan root:\n{unredacted}"
     );
+    // Real paths and branch names, and no positional IDs.
+    let main = common::row(&unredacted, "fictional-SECRET_REPO_77");
     assert!(
-        unredacted.contains(&format!("{ext_id} ({})", ext_canon.display())),
-        "unredacted ID mapping mismatch for external worktree:\n{unredacted}"
+        main.starts_with("fictional-SECRET_REPO_77 · main · "),
+        "{unredacted}"
     );
+    let ext = common::row(&unredacted, &ext_canon.display().to_string());
     assert!(
-        unredacted.contains(&format!("{clean_id} (fictional-SECRET_REPO_77)")),
-        "unredacted ID mapping mismatch for clean worktree:\n{unredacted}"
+        ext.contains(&format!(
+            "git -C {} log --oneline -5 HEAD --not --remotes",
+            ext_canon.display()
+        )),
+        "{unredacted}"
     );
+    let sib = common::row(&unredacted, "sibling-wt-77");
     assert!(
-        unredacted.contains(&format!("{sib_id} (sibling-wt-77)")),
-        "unredacted ID mapping mismatch for sibling worktree:\n{unredacted}"
+        sib.contains("sibling-wt-77 --no-optional-locks status --short"),
+        "{unredacted}"
     );
+    assert!(main.contains(" stash list"), "{unredacted}");
+    assert!(
+        main.contains(r"config --get-regexp '^remote\..*\.fetch$'"),
+        "{unredacted}"
+    );
+    for id in ["store-0", "wt-0", "br-0"] {
+        assert!(!unredacted.contains(id), "`{id}`:\n{unredacted}");
+    }
 
-    // Verbose redacted output also marks clean vs findings cleanly.
-    let verbose = String::from_utf8_lossy(&redacted_verbose_out.stdout);
-    assert_no_forbidden_claims(&verbose, "redacted verbose human");
-    assert!(verbose.contains(&format!("* {clean_id} | status=clean (inspected)")));
-    assert!(verbose.contains(&format!(
-        "* {ext_id} [outside scan root, detached] | status=findings (1 review)"
-    )));
-    assert!(verbose.contains(&format!(
-        "* {sib_id} [detached] | status=findings (1 review)"
-    )));
+    // The order of the flags does not matter.
+    assert_eq!(redacted_out.stdout, redacted_verbose_out.stdout);
 }
 
 #[test]
@@ -580,14 +542,15 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     ]);
     assert_eq!(out_v.status.code(), Some(2));
     let text_v = String::from_utf8_lossy(&out_v.stdout);
-    assert!(text_v.contains("* wt-01 [bare] | status=skipped (bare)"));
-    assert!(text_v.contains("* wt-02 | status=clean (inspected)"));
-    assert!(text_v.contains("* wt-03 [stale] | status=skipped (stale)"));
+    assert!(common::row(&text_v, "store-01/wt-01").starts_with("store-01/wt-01 · bare repo · "));
     assert!(
-        text_v.contains(
-            "- wt-03 [stale]: stale_worktree_registration (worktree checks skipped; confirmed)  -> next [in wt-02 (store-01)]: git worktree list --verbose"
-        ),
-        "stale worktree in verbose output must scope its hint to existing checkout wt-02:\n{text_v}"
+        common::row(&text_v, "store-01/wt-02").contains("1 commit not on any remote"),
+        "{text_v}"
+    );
+    assert!(
+        common::row(&text_v, "store-01/wt-03")
+            .contains("worktree folder missing (stale registration)"),
+        "{text_v}"
     );
 
     // B. Pure bare store with a stash and zero active checkouts -> bare-safe stash hint.
@@ -632,25 +595,20 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
         &["worktree", "remove", tmp_wt.to_str().unwrap()],
     );
 
-    let bare_out = run_cli(&[
-        "--verbose",
-        "--redact",
-        "--color=never",
-        ws_b.to_str().unwrap(),
-    ]);
+    let bare_out = run_cli(&["--verbose", "--color=never", ws_b.to_str().unwrap()]);
     assert_eq!(bare_out.status.code(), Some(1));
     let bare_text = String::from_utf8_lossy(&bare_out.stdout);
     assert_no_forbidden_claims(&bare_text, "pure-bare human");
+    let hub = common::row(&bare_text, "pure-bare.git");
     assert!(
-        bare_text.contains("* wt-01 [bare] | status=skipped (bare)"),
-        "pure bare store must mark entry skipped:\n{bare_text}"
+        hub.starts_with("pure-bare.git · bare repo · repo: 1 stash"),
+        "{bare_text}"
     );
     assert!(
-        bare_text.contains(
-            "next [in store-01 (bare store)]: git rev-list --walk-reflogs --count refs/stash"
-        ),
-        "pure bare stash hint must be bare-safe:\n{bare_text}"
+        hub.contains("pure-bare.git rev-list --walk-reflogs --count refs/stash"),
+        "pure bare stash command must be bare-safe:\n{bare_text}"
     );
+    assert!(!hub.contains(" stash list"), "{bare_text}");
 
     // C. Repo with configured Git filter skips status conservatively and never reports clean.
     let tmp_flt = TempDir::new().unwrap();
@@ -678,25 +636,13 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     let flt_text = String::from_utf8_lossy(&flt_out.stdout);
     assert_no_forbidden_claims(&flt_text, "filtered human");
     assert!(
-        flt_text
-            .contains("git_command_failed (status skipped: configured git filter; unavailable)"),
+        common::row(&flt_text, "store-01/wt-01")
+            .contains("files not checked (Git filter configured)"),
         "filter-skipped checkout must report why status was skipped:\n{flt_text}"
     );
     assert!(
-        !flt_text.contains("clean (inspected"),
-        "filter-skipped checkout must never be reported as clean:\n{flt_text}"
-    );
-
-    let flt_verbose = run_cli(&[
-        "--redact",
-        "--verbose",
-        "--color=never",
-        root_f.join("workspace").to_str().unwrap(),
-    ]);
-    let flt_v_text = String::from_utf8_lossy(&flt_verbose.stdout);
-    assert!(
-        flt_v_text.contains("* wt-01 | status=skipped (repo filter)"),
-        "verbose mode must mark filter-skipped checkout:\n{flt_v_text}"
+        !flt_text.contains("nothing found ·"),
+        "filter-skipped checkout must never be reported as having nothing:\n{flt_text}"
     );
 }
 
@@ -768,12 +714,21 @@ fn clean_ok_stores_are_discoverable_with_cached_ref_caveats_and_bare_distinction
     ]);
     assert_eq!(out_v.status.code(), Some(0));
     let text_v = String::from_utf8_lossy(&out_v.stdout);
-    assert!(text_v.contains("Stores: 3 | Worktrees: 3 (0 outside scan root, 1 detached)"));
-    assert!(text_v.contains("* wt-01 [detached] | status=clean (inspected)"));
-    assert!(text_v.contains("* wt-01 [bare] | status=skipped (bare)"));
-    assert!(text_v.contains(
-        "Summary (exit 0):\n  Store statuses: 3 ok, 0 review, 0 incomplete (unknown)\n  Findings: 0 review, 0 unknown"
-    ));
+    assert!(text_v.starts_with("Straytree · 3 repos, 3 worktrees\n"));
+    for (label, start) in [
+        ("store-01/wt-01", "store-01/wt-01 · br-01 · nothing found"),
+        (
+            "store-02/wt-01",
+            "store-02/wt-01 · detached · detached HEAD on a remote commit",
+        ),
+        (
+            "store-03/wt-01",
+            "store-03/wt-01 · bare repo · no files to check",
+        ),
+    ] {
+        assert!(common::row(&text_v, label).starts_with(start), "{text_v}");
+    }
+    assert!(text_v.contains("0 need a look · 0 couldn't check · 3 nothing found (exit 0)"));
 }
 
 #[test]
@@ -824,22 +779,21 @@ fn multi_store_and_unscoped_error_summary_counts_and_squash_caveat() {
     assert_no_forbidden_claims(&text, "multi-store human");
 
     assert!(
-        text.contains(
-            "branch br-01: branch_outside_cached_refs (2 commits outside cached remotes; remote presence unverified; may be squash-merged or stale fetch)"
-        ),
-        "squash-merged branch must identify branch, remote presence unverified, and squash/stale caveat:\n{text}"
+        common::row(&text, "br-01").contains("2 commits not on any remote, no upstream set"),
+        "squash-merged branch must identify its commits:\n{text}"
     );
     assert!(
-        text.contains(
-            "scan: inaccessible_path (unavailable)  -> next [under scan root]: ls -ld <path>"
-        ),
-        "unscoped inaccessible_path must scope hint under scan root:\n{text}"
+        text.contains("unpushed commits may already be squash-merged or rebased"),
+        "{text}"
     );
     assert!(
-        text.contains(
-            "Summary (exit 2):\n  Store statuses: 1 ok, 1 review, 1 incomplete (unknown)\n  Findings: 4 review (2 within 1 incomplete store), 2 unknown (1 unscoped)"
-        ),
-        "multi-store finding & unscoped totals mismatch:\n{text}"
+        text.contains("\nScan\n  could not read directory or file (permission or I/O error)\n"),
+        "unscoped failure must be listed:\n{text}"
+    );
+    // Two rows with work, two things unchecked, two clean checkouts.
+    assert!(
+        text.contains("2 need a look · 2 couldn't check · 2 nothing found (exit 2)"),
+        "summary mismatch:\n{text}"
     );
 }
 
@@ -875,13 +829,11 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     let h_missing = String::from_utf8_lossy(&missing_human.stdout);
     assert_no_forbidden_claims(&h_missing, "confirmed missing fetch refspec");
     assert!(
-        h_missing.contains(
-            "store: missing_fetch_refspec (confirmed: no remote fetch refspec configured; remote comparison unknown)"
-        ),
+        h_missing.contains("repo: no fetch refspec configured (remote comparison unknown)"),
         "expected confirmed missing fetch refspec text:\n{h_missing}"
     );
     assert!(
-        !h_missing.contains("fetch refspec check failed"),
+        !h_missing.contains("could not read fetch refspec"),
         "confirmed missing refspec must not look like a failed check:\n{h_missing}"
     );
 
@@ -943,13 +895,12 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
         "redacted output leaked stderr"
     );
     assert!(
-        h_failed.contains(
-            "store: git_command_failed (fetch refspec check failed or unavailable; remote comparison unknown)"
-        ),
+        common::row(&h_failed, "store-01/wt-01")
+            .contains("repo: could not read fetch refspec (remote comparison unknown)"),
         "expected failed/unavailable fetch refspec check text:\n{h_failed}"
     );
     assert!(
-        !h_failed.contains("missing_fetch_refspec"),
+        !h_failed.contains("no fetch refspec configured"),
         "failed check must not report missing_fetch_refspec:\n{h_failed}"
     );
 
@@ -968,9 +919,8 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     assert_eq!(mal_human.status.code(), Some(2));
     let h_mal = String::from_utf8_lossy(&mal_human.stdout);
     assert!(
-        h_mal.contains(
-            "store: git_command_failed (fetch refspec check failed or unavailable; remote comparison unknown)"
-        ),
+        common::row(&h_mal, "store-01/wt-01")
+            .contains("repo: could not read fetch refspec (remote comparison unknown)"),
         "malformed fetch refspec output should report check failed/unavailable:\n{h_mal}"
     );
 
@@ -1121,18 +1071,15 @@ fn dirty_breakdown_handles_overlap_renames_conflicts_ignored_and_untracked_dirs_
     assert_no_forbidden_claims(&human, "dirty breakdown human");
     assert!(!human.contains("SHOULD_NOT_LEAK"));
 
-    // Repo A breakdown: 7 unique paths = 5 tracked (4 staged, 3 unstaged, 2 in both), 2 untracked (1 dir unexpanded).
+    // Repo A: 7 unique paths = 2 staged only, 1 unstaged only, 2 both, 2 untracked (1 dir).
     assert!(
-        human.contains(
-            "dirty_worktree (7 paths: 5 tracked [4 staged, 3 unstaged, 2 in both], 2 untracked [1 dir, contents not expanded]; confirmed)"
-        ),
+        common::row(&human, "store-01/wt-01")
+            .contains("7 changed files (2 staged, 1 unstaged, 2 staged and unstaged, 2 untracked"),
         "unexpected dirty breakdown for repo A:\n{human}"
     );
-    // Repo B breakdown: 1 unique path = 1 tracked (0 staged, 0 unstaged, 1 unmerged conflict), 0 untracked.
+    // Repo B: 1 unmerged conflict, neither staged nor unstaged.
     assert!(
-        human.contains(
-            "dirty_worktree (1 path: 1 tracked [0 staged, 0 unstaged, 1 unmerged conflict], 0 untracked; confirmed)"
-        ),
+        common::row(&human, "store-02/wt-01").contains("1 changed file (1 merge conflict)"),
         "unexpected conflict breakdown for repo B:\n{human}"
     );
 }
@@ -1260,70 +1207,43 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     }
 
     // Deterministic per-store opaque branch IDs (sorted: agent/secret-alpha -> br-01, feat/secret-beta -> br-02, main -> br-03).
+    let alpha = common::row(&red_text, "br-01");
     assert!(
-        red_text.contains(
-            "- branch br-01: branch_missing_upstream (no upstream configured; confirmed)"
-        ),
-        "missing redacted br-01 upstream finding:\n{red_text}"
+        alpha.starts_with("br-01 · 1 commit not on any remote, no upstream set"),
+        "missing redacted br-01 finding:\n{red_text}"
+    );
+    let beta = common::row(&red_text, &format!("store-01/{beta_wt_id}"));
+    assert!(
+        beta.contains("· br-02 · 2 commits not on any remote, no upstream set"),
+        "missing redacted br-02 finding:\n{red_text}"
     );
     assert!(
-        red_text.contains(
-            "- branch br-01: branch_outside_cached_refs (1 commit outside cached remotes; remote presence unverified; may be squash-merged or stale fetch)"
-        ),
-        "missing redacted br-01 commits finding:\n{red_text}"
+        red_text
+            .lines()
+            .any(|l| l.contains("  detached  1 commit not on any remote")),
+        "missing detached commit:\n{red_text}"
     );
-    assert!(
-        red_text.contains(&format!(
-            "- branch br-02 [checked out in {beta_wt_id}]: branch_missing_upstream (no upstream configured; confirmed)"
-        )),
-        "missing redacted br-02 upstream finding:\n{red_text}"
-    );
-    assert!(
-        red_text.contains(&format!(
-            "- branch br-02 [checked out in {beta_wt_id}]: branch_outside_cached_refs (2 commits outside cached remotes; remote presence unverified; may be squash-merged or stale fetch)"
-        )),
-        "missing redacted br-02 commits finding:\n{red_text}"
-    );
-    // Detached commit also explicitly says remote presence unverified + squash/stale caveats.
-    assert!(
-        red_text.contains(
-            "detached_tip_outside_cached_refs (1 commit outside cached remotes; remote presence unverified; local cache only; may be squash-merged or stale fetch)"
-        ),
-        "detached commit missing remote-unverified/squash/stale caveat:\n{red_text}"
-    );
-    // Single shared stash in human output.
     assert_eq!(
-        red_text.matches("shared_stash_present").count(),
+        red_text.matches("1 stash").count(),
         1,
         "shared stash must appear once per store:\n{red_text}"
     );
 
-    // Local (unredacted) output uses the exact same br-NN IDs with actual safe branch labels.
+    // Local (unredacted) output names the same rows by branch.
     let local_text = String::from_utf8_lossy(&local_out.stdout);
     assert_no_forbidden_claims(&local_text, "branch assoc local");
+    let alpha = common::row(&local_text, "agent/secret-alpha");
     assert!(
-        local_text.contains(
-            "- branch br-01 (agent/secret-alpha): branch_missing_upstream (no upstream configured; confirmed)"
+        alpha.contains("1 commit not on any remote, no upstream set")
+            && alpha.contains("log --oneline refs/heads/agent/secret-alpha --not --remotes"),
+        "{local_text}"
+    );
+    let beta = common::row(&local_text, "branch-assoc-beta-wt");
+    assert!(
+        beta.starts_with(
+            "branch-assoc-beta-wt · feat/secret-beta · 2 commits not on any remote, no upstream set"
         ),
-        "missing local br-01 label:\n{local_text}"
-    );
-    assert!(
-        local_text.contains(
-            "- branch br-01 (agent/secret-alpha): branch_outside_cached_refs (1 commit outside cached remotes; remote presence unverified; may be squash-merged or stale fetch)"
-        ),
-        "missing local br-01 commits label:\n{local_text}"
-    );
-    assert!(
-        local_text.contains(&format!(
-            "- branch br-02 (feat/secret-beta) [checked out in {beta_wt_id}]: branch_missing_upstream (no upstream configured; confirmed)"
-        )),
-        "missing local br-02 label:\n{local_text}"
-    );
-    assert!(
-        local_text.contains(&format!(
-            "- branch br-02 (feat/secret-beta) [checked out in {beta_wt_id}]: branch_outside_cached_refs (2 commits outside cached remotes; remote presence unverified; may be squash-merged or stale fetch)"
-        )),
-        "missing local br-02 commits label:\n{local_text}"
+        "{local_text}"
     );
 
     // Also verify rev-list failure on one branch associates the unknown finding with that branch.
@@ -1341,15 +1261,13 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     assert_eq!(rev_fail_out.status.code(), Some(2));
     let rev_fail_text = String::from_utf8_lossy(&rev_fail_out.stdout);
     assert!(
-        rev_fail_text.contains(
-            "- branch br-01: git_command_failed (branch commit check failed or unavailable; remote comparison unknown)"
-        ),
+        common::row(&rev_fail_text, "br-01")
+            .contains("could not check branch commits against remotes"),
         "branch rev-list failure should be associated with br-01:\n{rev_fail_text}"
     );
     assert!(
-        rev_fail_text.contains(&format!(
-            "- branch br-02 [checked out in {beta_wt_id}]: branch_outside_cached_refs (2 commits outside cached remotes; remote presence unverified; may be squash-merged or stale fetch)"
-        )),
+        common::row(&rev_fail_text, &format!("store-01/{beta_wt_id}"))
+            .contains("2 commits not on any remote"),
         "other branch confirmed findings must be retained on rev-list failure:\n{rev_fail_text}"
     );
 }

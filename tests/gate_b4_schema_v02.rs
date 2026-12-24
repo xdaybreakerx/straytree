@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -611,16 +613,29 @@ fn branch_metadata_and_ids_match_human_output_and_branch_rev_list_failure() {
     assert_eq!(branches[2]["outside_cached_count"], 0);
     assert_eq!(branches[2]["tip_committed_unix"], ts);
 
-    // Human output must match the exact same IDs, labels, and checkout worktree IDs.
-    assert!(h_local.contains("branch br-01 (feat/alpha): branch_missing_upstream"));
-    assert!(h_local.contains(&format!(
-        "branch br-02 (feat/beta) [checked out in {beta_wt_id}]: branch_outside_cached_refs"
-    )));
-    assert!(h_local.contains("br-03 (main)"));
-    assert!(h_redacted.contains("branch br-01: branch_missing_upstream"));
-    assert!(h_redacted.contains(&format!(
-        "branch br-02 [checked out in {beta_wt_id}]: branch_outside_cached_refs"
-    )));
+    // Human output names the same branches: by label locally, by the same IDs when redacted.
+    let alpha = common::row(&h_local, "feat/alpha");
+    assert!(
+        alpha.contains("1 commit not on any remote, no upstream set"),
+        "{h_local}"
+    );
+    let beta = common::row(&h_local, "beta-wt");
+    assert!(
+        beta.starts_with("beta-wt · feat/beta · 2 commits not on any remote, no upstream set"),
+        "{h_local}"
+    );
+    assert!(common::row(&h_local, "branch-meta-repo").starts_with("branch-meta-repo · main · "));
+    assert!(!h_local.contains("br-0"), "{h_local}");
+    let alpha = common::row(&h_redacted, "br-01");
+    assert!(
+        alpha.contains("1 commit not on any remote, no upstream set"),
+        "{h_redacted}"
+    );
+    let beta = common::row(&h_redacted, &format!("store-01/{beta_wt_id}"));
+    assert!(
+        beta.contains("· br-02 · 2 commits not on any remote, no upstream set"),
+        "{h_redacted}"
+    );
 
     // Redacted JSON omits labels while keeping branch_id and worktree_id.
     let r_branches = v_redacted["stores"][0]["branches"].as_array().unwrap();

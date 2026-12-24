@@ -784,7 +784,7 @@ fn clean_scan_notes_cached_refs_only_when_a_remote_was_compared() {
 }
 
 #[test]
-fn no_summary_makes_a_remote_claim_without_the_cached_refs_note() {
+fn cached_refs_note_follows_what_was_compared_with_remote_refs() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
@@ -814,7 +814,36 @@ fn no_summary_makes_a_remote_claim_without_the_cached_refs_note() {
         &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
     );
 
-    for ws in [&clean, &no_remote, &detached, &no_refspec] {
+    // Leftover remote-tracking refs and no refspec: ahead/behind counts still use them.
+    let leftover = root.join("leftover");
+    fs::create_dir_all(&leftover).unwrap();
+    git_setup(
+        &leftover,
+        &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
+    );
+    git_setup(
+        &leftover.join("hub.git"),
+        &[
+            "fetch",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    let text = short_view(&[
+        "--color=never",
+        "--base",
+        "origin/main",
+        leftover.to_str().unwrap(),
+    ]);
+    assert!(text.contains("behind origin/main"), "{text}");
+    assert!(text.contains(CLEAN_NOTE), "{text}");
+
+    for (ws, noted) in [
+        (&clean, true),
+        (&no_remote, false),
+        (&detached, false),
+        (&no_refspec, true),
+    ] {
         for redact in [false, true] {
             let mut args = vec!["--color=never"];
             if redact {
@@ -824,10 +853,15 @@ fn no_summary_makes_a_remote_claim_without_the_cached_refs_note() {
             let text = short_view(&args);
             let claims = text.contains("on any remote");
             assert_eq!(claims, ws != &clean, "{text}");
-            assert!(
+            // With no remote, "not on any remote" is simply true.
+            assert_eq!(
                 text.contains("Compared with your last fetch only."),
+                noted,
                 "{text}"
             );
+            if !noted {
+                assert!(!text.contains("squash-merged"), "{text}");
+            }
         }
     }
 }
@@ -910,7 +944,16 @@ fn redacted_hint_command_maps_every_id_in_the_redacted_report() {
     commit(&feature, "f.txt");
 
     let ws_s = ws.to_str().unwrap();
-    let red = short_view(&["--redact", "--weight", "--color=never", ws_s]);
+    let red = short_view(&[
+        "--redact",
+        "--weight",
+        "--timeout",
+        "30",
+        "--jobs",
+        "2",
+        "--color=never",
+        ws_s,
+    ]);
     let command = red
         .lines()
         .find_map(|l| l.split_once("Map locally: straytree "))
@@ -921,6 +964,7 @@ fn redacted_hint_command_maps_every_id_in_the_redacted_report() {
         .unwrap()
         .split(' ')
         .collect();
+    assert_eq!(command, "--timeout 30 --weight --json <same paths>");
     args.push(ws_s);
     let json: Value = serde_json::from_slice(&run_cli(&args).stdout).unwrap();
 

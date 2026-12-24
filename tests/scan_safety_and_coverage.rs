@@ -259,26 +259,13 @@ fn submodule_filters_never_run_and_parent_findings_survive() {
         assert!(has(parent, EvidenceCode::DirtyWorktree));
         assert!(has_failure(parent, FailureContext::StatusSkippedRepoFilter));
         let text = render_human_report(&report, false, false);
-        assert!(
-            text.contains(
-                "submodule files not checked: a submodule may name a program for Git to run, \
-                 and Straytree won't run it; other checks ran; \
-                 if you trust the repo and its submodules, run git status there"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "files not checked: the repo names a program for Git to run, \
-                 and Straytree won't run it; other checks ran; \
-                 if you trust the repo, run git status there"
-            ),
-            "{text}"
-        );
-        assert!(has_failure(
-            &worktree(&report, &submodule).1.findings,
-            FailureContext::StatusSkippedRepoFilter
-        ));
+        for row in [
+            "submodule files not checked (possible Git filter)",
+            "files not checked (Git filter configured)",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
+        assert_eq!(text.matches(FILTER_ADVICE).count(), 1, "{text}");
     }
 }
 
@@ -684,19 +671,40 @@ fn bare_hub_with_a_git_pointer_file_reads_stashes() {
 }
 
 #[test]
-fn skipped_file_check_claims_other_checks_ran_only_if_they_did() {
+fn skipped_file_advice_covers_submodules_and_names_what_was_skipped() {
     let fx = Fixture::new();
-    let repo = fx.ws.join("solo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    commit_file(&repo, "a.txt", "a\n");
-    git(&repo, &["config", "filter.fixture.clean", "cat"]);
+    let app = fx.ws.join("app");
+    clone_with_origin(&fx, &app);
+    let lib = fx.add_submodule(&app, "lib");
+    git(&lib, &["config", "filter.fixture.clean", "cat"]);
 
-    // With no remote, commits could not be compared.
-    let text = render_human_report(&scan(&fx.ws), false, false);
+    // The parent's status fails for another reason: its own files are not blamed on a filter.
+    let tree = Command::new("git")
+        .current_dir(&app)
+        .args(["rev-parse", "HEAD^{tree}"])
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let tree = tree.trim();
+    fs::remove_file(app.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+    let report = scan(&fx.ws);
+    assert!(has_failure(
+        &worktree(&report, &app).1.findings,
+        FailureContext::StatusCheck
+    ));
+    let text = render_human_report(&report, false, false);
+    let parent = text
+        .lines()
+        .find(|l| l.starts_with("  app "))
+        .expect("parent row");
     assert!(
-        text.contains("and Straytree won't run it; if you trust the repo, run git status there"),
+        parent.contains("submodule files not checked (possible Git filter)"),
         "{text}"
     );
-    assert!(!text.contains("other checks ran"), "{text}");
+    assert!(!parent.contains("Git filter configured"), "{text}");
+    assert!(text.contains(FILTER_ADVICE), "{text}");
 }
+
+const FILTER_ADVICE: &str = "Straytree doesn't run programs a repository names for Git. \
+     If you trust a skipped repository and its submodules, run git status there.\n";

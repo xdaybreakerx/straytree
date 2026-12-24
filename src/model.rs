@@ -470,6 +470,8 @@ pub struct Report {
     pub base_ref_key: Option<String>,
     pub scan_now_unix: i64,
     pub has_config: bool,
+    /// `--timeout` as given, for the command that reproduces this scan.
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Serialize)]

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -278,6 +278,53 @@ fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Git rejects a larger `.git` file.
+const MAX_POINTER_BYTES: u64 = 1 << 20;
+
+/// The longest registered checkout path that is resolved.
+const MAX_RECORDED_PATH: usize = 4096;
+
+/// Reads a small regular file from a repository, which may be hostile: the open cannot
+/// block, and the type and size are those of the file that was opened.
+///
+/// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
+/// error, and anything else that is not a stable regular file is an error too.
+fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    // Checked first so that a device is not opened at all, and again once open.
+    let regular = |meta: fs::Metadata| {
+        if meta.is_file() {
+            Ok(meta.len())
+        } else {
+            Err(io::Error::from(ErrorKind::InvalidData))
+        }
+    };
+    let Some(meta) = if_present(fs::metadata(path))? else {
+        return Ok(None);
+    };
+    regular(meta)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let Some(file) = if_present(options.open(path))? else {
+        return Ok(None);
+    };
+    let len = regular(file.metadata()?)?;
+    if len > MAX_POINTER_BYTES {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_POINTER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        // It changed while it was read.
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
+}
+
 /// The path in the contents of a Git pointer file, which Git reads as a C string.
 fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
     let end = bytes.iter().rposition(|b| !trailing.contains(b))? + 1;
@@ -320,9 +367,13 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
         // Possibly a symlink to a registration folder.
         dot_git
     } else if meta.is_file() {
-        let bytes = fs::read(&dot_git)?;
+        let bytes = match read_pointer_file(&dot_git) {
+            Err(e) if e.kind() == ErrorKind::FileTooLarge => return Ok(None),
+            result => result?,
+        };
         let Some(path) = bytes
-            .strip_prefix(b"gitdir: ")
+            .as_deref()
+            .and_then(|bytes| bytes.strip_prefix(b"gitdir: "))
             .and_then(|rest| pointer_path(rest, b"\r\n"))
         else {
             return Ok(None);
@@ -340,12 +391,17 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
     if !is_same_dir(parent, &common_dir.join("worktrees")) {
         return Ok(None);
     }
-    let Some(bytes) = if_present(fs::read(git_dir.join("gitdir")))? else {
+    // Git reads a registration of any size, so one that is too large is an open question.
+    let Some(bytes) = read_pointer_file(&git_dir.join("gitdir"))? else {
         return Ok(None);
     };
     let Some(recorded) = pointer_path(&bytes, b" \t\r\n") else {
         return Ok(None);
     };
+    // No real path is this long, and resolving one component at a time would be slow.
+    if recorded.as_os_str().len() > MAX_RECORDED_PATH {
+        return Err(ErrorKind::InvalidData.into());
+    }
     let recorded = resolve_forgiving(&git_dir, &recorded);
     let folder = match recorded.parent() {
         Some(parent) if recorded.ends_with(".git") => parent,
@@ -1793,6 +1849,50 @@ fn compute_store_status(st: &StoreReport) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::{safe_branch_label, validate_base_ref};
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pointer_file_answers_at_once_for_anything_but_a_small_regular_file() {
+        use super::{MAX_POINTER_BYTES, read_pointer_file};
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::{fs, process::Command};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        let kind = |name: &str| read_pointer_file(&at(name)).map_err(|e| e.kind());
+
+        fs::write(at("file"), "gitdir: x\n").unwrap();
+        assert_eq!(kind("file"), Ok(Some(b"gitdir: x\n".to_vec())));
+        assert_eq!(kind("missing"), Ok(None));
+        assert_eq!(kind("file/below"), Ok(None));
+        symlink(at("missing"), at("dangling")).unwrap();
+        assert_eq!(kind("dangling"), Ok(None));
+
+        let fifo = Command::new("mkfifo").arg(at("fifo")).status().unwrap();
+        assert!(fifo.success());
+        fs::create_dir(at("dir")).unwrap();
+        symlink("/dev/zero", at("device")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        for name in ["fifo", "dir", "device", "socket"] {
+            assert_eq!(kind(name), Err(ErrorKind::InvalidData), "{name}");
+        }
+        symlink(at("loop"), at("loop")).unwrap();
+        assert!(kind("loop").is_err());
+
+        fs::write(at("locked"), "x").unwrap();
+        fs::set_permissions(at("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read it anyway.
+        if fs::File::open(at("locked")).is_err() {
+            assert_eq!(kind("locked"), Err(ErrorKind::PermissionDenied));
+        }
+
+        let large = fs::File::create(at("large")).unwrap();
+        large.set_len(MAX_POINTER_BYTES).unwrap();
+        assert!(kind("large").is_ok());
+        large.set_len(MAX_POINTER_BYTES + 1).unwrap();
+        assert_eq!(kind("large"), Err(ErrorKind::FileTooLarge));
+    }
 
     #[test]
     fn validate_base_ref_accepts_valid_and_rejects_invalid() {

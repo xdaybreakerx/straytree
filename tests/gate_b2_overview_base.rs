@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -13,8 +15,6 @@ use straytree::model::{EvidenceCode, FailureContext, Severity};
 use straytree::render::render_human_report;
 use tempfile::TempDir;
 use walkdir::WalkDir;
-
-mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 
@@ -450,16 +450,23 @@ fn default_human_renders_overview_batches_timestamps_and_json_emits_schema_0_3()
     );
 
     let human = String::from_utf8_lossy(&human_out.stdout);
-    // Default human view renders overview tables + existing bullets + footer caveats.
-    assert!(!human.contains("Base comparison:"));
-    assert!(human.contains("TIP COMMITTED"));
-    assert!(human.contains("Agent sessions:"));
-    assert!(human.contains(
-        "Straytree (read-only, local cache only)\nStores: 1 | Worktrees: 3 (1 outside scan root, 2 detached) | Cache dirs: not checked | Processes/ports: not checked\n\n[UNKNOWN] store-01"
-    ));
-    assert!(human.contains(
-        "Summary (exit 2):\n  Store statuses: 0 ok, 0 review, 1 incomplete (unknown)\n  Findings: 4 review (4 within 1 incomplete store), 1 unknown"
-    ));
+    // --verbose shows each checkout once, with tip ages and the footer caveats.
+    assert!(!human.contains("Base:"), "{human}");
+    assert!(
+        human.starts_with("Straytree · 1 repo, 3 worktrees\n\nstore-01"),
+        "{human}"
+    );
+    for id in ["wt-01", "wt-02", "wt-03"] {
+        let row = common::row(&human, &format!("store-01/{id}"));
+        assert!(row.contains("last commit "), "{human}");
+        assert_eq!(
+            human.matches(&format!("store-01/{id}")).count(),
+            1,
+            "{human}"
+        );
+    }
+    assert!(human.contains("Straytree can't tell whether an agent or person"));
+    assert!(human.ends_with("(exit 2)\n"), "{human}");
 
     // JSON always emits schema 0.3 with generator and no internal fields.
     let json_cli = run_cli(&["--json", "--redact", ws_s]);
@@ -502,7 +509,7 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
     assert_eq!(absent_clean_v.status.code(), Some(0));
     let absent_clean_v_txt = String::from_utf8_lossy(&absent_clean_v.stdout);
     assert!(
-        absent_clean_v_txt.contains("base not present in this store"),
+        absent_clean_v_txt.contains("base origin/no-such-ref not present"),
         "expected informational absence message in verbose mode:\n{absent_clean_v_txt}"
     );
     assert!(!absent_clean_v_txt.contains("git_command_failed"));
@@ -520,8 +527,8 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
     ]);
     assert_eq!(absent_dirty.status.code(), Some(1));
     let absent_dirty_txt = String::from_utf8_lossy(&absent_dirty.stdout);
-    assert!(absent_dirty_txt.contains("base not present in this store"));
-    assert!(absent_dirty_txt.contains("dirty_worktree"));
+    assert!(absent_dirty_txt.contains("base origin/no-such-ref not present"));
+    assert!(absent_dirty_txt.contains("1 untracked file"));
     assert!(!absent_dirty_txt.contains("git_command_failed"));
 
     // 3. rev-parse --verify faults:
@@ -572,11 +579,11 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         );
         let rendered = render_human_report(&rep, true, false);
         assert!(
-            rendered.contains("unknown"),
-            "rev-parse fault `{name}` must show unknown in VS BASE:\n{rendered}"
+            rendered.contains("could not compare against base ref"),
+            "rev-parse fault `{name}` must say the comparison failed:\n{rendered}"
         );
         assert!(
-            !rendered.contains("base not present in this store"),
+            !rendered.contains("not present"),
             "rev-parse fault `{name}` must not masquerade as absent:\n{rendered}"
         );
     }
@@ -701,29 +708,27 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
     );
     let txt = String::from_utf8_lossy(&out.stdout);
     assert_epistemic_wording(&txt, "base clean repo");
-    assert!(txt.contains("Base comparison: origin/main (informational, cached refs only)"));
-    // Per-entity "vs base:" bullets are dropped; VS BASE table cells + single footer caveat carry it.
     assert!(
-        !txt.contains(": vs base:"),
-        "duplicated per-entity vs base bullets must be dropped:\n{txt}"
+        txt.contains("\nBase: origin/main (cached refs only)\n"),
+        "{txt}"
+    );
+    // Each comparison sits on the row it belongs to.
+    let alpha = common::repo_block(&txt, "alpha");
+    assert!(
+        common::row(&alpha, "alpha").contains("0 ahead / 0 behind origin/main"),
+        "missing 0/0 comparison:\n{txt}"
     );
     assert!(
-        txt.contains("0 ahead, 0 behind (contained)"),
-        "missing 0/0 contained cell:\n{txt}"
+        txt.contains("0 ahead / 2 behind origin/main"),
+        "missing 0/2 comparison:\n{txt}"
     );
     assert!(
-        txt.contains("0 ahead, 2 behind (contained)"),
-        "missing 0/2 behind contained cell:\n{txt}"
+        txt.contains("1 ahead / 2 behind origin/main"),
+        "missing 1/2 comparison:\n{txt}"
     );
     assert!(
-        txt.contains("1 ahead, 2 behind (not contained)"),
-        "missing 1/2 diverged cell:\n{txt}"
-    );
-    assert!(
-        txt.contains(
-            "VS BASE uses cached refs only; 'not contained' may still be squash-merged or a stale fetch."
-        ),
-        "missing single VS BASE footer caveat:\n{txt}"
+        txt.contains("Commits shown as ahead of the base may already be squash-merged or rebased."),
+        "missing base footer caveat:\n{txt}"
     );
 
     // Add 1 local commit on detached external worktree -> now 1 ahead, 2 behind vs origin/main (exit 1 due to detached commit outside cached refs).
@@ -738,14 +743,15 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
     assert_eq!(out2.status.code(), Some(1));
     let txt2 = String::from_utf8_lossy(&out2.stdout);
     assert_epistemic_wording(&txt2, "overview base diverged detached");
-    assert!(
-        txt2.contains("[ext,det]") && txt2.contains("1 ahead, 2 behind (not contained)"),
-        "detached external worktree row mismatch:\n{txt2}"
-    );
-    assert!(
-        !txt2.contains(": vs base:"),
-        "duplicated per-entity vs base bullets must not appear:\n{txt2}"
-    );
+    let detached_path = fs::canonicalize(&ext_det_wt).unwrap();
+    let detached = common::row(&txt2, detached_path.to_str().unwrap());
+    for fact in [
+        "· detached · ",
+        "outside scan root",
+        "1 ahead / 2 behind origin/main",
+    ] {
+        assert!(detached.contains(fact), "missing `{fact}`:\n{txt2}");
+    }
 
     // Also check short default with --base shows compact ahead/behind without forbidden wording.
     let short2 = run_cli(&["--base", "origin/main", "--color=never", ws_s]);
@@ -832,14 +838,12 @@ fn redaction_leaks_zero_secrets_under_overview_and_base() {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout
-            .contains("Base comparison: base (caller-supplied) (informational, cached refs only)"),
-        "redacted --verbose output must label base as base (caller-supplied):\n{stdout}"
+        stdout.contains("\nBase: caller-supplied ref (cached refs only)\n"),
+        "redacted --verbose output must not name the base:\n{stdout}"
     );
+    assert!(!stdout.contains("git -C"), "{stdout}");
     assert!(
-        stdout.contains(
-            "To map them, run the same command locally without --redact: straytree --verbose --base <ref> <same paths>"
-        ),
+        stdout.contains("Map locally: straytree --json --base <ref> <same paths>"),
         "redacted --verbose --base must include reconstructed command with <ref> placeholder:\n{stdout}"
     );
     assert_epistemic_wording(&stdout, "redacted overview base");
@@ -853,7 +857,7 @@ fn redaction_leaks_zero_secrets_under_overview_and_base() {
         ws_s,
     ]);
     let local_stdout = String::from_utf8_lossy(&local_out.stdout);
-    assert!(local_stdout.contains("Base comparison: origin/SECRET_BASE_REF_902"));
+    assert!(local_stdout.contains("Base: origin/SECRET_BASE_REF_902"));
     assert!(local_stdout.contains("feat/SECRET_BRANCH_902"));
 }
 
@@ -959,25 +963,21 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
     assert!(rendered_default.contains("Nothing found (4)"));
     let rendered = render_human_report(&rep, true, false);
     assert_epistemic_wording(&rendered, "tip age buckets");
+    for age in [
+        "last commit 14 days ago",
+        "last commit 3 hours ago",
+        "last commit 2 years ago",
+        "last commit in the future (clock skew?)",
+    ] {
+        assert!(rendered.contains(age), "missing `{age}`:\n{rendered}");
+    }
     assert!(
-        rendered.contains("TIP COMMITTED"),
-        "missing column:\n{rendered}"
-    );
-    assert!(rendered.contains("14d"), "missing 14d bucket:\n{rendered}");
-    assert!(rendered.contains("3h"), "missing 3h bucket:\n{rendered}");
-    assert!(rendered.contains("2y"), "missing 2y bucket:\n{rendered}");
-    assert!(
-        rendered.contains("future (clock skew?)"),
-        "missing future clock skew bucket:\n{rendered}"
-    );
-    assert!(
-        rendered.contains(
-            "Agent sessions: not checked — Straytree has no session evidence; a clean row does not show a worktree is unused."
-        ),
-        "missing required agent sessions footer:\n{rendered}"
+        rendered.contains("Straytree can't tell whether an agent or person is still using")
+            && rendered.contains("does not mean a worktree is unused"),
+        "missing session caveat:\n{rendered}"
     );
     assert!(
-        rendered.contains("committer date") && rendered.contains("not activity evidence"),
+        rendered.contains("committer date, not a sign of activity"),
         "missing committer date caveat in footer:\n{rendered}"
     );
 
@@ -1015,8 +1015,8 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
     );
     let fault_txt = render_human_report(&rep_fault, true, false);
     assert!(
-        fault_txt.contains("unknown"),
-        "git log fault must show unknown in TIP COMMITTED:\n{fault_txt}"
+        fault_txt.contains("could not read commit timestamp"),
+        "git log fault must be explained in --verbose:\n{fault_txt}"
     );
     let fault_short = render_human_report(&rep_fault, false, false);
     assert!(
@@ -1066,65 +1066,48 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
     let before = snapshot_hashes(root);
     let ws_s = ws.to_str().unwrap();
 
-    // 1. --verbose overview alone: includes PATH unredacted, omits VS BASE, CACHE, LIVE.
+    // 1. --verbose alone: says nothing about what was not asked for.
     let ov_only = run_cli(&["--verbose", "--color=never", ws_s]);
     let ov_only_txt = String::from_utf8_lossy(&ov_only.stdout);
     assert_epistemic_wording(&ov_only_txt, "overview only");
-    let wt_header_only = ov_only_txt
-        .lines()
-        .find(|l| l.trim_start().starts_with("WORKTREE"))
-        .expect("missing WORKTREE header");
-    let br_header_only = ov_only_txt
-        .lines()
-        .find(|l| l.trim_start().starts_with("BRANCH"))
-        .expect("missing BRANCH header");
-    assert!(wt_header_only.contains("PATH"));
-    assert!(wt_header_only.contains("HEAD"));
-    assert!(wt_header_only.contains("STATE"));
-    assert!(wt_header_only.contains("OUTSIDE CACHED"));
-    assert!(wt_header_only.contains("TIP COMMITTED"));
-    assert!(!wt_header_only.contains("VS BASE"));
-    assert!(!wt_header_only.contains("  CACHE"));
-    assert!(!wt_header_only.contains("  LIVE"));
-    assert!(br_header_only.contains("CHECKED OUT"));
-    assert!(br_header_only.contains("UPSTREAM"));
-    assert!(br_header_only.contains("OUTSIDE CACHED"));
-    assert!(br_header_only.contains("TIP COMMITTED"));
-    assert!(!br_header_only.contains("VS BASE"));
-    assert!(ov_only_txt.contains("stale"));
-    assert!(ov_only_txt.contains("unborn"));
-    assert!(ov_only_txt.contains("skipped"));
-    assert!(ov_only_txt.contains("Branches: none (unborn)"));
+    for fact in [
+        "worktree folder missing (stale registration)",
+        "no commits yet (unborn branch)",
+        "files not checked (Git filter configured)",
+        "upstream set",
+        "last commit ",
+    ] {
+        assert!(
+            ov_only_txt.contains(fact),
+            "missing `{fact}`:\n{ov_only_txt}"
+        );
+    }
+    let absent = [
+        "not checked)",
+        "Caches:",
+        "Processes:",
+        "Base:",
+        " ahead / ",
+    ];
+    for words in absent {
+        assert!(!ov_only_txt.contains(words), "`{words}`:\n{ov_only_txt}");
+    }
 
-    // 2. --verbose --base origin/main: adds VS BASE, still omits CACHE and LIVE.
+    // 2. --base adds comparisons, and still nothing about caches or processes.
     let ov_base = run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
     let ov_base_txt = String::from_utf8_lossy(&ov_base.stdout);
-    let wt_header_base = ov_base_txt
-        .lines()
-        .find(|l| l.trim_start().starts_with("WORKTREE"))
-        .expect("missing WORKTREE header");
-    let br_header_base = ov_base_txt
-        .lines()
-        .find(|l| l.trim_start().starts_with("BRANCH"))
-        .expect("missing BRANCH header");
-    assert!(wt_header_base.contains("VS BASE"));
-    assert!(br_header_base.contains("VS BASE"));
-    assert!(!wt_header_base.contains("  CACHE"));
-    assert!(!wt_header_base.contains("  LIVE"));
+    assert!(ov_base_txt.contains("Base: origin/main"));
+    assert!(ov_base_txt.contains(" ahead / "), "{ov_base_txt}");
+    assert!(!ov_base_txt.contains("Caches:") && !ov_base_txt.contains("Processes:"));
 
-    // 3. --verbose --weight: adds CACHE, omits VS BASE and LIVE.
+    // 3. --weight adds cache sizes.
     let ov_weight = run_cli(&["--verbose", "--weight", "--color=never", ws_s]);
     let ov_weight_txt = String::from_utf8_lossy(&ov_weight.stdout);
-    let wt_header_weight = ov_weight_txt
-        .lines()
-        .find(|l| l.trim_start().starts_with("WORKTREE"))
-        .expect("missing WORKTREE header");
-    assert!(wt_header_weight.contains("  CACHE"));
-    assert!(ov_weight_txt.contains("4.0 KiB"));
-    assert!(!wt_header_weight.contains("VS BASE"));
-    assert!(!wt_header_weight.contains("  LIVE"));
+    assert!(ov_weight_txt.contains("\nCaches: 4.0 KiB in known build/dependency folders\n"));
+    assert!(ov_weight_txt.contains("4.0 KiB cache"), "{ov_weight_txt}");
+    assert!(!ov_weight_txt.contains(" ahead / ") && !ov_weight_txt.contains("Processes:"));
 
-    // 4. --verbose --processes --weight --base origin/main with a live listener:
+    // 4. Everything, with a live listener.
     let listener = LoopbackListener::spawn_in(&main_wt);
     let ov_all = run_cli(&[
         "--verbose",
@@ -1136,18 +1119,18 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
         ws_s,
     ]);
     let ov_all_txt = String::from_utf8_lossy(&ov_all.stdout);
-    let wt_header_all = ov_all_txt
-        .lines()
-        .find(|l| l.trim_start().starts_with("WORKTREE"))
-        .expect("missing WORKTREE header");
-    assert!(wt_header_all.contains("VS BASE"));
-    assert!(wt_header_all.contains("  CACHE"));
-    assert!(wt_header_all.contains("  LIVE"));
-    if let Some(ref l) = listener {
-        let port_s = l.port.to_string();
+    for words in [" ahead / ", "Caches: ", "Processes: "] {
         assert!(
-            ov_all_txt.contains(&port_s) || ov_all_txt.contains("process_inspection_unavailable"),
-            "expected live listener port {port_s} or process_inspection_unavailable:\n{ov_all_txt}"
+            ov_all_txt.contains(words),
+            "missing `{words}`:\n{ov_all_txt}"
+        );
+    }
+    if let Some(ref l) = listener {
+        assert!(
+            ov_all_txt.contains(&format!(":{}", l.port))
+                || ov_all_txt.contains("process check unavailable"),
+            "expected live listener port {} or an unavailable check:\n{ov_all_txt}",
+            l.port
         );
     }
     drop(listener);
@@ -1251,10 +1234,9 @@ fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
     let txt_bare = render_human_report(&rep_bare, true, false);
     assert_epistemic_wording(&txt_bare, "bare hub overview");
     assert!(
-        txt_bare.contains("[bare]"),
+        txt_bare.contains("bare repo"),
         "missing bare flag:\n{txt_bare}"
     );
-    assert!(txt_bare.contains("bare"), "missing bare state:\n{txt_bare}");
 
     // 2. Status failure -> STATE is "failed", exit 2.
     let shim_dir = root.join("shim-status-fail");
@@ -1275,7 +1257,7 @@ fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
     assert_eq!(rep_status_fail.exit_code, 2);
     let txt_fail = render_human_report(&rep_status_fail, true, false);
     assert!(
-        txt_fail.contains("failed"),
-        "status failure must render `failed` in STATE column:\n{txt_fail}"
+        txt_fail.contains("git status failed"),
+        "status failure must be explained:\n{txt_fail}"
     );
 }

@@ -257,8 +257,9 @@ fn gate_a_stash_list_failure_never_reports_false_clean_and_retains_dirty_finding
     let human_ok = run_cli(&["--verbose", "--color=never", ws.to_str().unwrap()], None);
     assert_eq!(human_ok.status.code(), Some(1));
     let human_ok_out = String::from_utf8_lossy(&human_ok.stdout);
-    assert!(human_ok_out.contains("1 stash(es)"));
-    assert!(human_ok_out.contains("shared_stash_present"));
+    assert!(human_ok_out.contains("repo: 1 stash"));
+    assert!(!human_ok_out.contains("shared by every worktree"));
+    assert!(human_ok_out.contains(" stash list\n"));
 
     let short_ok = run_cli(&["--color=never", ws.to_str().unwrap()], None);
     assert_eq!(short_ok.status.code(), Some(1));
@@ -311,9 +312,8 @@ fn gate_a_stash_list_failure_never_reports_false_clean_and_retains_dirty_finding
     );
     assert_eq!(human_fail.status.code(), Some(2));
     let human_fail_out = String::from_utf8_lossy(&human_fail.stdout);
-    assert!(human_fail_out.contains("stashes unknown"));
-    assert!(!human_fail_out.contains("0 stash(es)"));
-    assert!(human_fail_out.contains("git_command_failed"));
+    assert!(human_fail_out.contains("could not read stashes"));
+    assert!(!human_fail_out.contains("repo: 1 stash"));
     assert!(human_fail_out.contains("(exit 2)"));
 
     let short_fail = run_cli(
@@ -362,9 +362,8 @@ fn gate_a_stash_list_failure_never_reports_false_clean_and_retains_dirty_finding
     );
     assert_eq!(human_dirty_fail.status.code(), Some(2));
     let hdf_out = String::from_utf8_lossy(&human_dirty_fail.stdout);
-    assert!(hdf_out.contains("stashes unknown"));
-    assert!(hdf_out.contains("git_command_failed"));
-    assert!(hdf_out.contains("dirty_worktree"));
+    assert!(hdf_out.contains("could not read stashes"), "{hdf_out}");
+    assert!(hdf_out.contains("1 untracked file"), "{hdf_out}");
 
     let short_dirty_fail = run_cli(&["--color=never", ws.to_str().unwrap()], Some(&fail_bin));
     assert_eq!(short_dirty_fail.status.code(), Some(2));
@@ -1410,8 +1409,11 @@ fn gate_a_blocked_process_inspection_returns_exit_2_and_retains_git_findings() {
     );
     assert_eq!(human_out.status.code(), Some(2));
     let hs = String::from_utf8_lossy(&human_out.stdout);
-    assert!(hs.contains("dirty_worktree"));
-    assert!(hs.contains("unscoped error(s)"));
+    assert!(
+        hs.contains("untracked file") || hs.contains("changed file"),
+        "{hs}"
+    );
+    assert!(hs.contains("\nScan\n  process check unavailable\n"), "{hs}");
     assert!(hs.contains("(exit 2)"));
 
     let short_out = run_cli(

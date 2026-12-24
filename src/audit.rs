@@ -1553,6 +1553,7 @@ fn audit_store(
                     moved_to: None,
                     replaced: None,
                     replaced_by: None,
+                    recorded_oid: None,
                     vs_base: match base_status {
                         BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
                         BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
@@ -1788,6 +1789,7 @@ fn audit_store(
                     moved_to: None,
                     replaced: wt.replaced,
                     replaced_by,
+                    recorded_oid: wt.head_oid.clone(),
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable
                     } else {

@@ -108,15 +108,32 @@ def main():
             require(result.stdout == "", "invalid base accepted: " + repr(bad))
 
         default = run(expected=1).stdout
-        require("Needs a look" in default and "TIP COMMITTED" not in default, "short default report")
+        require("Needs a look" in default and "last commit" not in default, "short default report")
         require("Straytree can't tell whether an agent or person is still using a worktree." in default,
                 "short default session caveat")
         require("sibling" in default, "unredacted relative path in short default")
 
+        def facts(text, label):
+            """A --verbose row with its wrapped lines, without its commands."""
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                cells = line.split()
+                if line.startswith(" ") and cells and cells[0] == label:
+                    depth = len(line) - len(line.lstrip())
+                    found = [line.strip()]
+                    for more in lines[i + 1:]:
+                        if len(more) - len(more.lstrip()) <= depth:
+                            break
+                        if not more.strip().startswith(("git -C ", "lsof ")):
+                            found.append(more.strip())
+                    return " ".join(found)
+            require(False, f"no row {label}: {text}")
+
         verbose_plain = run("--verbose", expected=1).stdout
-        require("TIP COMMITTED" in verbose_plain and "VS BASE" not in verbose_plain, "verbose overview")
-        require("Agent sessions: not checked" in verbose_plain, "verbose session caveat")
-        require(re.search(r"\bPATH\b", verbose_plain) and "sibling" in verbose_plain, "unredacted PATH column")
+        require("last commit" in verbose_plain and " ahead / " not in verbose_plain, "verbose overview")
+        require("can't tell whether an agent or person" in verbose_plain, "verbose session caveat")
+        require("sibling" in verbose_plain, "unredacted relative path")
+        require("git -C " in verbose_plain, "verbose commands")
         guide = run("--redact", "--base", BASE, expected=1).stdout
         require("renumber" in guide and "<same paths>" in guide and "--base" in guide,
                 "redacted ID guidance")
@@ -124,17 +141,16 @@ def main():
         local = run("--verbose", "--base", BASE, expected=1).stdout
         expect = {"fixture/old": (0, 1), "fixture/ahead": (2, 0)}
         for label, (ahead, behind) in expect.items():
-            rows = [line for line in local.splitlines()
-                    if label in line and re.search(r"\d+ ahead, \d+ behind", line)]
-            require(rows, "no base comparison for " + label)
-            found = re.search(r"(\d+) ahead, (\d+) behind", rows[0])
+            rows = [line for line in local.splitlines() if label in line]
+            require(rows, "no row for " + label)
+            row = facts(local, rows[0].split()[0])
+            found = re.search(r"(\d+) ahead / (\d+) behind", row)
             require(found and (int(found[1]), int(found[2])) == (ahead, behind),
-                    f"{label}: {rows[0]}")
-        require("(contained)" in local and "(not contained)" in local, "containment cells")
+                    f"{label}: {row}")
         require("squash" in local and "cached refs only" in local, "caveat wording")
-        detached = [line for line in local.splitlines()
-                    if "detached" in line and re.search(r"\d+ ahead, \d+ behind", line)]
-        require(any("1 ahead, 0 behind" in line for line in detached), "detached comparison")
+        detached = [line for line in local.splitlines() if re.search(r"  detached( |$)", line)]
+        require(detached and any("1 ahead / 0 behind" in facts(local, line.split()[0]) for line in detached),
+                "detached comparison")
         for word in ("safe to", "removable", "abandoned"):
             require(word not in local.lower(), "forbidden wording: " + word)
 
@@ -142,20 +158,18 @@ def main():
         require("not present" in absent, "absent base must be explicit")
         for needle in (BASE + "^{commit}", "--left-right"):
             failed = run("--verbose", "--redact", "--base", BASE, expected=2, fault=needle).stdout
-            require("[UNKNOWN]" in failed and "branch_outside_cached_refs" in failed,
+            require("could not compare against base ref" in failed
+                    and "not on any remote" in failed,
                     "fault must keep review findings: " + needle)
 
         overview = run("--verbose", "--base", BASE, expected=1).stdout
-        for heading in ("WORKTREE", "BRANCH", "TIP COMMITTED", "VS BASE"):
-            require(heading in overview, "missing column " + heading)
-        for heading in ("CACHE", "LIVE"):
-            require(not re.search(rf"\b{heading}\b", overview), "unrequested column " + heading)
-        require("Agent sessions: not checked" in overview, "session caveat")
+        require("cache" not in overview.replace("cached refs", "").lower(), "unrequested cache sizes")
+        require("Processes:" not in overview, "unrequested processes")
         require("committer date" in overview.lower(), "committer date caveat")
-        require(re.search(r"\b\d+y\b", overview), "past tip age bucket")
-        require("future" in overview, "clock skew")
-        require(re.search(r"\bCACHE\b", run("--verbose", "--weight", expected=1).stdout), "weight column")
-        require("VS BASE" not in verbose_plain, "base column without --base")
+        require(re.search(r"last commit \d+ years? ago", overview), "past tip age")
+        require("in the future" in overview, "clock skew")
+        require("Caches: " in run("--verbose", "--weight", expected=1).stdout, "cache total")
+        require(" ahead / " not in verbose_plain, "base comparison without --base")
 
         redacted = run("--verbose", "--redact", "--base", BASE, expected=1).stdout
         require("caller-supplied" in redacted, "redacted base label")

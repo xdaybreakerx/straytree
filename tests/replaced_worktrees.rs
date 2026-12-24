@@ -15,10 +15,14 @@ use straytree::model::Report;
 use straytree::render::render_human_report;
 use tempfile::TempDir;
 
+mod common;
+
 const UNPUSHED: &str = "detached_tip_outside_cached_refs";
 const STALE: &str = "stale_worktree_registration";
-const LEAD: &str = "another checkout now sits in this folder";
-const EMPTIED: &str = "this folder is no longer a checkout";
+const LEAD: &str = "old registration for this folder";
+/// What `--verbose` says on the registration's own row.
+const OWN_ROW: &str = "the folder now holds a different checkout";
+const EMPTIED: &str = "folder is no longer a checkout";
 const ELSEWHERE: &str = "this registration points to another repository's checkout";
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -193,6 +197,11 @@ fn both_views(report: &Report) -> [String; 2] {
     })
 }
 
+/// `--verbose` wraps at 100 columns, so long phrases are compared with the wrapping undone.
+fn unwrapped(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn row<'a>(short: &'a str, name: &str) -> &'a str {
     let rows: Vec<&str> = short
         .lines()
@@ -228,15 +237,14 @@ fn folder_copied_over_a_deleted_worktree_reports_its_commit() {
     assert!(old.get("moved_to").is_none());
 
     let [short, verbose] = both_views(&report);
-    let phrase = format!(
-        "{LEAD}; the old one had 1 commit not on any remote (detached, stale registration)"
-    );
+    let phrase = format!("{LEAD} still records 1 commit not on any remote (detached)");
     assert!(row(&short, "b").contains(&phrase), "{short}");
     assert!(
         short.contains("1 needs a look · 0 couldn't check · 2 nothing found (exit 1)"),
         "{short}"
     );
-    assert!(verbose.contains(&phrase), "{verbose}");
+    let own = format!("{OWN_ROW}; this registration still records 1 commit not on any remote");
+    assert!(unwrapped(&verbose).contains(&own), "{verbose}");
 }
 
 #[test]
@@ -258,7 +266,7 @@ fn folder_moved_over_a_deleted_worktree_reports_its_commit() {
     let row = row(&short, "b");
     assert!(row.contains("folder moved here from a"), "{short}");
     assert!(
-        row.contains(&format!("{LEAD}; the old one had 1 commit")),
+        row.contains(&format!("{LEAD} still records 1 commit")),
         "{short}"
     );
 }
@@ -291,13 +299,14 @@ fn replaced_branch_registration_keeps_its_branch_and_commits() {
     assert!(old["tip_committed_unix"].is_i64());
 
     let [short, verbose] = both_views(&report);
-    let phrase = format!("{LEAD}; the old one was on branch b (stale registration)");
+    let phrase = format!("{LEAD} still records branch b");
     assert!(row(&short, "b").contains(&phrase), "{short}");
     assert!(
         short.contains("app · branch b") && short.contains("1 commit not on any remote"),
         "{short}"
     );
-    assert!(verbose.contains(&phrase), "{verbose}");
+    let own = format!("{OWN_ROW}; this registration is still recorded");
+    assert!(unwrapped(&verbose).contains(&own), "{verbose}");
 }
 
 #[test]
@@ -314,7 +323,7 @@ fn replaced_registration_on_a_cached_commit_claims_no_unpushed_work() {
     assert_eq!(codes(&old), [STALE]);
     let [short, _] = both_views(&report);
     assert!(
-        row(&short, "b").contains(&format!("{LEAD} (stale registration)")),
+        row(&short, "b").contains(&format!("{LEAD} is still recorded")),
         "{short}"
     );
 }
@@ -419,16 +428,17 @@ fn swapped_branch_folders_suggest_no_missing_work() {
     assert_eq!(report.exit_code, 1);
     let [short, verbose] = both_views(&report);
     assert!(
-        row(&short, "a").ends_with("folder moved here from b (stale registration)"),
+        row(&short, "a").ends_with("folder moved here from b (old registration)"),
         "{short}"
     );
     assert!(
-        row(&short, "b").ends_with("folder moved here from a (stale registration)"),
+        row(&short, "b").ends_with("folder moved here from a (old registration)"),
         "{short}"
     );
     for out in [&short, &verbose] {
         assert!(!out.contains("folder missing"), "{out}");
-        assert!(!out.contains("the old one"), "{out}");
+        assert!(!out.contains("old registration for this folder"), "{out}");
+        assert!(!out.contains(OWN_ROW), "{out}");
     }
 }
 
@@ -534,7 +544,10 @@ fn redacted_reports_name_nothing() {
     let json = serde_json::to_string(&report).unwrap();
     assert!(json.contains("\"replaced_by\":\"wt-"), "{json}");
     let [short, verbose] = both_views(&report);
-    assert!(short.contains("the old one was on branch br-"), "{short}");
+    assert!(
+        short.contains("old registration for this folder still records branch br-"),
+        "{short}"
+    );
     for output in [&json, &short, &verbose] {
         for secret in ["private-", fx.root.to_str().unwrap(), &oid[..7]] {
             assert!(!output.contains(secret), "{secret} leaked: {output}");
@@ -665,15 +678,20 @@ fn assert_replaced_alone(report: &Report, path: &Path, lead: &str) {
     assert_holds_unpushed_commit(&old);
     let [short, verbose] = both_views(report);
     // What sat in the folder before is not known where another repository is there.
-    let held = if lead == ELSEWHERE {
-        "it records"
+    let (summary, own) = if lead == ELSEWHERE {
+        let phrase =
+            format!("{lead}; it records 1 commit not on any remote (detached, stale registration)");
+        (phrase.clone(), phrase)
     } else {
-        "the old one had"
+        (
+            format!(
+                "this {lead}; its registration still records 1 commit not on any remote (detached)"
+            ),
+            format!("the {lead}; this registration still records 1 commit not on any remote"),
+        )
     };
-    let phrase =
-        format!("{lead}; {held} 1 commit not on any remote (detached, stale registration)");
-    assert!(short.contains(&phrase), "{short}");
-    assert!(verbose.contains(&phrase), "{verbose}");
+    assert!(short.contains(&summary), "{short}");
+    assert!(unwrapped(&verbose).contains(&own), "{verbose}");
     assert!(!short.contains("folder missing"), "{short}");
 }
 
@@ -1056,9 +1074,10 @@ fn a_copied_repository_claims_no_history_for_the_original_folders() {
     let [short, verbose] = both_views(&report);
     let phrase = format!("{ELSEWHERE}; it records 1 commit not on any remote");
     for out in [&short, &verbose] {
-        assert!(out.contains(&phrase), "{out}");
+        assert!(unwrapped(out).contains(&phrase), "{out}");
         assert!(!out.contains(LEAD), "{out}");
-        assert!(!out.contains("the old one"), "{out}");
+        assert!(!out.contains("old registration for this folder"), "{out}");
+        assert!(!out.contains(OWN_ROW), "{out}");
     }
 }
 
@@ -1130,4 +1149,346 @@ fn a_broken_link_to_its_own_registration_is_not_a_confirmed_folder() {
     assert_eq!(report.exit_code, 2);
     let entry = only_entry(&report, &b);
     assert!(!codes(&entry).contains(&"dirty_worktree"), "{entry}");
+}
+
+/// Runs every command printed in `verbose` through `sh`, and returns what the ones under
+/// `row` showed. No command may run in `not_in`, where Git would answer for something else.
+fn run_commands(verbose: &str, row: &str, not_in: &[&Path]) -> String {
+    let sh = |command: &str| {
+        for folder in not_in {
+            let inside = format!("-C {} ", folder.display());
+            assert!(!command.contains(&inside), "{command}\n{verbose}");
+        }
+        let out = Command::new("sh")
+            .args(["-c", command])
+            .current_dir("/")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{command}: {}\n{verbose}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for line in verbose.lines().map(str::trim) {
+        if line.starts_with("git -C ") {
+            sh(line);
+        }
+    }
+    let shown: Vec<String> = row
+        .lines()
+        .skip(1)
+        .filter(|command| command.starts_with("git -C "))
+        .map(sh)
+        .collect();
+    assert!(!shown.is_empty(), "no command for {row}\n{verbose}");
+    shown.join("")
+}
+
+/// The row's commands list exactly the commit that the row counts.
+fn assert_shows_only(shown: &str, oid: &str) {
+    let commits: Vec<&str> = shown
+        .lines()
+        .filter(|line| {
+            line.split_once(' ')
+                .is_some_and(|(id, _)| id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect();
+    assert_eq!(commits.len(), 1, "{shown}");
+    assert!(
+        oid.starts_with(commits[0].split(' ').next().unwrap()),
+        "{shown}"
+    );
+}
+
+#[test]
+fn commands_for_a_replaced_detached_registration_show_its_commit() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    let oid = git(&b, &["rev-parse", "HEAD"]);
+    copy_over(&a, &b);
+
+    let [_, verbose] = both_views(&fx.scan());
+    let old = common::row(&verbose, "b (old registration)");
+    assert!(old.contains("records 1 commit"), "{verbose}");
+    assert!(old.contains("last commit "), "{verbose}");
+    assert_shows_only(&run_commands(&verbose, &old, &[&b]), &oid);
+    let now = common::row(&verbose, "b");
+    assert!(
+        now.contains("detached HEAD on a remote commit") && !now.contains("not on any remote"),
+        "{verbose}"
+    );
+}
+
+#[test]
+fn commands_for_a_replaced_branch_registration_show_its_commit() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(false);
+    let oid = git(&b, &["rev-parse", "HEAD"]);
+    copy_over(&a, &b);
+
+    let [_, verbose] = both_views(&fx.scan());
+    let old = common::row(&verbose, "b (old registration)");
+    assert!(old.contains("last commit "), "{verbose}");
+    let (_, branches) = verbose.split_once("Branches not checked out").unwrap();
+    let branch = common::row(branches, "b");
+    assert!(branch.contains("1 commit not on any remote"), "{verbose}");
+    assert_shows_only(&run_commands(&verbose, &branch, &[&b]), &oid);
+}
+
+#[test]
+fn commands_for_a_missing_detached_worktree_show_its_commit() {
+    let fx = Fixture::new();
+    let gone = fx.add_worktree("gone", true);
+    let oid = commit(&gone, "lost.txt");
+    fs::remove_dir_all(&gone).unwrap();
+    git(&fx.app, &["stash", "list"]);
+
+    let [_, verbose] = both_views(&fx.scan());
+    let row = common::row(&verbose, "gone");
+    assert!(row.contains("1 commit not on any remote"), "{verbose}");
+    assert_shows_only(&run_commands(&verbose, &row, &[&gone]), &oid);
+}
+
+#[test]
+fn commands_for_an_unconfirmed_folder_show_its_commit() {
+    let fx = Fixture::new();
+    let b = fx.app.join("b");
+    git(
+        &fx.app,
+        &["worktree", "add", "--detach", b.to_str().unwrap()],
+    );
+    let oid = commit(&b, "only-in-b.txt");
+    fs::remove_dir_all(&b).unwrap();
+    let origin = fx.root.join("origin.git");
+    git(&fx.app, &["clone", origin.to_str().unwrap(), "b"]);
+    fs::write(b.join(".git/HEAD"), "").unwrap();
+
+    let [short, verbose] = both_views(&fx.scan());
+    assert!(
+        short.contains("folder not confirmed as this worktree; changed files not checked"),
+        "{short}"
+    );
+    let row = common::row(&verbose, "app/b");
+    assert!(row.contains("1 commit not on any remote"), "{verbose}");
+    assert_shows_only(&run_commands(&verbose, &row, &[&b]), &oid);
+}
+
+/// The header's counts and the sum of the footer's three, which must be the same worktrees.
+fn counts(output: &str) -> (usize, usize, usize) {
+    let number = |text: &str| -> usize { text.trim().split(' ').next().unwrap().parse().unwrap() };
+    let header = output.lines().next().unwrap();
+    let part = |word: &str| {
+        header
+            .split([',', '·'])
+            .find(|part| part.contains(word))
+            .map_or(0, number)
+    };
+    let footer = output.lines().find(|l| l.contains("(exit ")).unwrap();
+    let total = footer.split(" · ").map(number).sum();
+    (part("worktree"), part("old registration"), total)
+}
+
+#[test]
+fn header_and_footer_count_the_same_worktrees() {
+    let fx = Fixture::new();
+    // Replaced (folded), moved (folded), missing (kept) and a bare repository.
+    let (a, b) = fx.pair(true);
+    copy_over(&a, &b);
+    let moved = fx.add_worktree("moved-from", true);
+    fs::rename(&moved, fx.ws.join("moved-to")).unwrap();
+    let gone = fx.add_worktree("gone", true);
+    commit(&gone, "lost.txt");
+    fs::remove_dir_all(&gone).unwrap();
+    let bare = fx.ws.join("hub.git");
+    let origin = fx.root.join("origin.git");
+    git(
+        &fx.root,
+        &[
+            "clone",
+            "--bare",
+            origin.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    // A branch that is not checked out is listed, but is not a worktree.
+    git(&fx.app, &["branch", "spare"]);
+
+    for redact in [false, true] {
+        let report = fx.scan_with(AuditOptions {
+            redact,
+            ..AuditOptions::default()
+        });
+        let [short, verbose] = both_views(&report);
+        // app, a, b, moved-to, gone and the bare entry; b's and moved-from's registrations.
+        for out in [&short, &verbose] {
+            assert_eq!(counts(out), (6, 2, 6), "{out}");
+            assert!(out.contains(", 2 old registrations\n"), "{out}");
+            assert!(
+                out.contains("2 entries for a branch, repository or scan"),
+                "{out}"
+            );
+        }
+        assert_eq!(report.summary.worktrees_scanned, 8);
+    }
+}
+
+#[test]
+fn header_names_no_old_registrations_when_there_are_none() {
+    let fx = Fixture::new();
+    fx.add_worktree("a", true);
+    for out in both_views(&fx.scan()) {
+        assert_eq!(counts(&out), (2, 0, 2), "{out}");
+        assert!(!out.contains("old registration"), "{out}");
+        assert!(!out.contains("Not in the totals"), "{out}");
+    }
+}
+
+#[test]
+fn verbose_shows_every_commit_the_detached_row_counts() {
+    let fx = Fixture::new();
+    let a = fx.add_worktree("a", true);
+    for n in 0..7 {
+        commit(&a, &format!("{n}.txt"));
+    }
+    let [_, verbose] = both_views(&fx.scan());
+    let row = common::row(&verbose, "a");
+    assert!(row.contains("7 commits not on any remote"), "{verbose}");
+    let shown = run_commands(&verbose, &row, &[]);
+    assert_eq!(shown.lines().count(), 7, "{shown}");
+}
+
+#[test]
+fn ignored_files_read_as_nothing_found_and_other_only_beside_local_config() {
+    let fx = Fixture::new();
+    let a = fx.add_worktree("a", false);
+    git(&a, &["push", "-u", "origin", "a"]);
+    fs::write(fx.app.join(".git/info/exclude"), "out/\n.env\n").unwrap();
+    for folder in [&fx.app, &a] {
+        fs::create_dir(folder.join("out")).unwrap();
+        fs::write(folder.join("out/x"), "x\n").unwrap();
+    }
+    fs::write(a.join(".env"), "x\n").unwrap();
+
+    let [_, verbose] = both_views(&fx.scan());
+    let plain = common::row(&verbose, "app");
+    assert!(
+        plain.contains("nothing found · 1 ignored file or folder"),
+        "{verbose}"
+    );
+    assert!(
+        run_commands(&verbose, &plain, &[]).contains("!! out/"),
+        "{verbose}"
+    );
+    let config = common::row(&verbose, "a");
+    assert!(
+        config.contains("1 other ignored file or folder"),
+        "{verbose}"
+    );
+    assert!(!config.contains("nothing found"), "{verbose}");
+}
+
+#[test]
+fn base_comparison_is_read_with_the_checkout_that_is_there_now() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    copy_over(&a, &b);
+
+    let [short, verbose] = both_views(&fx.scan_with(AuditOptions {
+        base_ref: Some("main".to_owned()),
+        ..AuditOptions::default()
+    }));
+    let summary = row(&short, "b");
+    let compared = summary.find("0 ahead / 0 behind main").expect(&short);
+    assert!(compared < summary.find(LEAD).expect(&short), "{short}");
+    assert!(summary.ends_with("(detached)"), "{short}");
+    assert!(
+        common::row(&verbose, "b").contains("behind main"),
+        "{verbose}"
+    );
+    let old = common::row(&verbose, "b (old registration)");
+    assert!(!old.contains("behind main"), "{verbose}");
+}
+
+#[test]
+fn redacted_old_registration_row_is_aligned_and_names_the_checkout_there_now() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    copy_over(&a, &b);
+
+    let report = fx.scan_with(AuditOptions {
+        redact: true,
+        ..AuditOptions::default()
+    });
+    let store = &serde_json::to_value(&report).unwrap()["stores"][0];
+    let old = store["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|wt| wt.get("replaced_by").is_some())
+        .unwrap();
+    let id = |value: &Value| format!("store-01/{}", value.as_str().unwrap());
+    let [_, verbose] = both_views(&report);
+    let line = |label: &str| {
+        verbose
+            .lines()
+            .find(|l| l.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("no row {label}: {verbose}"))
+    };
+    let old_line = line(&format!("{} (old registration)", id(&old["worktree_id"])));
+    let now_line = line(&format!("{}  ", id(&old["replaced_by"])));
+    assert_eq!(
+        old_line.find("detached"),
+        now_line.find("detached"),
+        "{verbose}"
+    );
+    let named = format!("a different checkout ({})", id(&old["replaced_by"]));
+    assert!(unwrapped(&verbose).contains(&named), "{verbose}");
+}
+
+#[test]
+fn folding_a_moved_folder_keeps_the_commit_only_its_old_registration_reports() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("probe", true);
+    let oid = commit(&old, "probe.txt");
+    let new = fx.ws.join("moved");
+    fs::rename(&old, &new).unwrap();
+
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(fx.failing_git("*/moved\\ *rev-list*HEAD\\ --not*")),
+        base_ref: Some("main".to_owned()),
+        ..AuditOptions::default()
+    });
+    assert_eq!(report.exit_code, 2);
+    assert_eq!(codes(&entries_at(&report, &old)[0]), [STALE, UNPUSHED]);
+    let [short, verbose] = both_views(&report);
+    let carried = "old registration: 1 commit not on any remote";
+    for out in [&short, &verbose] {
+        assert!(unwrapped(out).contains(carried), "{out}");
+        assert!(out.contains(", 1 old registration\n"), "{out}");
+    }
+    // Its unchecked items put it under both headings; this is the first.
+    let summary = short.lines().find(|l| l.starts_with("  moved ")).unwrap();
+    assert!(
+        summary.find("behind main").expect(&short) < summary.find(carried).expect(&short),
+        "{short}"
+    );
+    let moved = common::row(&verbose, "moved");
+    assert_shows_only(&run_commands(&verbose, &moved, &[&old]), &oid);
+}
+
+#[test]
+fn an_emptied_folder_is_not_labelled_as_an_old_registration() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    fs::remove_dir_all(&b).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(b.join("notes.txt"), "notes\n").unwrap();
+
+    let [_, verbose] = both_views(&fx.scan());
+    assert!(verbose.contains("b (stale registration)"), "{verbose}");
+    assert!(!verbose.contains("old registration"), "{verbose}");
 }

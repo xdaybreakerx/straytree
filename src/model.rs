@@ -437,6 +437,9 @@ pub struct WorktreeReport {
     pub replaced: Option<Replacement>,
     /// `worktree_id` in the same store of the checkout now in this registration's folder.
     pub replaced_by: Option<String>,
+    /// The commit Git lists for this entry. Human output names it in commands where the
+    /// folder is not confirmed, so `HEAD` there cannot be used. Never serialised.
+    pub recorded_oid: Option<String>,
 }
 
 impl WorktreeReport {

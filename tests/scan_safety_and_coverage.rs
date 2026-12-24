@@ -706,7 +706,7 @@ fn skipped_file_advice_covers_submodules_and_names_what_was_skipped() {
     assert!(text.contains(FILTER_ADVICE), "{text}");
 }
 
-const FILTER_ADVICE: &str = "Straytree doesn't run programs a repository names for Git. \
+const FILTER_ADVICE: &str = "Git filters are programs, so Straytree doesn't run them. \
      If you trust a skipped repository and its submodules, run git status there.\n";
 
 #[test]

@@ -2616,6 +2616,19 @@ mod tests {
             label: None,
             worktree_id: None,
         };
+        // Another branch was counted, so the store as a whole was compared.
+        let other = BranchMeta {
+            branch_id: "br-02".to_owned(),
+            ..meta.clone()
+        };
+        let branch = |meta: &BranchMeta, outside_cached| BranchOverview {
+            meta: meta.clone(),
+            has_upstream: false,
+            worktree_list_unknown: false,
+            outside_cached,
+            tip_committed: TipTimestamp::Unknown,
+            vs_base: BaseComparison::NotRequested,
+        };
         let store = |outside_cached, findings| StoreReport {
             store_id: "store-01".to_owned(),
             store_key: None,
@@ -2625,14 +2638,10 @@ mod tests {
             stashes: None,
             worktrees: Vec::new(),
             findings,
-            branches: vec![BranchOverview {
-                meta: meta.clone(),
-                has_upstream: false,
-                worktree_list_unknown: false,
-                outside_cached,
-                tip_committed: TipTimestamp::Unknown,
-                vs_base: BaseComparison::NotRequested,
-            }],
+            branches: vec![
+                branch(&meta, outside_cached),
+                branch(&other, OutsideCachedCount::Count(0)),
+            ],
             branch_list_failed: false,
             worktree_list_failed: false,
             base_status: BaseStoreStatus::NotRequested,

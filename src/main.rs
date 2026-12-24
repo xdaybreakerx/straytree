@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::error::ErrorKind;
-use clap::{Parser, ValueEnum};
+use clap::{ArgAction, Parser, ValueEnum};
 use straytree::audit::{AuditOptions, audit_roots, validate_base_ref};
 use straytree::config::UserConfig;
 use straytree::identity::IdentityKey;
@@ -25,6 +25,8 @@ const AFTER_HELP: &str = "Exit codes: 0 ok, 1 review, 2 incomplete (report produ
 #[derive(Debug, Parser)]
 #[command(
     name = BIN_NAME,
+    version,
+    disable_version_flag = true,
     about = "Read-only local Git worktree auditor (short summary by default; --verbose for details and commands; --json for tools)",
     after_help = AFTER_HELP
 )]
@@ -77,6 +79,10 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
     color: ColorMode,
 
+    /// Print the name and version
+    #[arg(long, action = ArgAction::Version)]
+    version: Option<bool>,
+
     /// One or more scan roots (defaults to current directory)
     paths: Vec<PathBuf>,
 }
@@ -107,7 +113,7 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => match err.kind() {
-            ErrorKind::DisplayHelp => {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
                 let _ = err.print();
                 return ExitCode::SUCCESS;
             }

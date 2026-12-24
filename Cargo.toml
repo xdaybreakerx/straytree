@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+description = "Lists unfinished work in Git repositories and worktrees without changing them"
+repository = "https://github.com/xdaybreakerx/straytree"
+readme = "README.md"
+publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

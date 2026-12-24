@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -268,37 +269,150 @@ struct UnlistedCheckout {
     is_main: bool,
 }
 
-/// Resolves a path Git recorded in a pointer file, which may be relative to `base`.
-fn recorded_path(base: &Path, bytes: &[u8]) -> Option<PathBuf> {
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    let mut path = PathBuf::new();
-    for part in base.join(bytes_to_pathbuf(bytes).ok()?).components() {
+/// `None` when there is nothing at the path; any other failure leaves the answer open.
+fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Git rejects a larger `.git` file.
+const MAX_POINTER_BYTES: u64 = 1 << 20;
+
+/// The longest registered checkout path that is resolved.
+const MAX_RECORDED_PATH: usize = 4096;
+
+/// Reads a small regular file from a repository, which may be hostile: the open cannot
+/// block, and the type and size are those of the file that was opened.
+///
+/// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
+/// error, and anything else that is not a stable regular file is an error too.
+fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    // Checked first so that a device is not opened at all, and again once open.
+    let regular = |meta: fs::Metadata| {
+        if meta.is_file() {
+            Ok(meta.len())
+        } else {
+            Err(io::Error::from(ErrorKind::InvalidData))
+        }
+    };
+    let Some(meta) = if_present(fs::metadata(path))? else {
+        return Ok(None);
+    };
+    regular(meta)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let Some(file) = if_present(options.open(path))? else {
+        return Ok(None);
+    };
+    let len = regular(file.metadata()?)?;
+    if len > MAX_POINTER_BYTES {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_POINTER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        // It changed while it was read.
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
+}
+
+/// The path in the contents of a Git pointer file, which Git reads as a C string.
+fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
+    let end = bytes.iter().rposition(|b| !trailing.contains(b))? + 1;
+    let path = bytes[..end].split(|&b| b == 0).next()?;
+    bytes_to_pathbuf(path).ok()
+}
+
+/// Resolves `path` on disk as far as it exists, so that `..` after a symlink means what
+/// it means to Git, and keeps the components that are missing.
+fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in base.join(path).components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                path.pop();
+                resolved.pop();
             }
-            other => path.push(other),
+            other => {
+                resolved.push(other);
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
         }
     }
-    Some(path)
+    resolved
 }
 
-/// The folder another registration of this store names, when `dir/.git` points at
-/// `<common_dir>/worktrees/<name>` and that registration was made for a different folder.
-fn foreign_registration(dir: &Path, common_dir: &Path) -> Option<PathBuf> {
+/// The checkout folder named by the registration of this store that `dir/.git` leads to.
+///
+/// This follows how Git itself reads `.git`, so that a folder Git treats as a checkout of
+/// a registration is never missed. `Ok(None)` means `dir` is certainly not one, and an
+/// error means that cannot be told.
+fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
     let dot_git = dir.join(".git");
-    if !fs::metadata(&dot_git).ok()?.is_file() {
-        return None;
+    let Some(meta) = if_present(fs::metadata(&dot_git))? else {
+        return Ok(None);
+    };
+    let target = if meta.is_dir() {
+        // Possibly a symlink to a registration folder.
+        dot_git
+    } else if meta.is_file() {
+        let bytes = match read_pointer_file(&dot_git) {
+            Err(e) if e.kind() == ErrorKind::FileTooLarge => return Ok(None),
+            result => result?,
+        };
+        let Some(path) = bytes
+            .as_deref()
+            .and_then(|bytes| bytes.strip_prefix(b"gitdir: "))
+            .and_then(|rest| pointer_path(rest, b"\r\n"))
+        else {
+            return Ok(None);
+        };
+        dir.join(path)
+    } else {
+        return Ok(None);
+    };
+    let Some(git_dir) = if_present(fs::canonicalize(target))? else {
+        return Ok(None);
+    };
+    let Some(parent) = git_dir.parent() else {
+        return Ok(None);
+    };
+    if !is_same_dir(parent, &common_dir.join("worktrees")) {
+        return Ok(None);
     }
-    let pointer = fs::read(dot_git).ok()?;
-    let git_dir = recorded_path(&canonical_path(dir), pointer.strip_prefix(b"gitdir: ")?)?;
-    if !is_same_dir(git_dir.parent()?, &common_dir.join("worktrees")) {
-        return None;
+    // Git reads a registration of any size, so one that is too large is an open question.
+    let Some(bytes) = read_pointer_file(&git_dir.join("gitdir"))? else {
+        return Ok(None);
+    };
+    let Some(recorded) = pointer_path(&bytes, b" \t\r\n") else {
+        return Ok(None);
+    };
+    // No real path is this long, and resolving one component at a time would be slow.
+    if recorded.as_os_str().len() > MAX_RECORDED_PATH {
+        return Err(ErrorKind::InvalidData.into());
     }
-    let recorded = recorded_path(&git_dir, &fs::read(git_dir.join("gitdir")).ok()?)?;
-    let registered = canonical_or_ancestor_path(recorded.parent()?);
-    (!is_same_dir(&registered, dir)).then_some(registered)
+    let recorded = resolve_forgiving(&git_dir, &recorded);
+    let folder = match recorded.parent() {
+        Some(parent) if recorded.ends_with(".git") => parent,
+        _ => &recorded,
+    };
+    Ok(Some(canonical_or_ancestor_path(folder)))
+}
+
+/// The registered folder `dir` is a checkout of, when that is some other folder.
+fn foreign_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(claimed_registration(dir, common_dir)?.filter(|registered| !is_same_dir(registered, dir)))
 }
 
 /// Pairs each missing registration with the folder it moved to, both as indexes into `wts`.
@@ -308,7 +422,7 @@ fn foreign_registration(dir: &Path, common_dir: &Path) -> Option<PathBuf> {
 fn link_moved_worktrees(
     wts: &[PorcelainWorktree],
     wt_canons: &[PathBuf],
-    claims: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    claims: &BTreeMap<PathBuf, Vec<PathBuf>>,
 ) -> BTreeMap<usize, usize> {
     let mut links = BTreeMap::new();
     for (registered, claimants) in claims {
@@ -323,9 +437,11 @@ fn link_moved_worktrees(
             continue;
         };
         // The old folder must be verifiably gone, not merely unreadable.
-        let gone = fs::symlink_metadata(&wt.path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let new = wt_canons.iter().position(|canon| canon == claimant);
+        let gone =
+            fs::symlink_metadata(&wt.path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+        let new = wt_canons
+            .iter()
+            .position(|canon| is_same_dir(canon, claimant));
         if let (true, Some(new)) = (gone, new) {
             links.insert(old, new);
         }
@@ -531,12 +647,14 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     };
 
     let mut stores_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut unresolved: Vec<PathBuf> = Vec::new();
     for (dir, res) in resolved {
         match res {
             Ok(common) => {
                 stores_map.entry(common).or_default().push(dir);
             }
             Err(_) => {
+                unresolved.push(dir);
                 unscoped_errors.push(
                     Finding::simple(
                         EvidenceCode::GitCommandFailed,
@@ -561,6 +679,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                     &runner,
                     common_dir,
                     store_dirs,
+                    &unresolved,
                     &discovered_set,
                     &canon_roots,
                     idx + 1,
@@ -586,6 +705,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                             &runner,
                             common_dir,
                             store_dirs,
+                            &unresolved,
                             &discovered_set,
                             &canon_roots,
                             i + 1,
@@ -1053,6 +1173,7 @@ fn audit_store(
     runner: &GitRunner,
     common_dir: &Path,
     store_dirs: &[PathBuf],
+    unresolved: &[PathBuf],
     discovered: &BTreeSet<PathBuf>,
     canon_roots: &[PathBuf],
     store_num: usize,
@@ -1271,21 +1392,29 @@ fn audit_store(
                     ),
                 }
             }
-            // Claims come from the `.git` files alone, so a folder that Git lists or that
-            // cannot be inspected still counts against a certain match.
-            let mut claims: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
-            for dir in store_dirs.iter().chain(wts.iter().map(|wt| &wt.path)) {
-                if let Some(registered) = foreign_registration(dir, common_dir) {
-                    claims
-                        .entry(registered)
-                        .or_default()
-                        .insert(canonical_path(dir));
+            // Claims come from disk alone, so a folder that Git lists, or that Git could not
+            // resolve or inspect, still counts against a certain match.
+            let mut claims: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+            let mut claims_complete = true;
+            let listed_paths = wts.iter().map(|wt| &wt.path);
+            for dir in store_dirs.iter().chain(listed_paths).chain(unresolved) {
+                match foreign_registration(dir, common_dir) {
+                    Ok(None) => {}
+                    Ok(Some(registered)) => {
+                        let claimants = claims.entry(registered).or_default();
+                        if !claimants.iter().any(|other| is_same_dir(other, dir)) {
+                            claimants.push(canonical_path(dir));
+                        }
+                    }
+                    // This folder could be a second claimant of any registration.
+                    Err(_) => claims_complete = false,
                 }
             }
             // A listed folder can hold another registration's checkout, after one worktree
             // is moved onto another's path. Its HEAD is the one its `.git` file leads to.
             for wt in &mut wts[..listed] {
-                if wt.bare || wt.prunable || foreign_registration(&wt.path, common_dir).is_none() {
+                let foreign = matches!(foreign_registration(&wt.path, common_dir), Ok(Some(_)));
+                if wt.bare || wt.prunable || !foreign {
                     continue;
                 }
                 match inspect_unlisted_checkout(runner, &wt.path, common_dir) {
@@ -1314,7 +1443,11 @@ fn audit_store(
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
             let checkouts: BTreeSet<PathBuf> =
                 discovered.iter().chain(&wt_canons).cloned().collect();
-            let moved = link_moved_worktrees(&wts, &wt_canons, &claims);
+            let moved = if claims_complete {
+                link_moved_worktrees(&wts, &wt_canons, &claims)
+            } else {
+                BTreeMap::new()
+            };
             let batch_tips: Option<BTreeMap<String, i64>> = {
                 let unique_oids: BTreeSet<&str> = wts
                     .iter()
@@ -1716,6 +1849,50 @@ fn compute_store_status(st: &StoreReport) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::{safe_branch_label, validate_base_ref};
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pointer_file_answers_at_once_for_anything_but_a_small_regular_file() {
+        use super::{MAX_POINTER_BYTES, read_pointer_file};
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::{fs, process::Command};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        let kind = |name: &str| read_pointer_file(&at(name)).map_err(|e| e.kind());
+
+        fs::write(at("file"), "gitdir: x\n").unwrap();
+        assert_eq!(kind("file"), Ok(Some(b"gitdir: x\n".to_vec())));
+        assert_eq!(kind("missing"), Ok(None));
+        assert_eq!(kind("file/below"), Ok(None));
+        symlink(at("missing"), at("dangling")).unwrap();
+        assert_eq!(kind("dangling"), Ok(None));
+
+        let fifo = Command::new("mkfifo").arg(at("fifo")).status().unwrap();
+        assert!(fifo.success());
+        fs::create_dir(at("dir")).unwrap();
+        symlink("/dev/zero", at("device")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        for name in ["fifo", "dir", "device", "socket"] {
+            assert_eq!(kind(name), Err(ErrorKind::InvalidData), "{name}");
+        }
+        symlink(at("loop"), at("loop")).unwrap();
+        assert!(kind("loop").is_err());
+
+        fs::write(at("locked"), "x").unwrap();
+        fs::set_permissions(at("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read it anyway.
+        if fs::File::open(at("locked")).is_err() {
+            assert_eq!(kind("locked"), Err(ErrorKind::PermissionDenied));
+        }
+
+        let large = fs::File::create(at("large")).unwrap();
+        large.set_len(MAX_POINTER_BYTES).unwrap();
+        assert!(kind("large").is_ok());
+        large.set_len(MAX_POINTER_BYTES + 1).unwrap();
+        assert_eq!(kind("large"), Err(ErrorKind::FileTooLarge));
+    }
 
     #[test]
     fn validate_base_ref_accepts_valid_and_rejects_invalid() {

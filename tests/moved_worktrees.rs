@@ -136,8 +136,8 @@ fn assert_unlinked(report: &Report) {
         let json = json_entry(report, &wt.worktree_id);
         assert!(json.get("moved_to").is_none());
         if wt.stale {
-            assert!(json.get("head").is_none());
-            assert!(json.get("tip_committed_unix").is_none());
+            assert!(json["head"].is_object(), "{json}");
+            assert!(json["tip_committed_unix"].is_i64(), "{json}");
         }
     }
 }
@@ -219,6 +219,34 @@ fn deleted_worktree_is_reported_as_missing() {
         "{short}"
     );
     assert!(!short.contains("moved"), "{short}");
+}
+
+#[test]
+fn recorded_values_that_no_longer_exist_are_omitted_without_a_new_failure() {
+    let fx = Fixture::new();
+    let branch = fx.add_worktree("branch-gone", false);
+    let commit = fx.add_worktree("commit-gone", true);
+    let live = fx.add_worktree("live", false);
+    fs::remove_dir_all(&branch).unwrap();
+    fs::remove_dir_all(&commit).unwrap();
+    git(&fx.app, &["update-ref", "-d", "refs/heads/branch-gone"]);
+    fs::write(
+        fx.app.join(".git/worktrees/commit-gone/HEAD"),
+        format!("{}\n", "1".repeat(40)),
+    )
+    .unwrap();
+
+    let report = fx.scan();
+    assert_eq!(report.exit_code, 1);
+    for path in [&branch, &commit] {
+        let wt = entry(&report, path);
+        let json = json_entry(&report, &wt.worktree_id);
+        assert!(json.get("head").is_none(), "{json}");
+        assert!(json.get("tip_committed_unix").is_none(), "{json}");
+        assert_eq!(json["findings"].as_array().unwrap().len(), 1);
+    }
+    let id = &entry(&report, &live).worktree_id;
+    assert!(json_entry(&report, id)["tip_committed_unix"].is_i64());
 }
 
 #[test]

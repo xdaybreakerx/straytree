@@ -1028,6 +1028,15 @@ fn inspect_store_stashes(
     parse_rev_list_count(&cnt_out)
 }
 
+/// The committer time of a missing entry's recorded commit, if the store still has it.
+/// Asked one at a time: a missing object would fail the batch for every other entry.
+fn recorded_tip(runner: &GitRunner, dir: &Path, oid: &str) -> Option<i64> {
+    let out = runner
+        .run_bytes(dir, &["log", "--no-walk", "--format=%H%x09%ct", oid, "--"])
+        .ok()?;
+    parse_commit_timestamps(&out).ok()?.get(oid).copied()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_store(
     runner: &GitRunner,
@@ -1254,12 +1263,10 @@ fn audit_store(
                 let unique_oids: BTreeSet<&str> = wts
                     .iter()
                     .zip(&wt_canons)
-                    .enumerate()
-                    .filter(|(idx, (wt, canon))| {
-                        let present = !wt.prunable && canon.exists();
-                        !wt.bare && !wt.head_unborn && (present || moved.contains_key(idx))
+                    .filter(|(wt, canon)| {
+                        !wt.bare && !wt.prunable && canon.exists() && !wt.head_unborn
                     })
-                    .filter_map(|(_, (wt, _))| wt.head_oid.as_deref())
+                    .filter_map(|(wt, _)| wt.head_oid.as_deref())
                     .collect();
                 if unique_oids.is_empty() {
                     None
@@ -1332,24 +1339,26 @@ fn audit_store(
                         Severity::Review,
                         Certainty::Confirmed,
                     ));
-                    if wtr.moved_to.is_some() {
-                        // Report what the registration records, so the entry can be matched.
+                    // Report what the registration still records, so the entry can be matched.
+                    // A commit or branch that is gone is left out, not reported as a failure.
+                    let tip = wt
+                        .head_oid
+                        .as_deref()
+                        .filter(|_| !wt.head_unborn)
+                        .and_then(|oid| {
+                            let known = batch_tips.as_ref().and_then(|map| map.get(oid));
+                            known
+                                .copied()
+                                .or_else(|| recorded_tip(runner, entry_dir, oid))
+                        });
+                    if let Some(ts) = tip {
+                        wtr.tip_committed = TipTimestamp::Unix(ts);
                         if wt.detached {
                             wtr.head = WorktreeHead::Detached;
                         }
-                        if let Some(ts) = wt
-                            .head_oid
-                            .as_deref()
-                            .and_then(|oid| batch_tips.as_ref()?.get(oid))
-                        {
-                            wtr.tip_committed = TipTimestamp::Unix(*ts);
-                        }
-                        worktrees.push(wtr);
-                        wt_branch_refs.push((wt.branch, wt.head_unborn));
-                        continue;
                     }
                     worktrees.push(wtr);
-                    wt_branch_refs.push((None, false));
+                    wt_branch_refs.push((wt.branch, wt.head_unborn));
                     continue;
                 }
 
@@ -1556,7 +1565,16 @@ fn audit_store(
     // Populate branch HEAD metadata and outside-cached count for active non-detached worktrees.
     if !worktree_list_failed {
         for (wtr, (wt_br_ref, head_unborn)) in worktrees.iter_mut().zip(wt_branch_refs) {
-            if wtr.bare || (wtr.stale && wtr.moved_to.is_none()) || wtr.detached {
+            if wtr.bare || wtr.detached {
+                continue;
+            }
+            if wtr.stale {
+                // Only the recorded branch name; there are no files or commits to count.
+                if matches!(wtr.tip_committed, TipTimestamp::Unix(_))
+                    && let Some((meta, _)) = wt_br_ref.and_then(|r| branch_lookup.get(&r))
+                {
+                    wtr.head = WorktreeHead::Branch(meta.clone());
+                }
                 continue;
             }
             if head_unborn {

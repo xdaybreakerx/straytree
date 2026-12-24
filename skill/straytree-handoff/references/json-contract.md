@@ -133,8 +133,8 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | :--- | :--- | :--- |
 | top level | `base` | Present with `--base`: `{label?, present_in_stores, absent_in_stores}`. `label` is omitted under `--redact` |
 | `stores[]` | `branches[]` | One per local branch in `br-NN` order: `{branch_id, label?, worktree_id?, has_upstream, outside_cached_count, tip_committed_unix, vs_base?}` |
-| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}`. On a `stale` entry only with `moved_to`, as recorded by the registration |
-| `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given. A `stale` entry has no `vs_base`, and has `tip_committed_unix` only with `moved_to` |
+| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}`. On a `stale` entry, as recorded by the registration; omitted when that branch or commit no longer exists |
+| `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given. A `stale` entry has no `vs_base`; its `tip_committed_unix` is omitted, never `null`, when the recorded commit or branch no longer exists |
 | `findings[]` | `branch` | `{branch_id, label?, worktree_id?}` on branch-scoped findings. Join to `store.branches[]` by `branch_id` |
 | `findings[]` | `dirty_breakdown` | `{total, tracked, staged, unstaged, staged_and_unstaged, conflicts, untracked, untracked_dirs}`; `total == count` |
 | `findings[]` | `failure_context` | Stable snake_case reason on every `git_command_failed`, such as `stash_check`, `fetch_refspec_check`, `base_comparison` or `tip_timestamp_check` |

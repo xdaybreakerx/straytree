@@ -495,8 +495,8 @@ fn schema_0_3_fields_across_complex_workspace() {
         assert_eq!(det_wt["tip_committed_unix"], json!(ts + 1_000));
 
         let stale_wt = s2_wts.iter().find(|w| w["stale"] == true).unwrap();
-        assert!(stale_wt.get("head").is_none());
-        assert!(stale_wt.get("tip_committed_unix").is_none());
+        assert!(stale_wt["head"].is_object());
+        assert!(stale_wt["tip_committed_unix"].is_i64());
 
         // Store 3 (bare hub + linked worktree)
         let s3_wts = stores[2]["worktrees"].as_array().unwrap();

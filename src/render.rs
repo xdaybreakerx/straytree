@@ -101,7 +101,7 @@ pub const FAILURE_CONTEXT_PHRASES: &[(&str, &str)] = &[
     ),
     (
         "status_skipped_repo_filter",
-        "git status skipped (repo has configured git filter)",
+        "files not checked (Git filter configured)",
     ),
     ("status_check", "git status failed"),
     (
@@ -146,9 +146,7 @@ pub fn failure_context_base_phrase(ctx: FailureContext) -> &'static str {
         FailureContext::WorktreeListCheck => "could not list worktrees",
         FailureContext::BranchListCheck => "could not list branches",
         FailureContext::BranchCommitCheck => "could not check branch commits against remotes",
-        FailureContext::StatusSkippedRepoFilter => {
-            "git status skipped (repo has configured git filter)"
-        }
+        FailureContext::StatusSkippedRepoFilter => "files not checked (Git filter configured)",
         FailureContext::StatusCheck => "git status failed",
         FailureContext::DetachedCommitCheck => "could not check detached commits against remotes",
         FailureContext::BaseComparison => "could not compare against base ref",
@@ -1113,17 +1111,19 @@ fn render_store_overview(
     let _ = writeln!(out);
 }
 
-fn reconstruct_unredacted_command(report: &Report, verbose: bool) -> String {
+/// `view` is the output option that prints IDs next to their paths and labels.
+fn reconstruct_unredacted_command(report: &Report, view: Option<&'static str>) -> String {
     let mut parts: Vec<&str> = vec!["straytree"];
+    // A timeout decides which checks finish, and so what is numbered. `--jobs` does not.
+    let timeout = report.timeout_secs.map(|secs| format!("--timeout {secs}"));
+    parts.extend(timeout.as_deref());
     if report.collectors.weight != CollectorStatus::NotRequested {
         parts.push("--weight");
     }
     if report.collectors.processes != CollectorStatus::NotRequested {
         parts.push("--processes");
     }
-    if verbose {
-        parts.push("--verbose");
-    }
+    parts.extend(view);
     if report.base_label.is_some() {
         parts.push("--base <ref>");
     }
@@ -1319,6 +1319,72 @@ pub fn format_finding_plain(
         body
     }
 }
+
+/// Whether commits in this store were counted against cached remote-tracking refs.
+fn remote_compared(st: &StoreReport) -> bool {
+    let no_comparison = st.findings.iter().any(|f| {
+        matches!(
+            f.code,
+            EvidenceCode::MissingRemote | EvidenceCode::MissingFetchRefspec
+        ) || matches!(
+            f.failure_context,
+            Some(FailureContext::RemoteListCheck | FailureContext::FetchRefspecCheck)
+        )
+    });
+    let counted = |c: OutsideCachedCount| matches!(c, OutsideCachedCount::Count(_));
+    !no_comparison
+        && (st.branches.iter().any(|b| counted(b.outside_cached))
+            || st.worktrees.iter().any(|w| counted(w.outside_cached)))
+}
+
+/// One phrase for a branch without an upstream, including what is known about its commits.
+fn format_short_missing_upstream(
+    st: &StoreReport,
+    br: &BranchMeta,
+    redacted: bool,
+    include_branch: bool,
+) -> String {
+    let count = st
+        .branches
+        .iter()
+        .find(|b| b.meta.branch_id == br.branch_id)
+        .map(|b| b.outside_cached);
+    let body = match count {
+        Some(OutsideCachedCount::Count(n)) if n > 0 => format!(
+            "{n} {} not on any remote, no upstream set",
+            plural(n, "commit", "commits")
+        ),
+        // Zero means nothing if there was no usable remote to compare with.
+        Some(OutsideCachedCount::Count(0)) if remote_compared(st) => {
+            "no upstream set, 0 commits not on any remote".to_owned()
+        }
+        _ => "no upstream set, unpushed commits unknown".to_owned(),
+    };
+    if include_branch {
+        format!("{body} ({})", branch_display_name(br, redacted))
+    } else {
+        body
+    }
+}
+
+/// Whether anything reported for this store was compared with cached remote refs.
+/// Without such refs, what it says about remotes is simply true.
+fn used_cached_refs(st: &StoreReport) -> bool {
+    let counted = |c: OutsideCachedCount| matches!(c, OutsideCachedCount::Count(_));
+    let compared = |b: BaseComparison| matches!(b, BaseComparison::Compared(_));
+    st.may_have_cached_remote_refs
+        && (st
+            .branches
+            .iter()
+            .any(|b| counted(b.outside_cached) || compared(b.vs_base))
+            || st
+                .worktrees
+                .iter()
+                .any(|w| counted(w.outside_cached) || compared(w.vs_base)))
+}
+
+/// The footer explains these rows once.
+const SUBMODULE_FILES_SKIPPED: &str = "submodule files not checked (possible Git filter)";
 
 fn format_short_processes(procs: &[ProcessInfo], proc_status: CollectorStatus) -> String {
     let mut parts = Vec::new();
@@ -1526,6 +1592,8 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
     let mut nothing_found: Vec<(String, String)> = Vec::new();
     let mut nothing_found_has_collector_facts = false;
 
+    let compared_with_remotes = report.stores.iter().any(used_cached_refs);
+    let mut has_skipped_files = false;
     let mut has_unpushed_finding = false;
     let mut has_process_unavailable = false;
 
@@ -1567,7 +1635,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     continue;
                 }
                 if f.code == EvidenceCode::DetachedTipOutsideCachedRefs {
-                    has_unpushed_finding = true;
+                    has_unpushed_finding |= st.may_have_cached_remote_refs;
                     wt_has_detached_phrase[idx] = true;
                 }
                 if f.code == EvidenceCode::InaccessiblePath {
@@ -1580,6 +1648,14 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     && !wt.live_processes.is_empty()
                 {
                     format_short_processes(&wt.live_processes, report.collectors.processes)
+                } else if f.failure_context == Some(FailureContext::StatusSkippedRepoFilter) {
+                    has_skipped_files = true;
+                    // The repository's own filter skips the whole check; a submodule's does not.
+                    if wt.inspection == WorktreeInspection::SkippedRepoFilter {
+                        format_finding_plain(f, report.redacted, true, false)
+                    } else {
+                        SUBMODULE_FILES_SKIPPED.to_owned()
+                    }
                 } else {
                     format_finding_plain(f, report.redacted, true, false)
                 };
@@ -1608,7 +1684,15 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                 continue;
             }
             if f.code == EvidenceCode::BranchOutsideCachedRefs {
-                has_unpushed_finding = true;
+                has_unpushed_finding |= st.may_have_cached_remote_refs;
+                // The missing-upstream phrase for this branch already gives the count.
+                let id = f.branch.as_ref().map(|b| &b.branch_id);
+                if st.findings.iter().any(|other| {
+                    other.code == EvidenceCode::BranchMissingUpstream
+                        && other.branch.as_ref().map(|b| &b.branch_id) == id
+                }) {
+                    continue;
+                }
             }
             if f.code == EvidenceCode::ProcessInspectionUnavailable {
                 has_process_unavailable = true;
@@ -1618,7 +1702,11 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                 if let Some(wt_id) = br.worktree_id.as_deref()
                     && let Some(&idx) = wt_id_to_idx.get(wt_id)
                 {
-                    let phrase = format_finding_plain(f, report.redacted, true, false);
+                    let phrase = if f.code == EvidenceCode::BranchMissingUpstream {
+                        format_short_missing_upstream(st, br, report.redacted, true)
+                    } else {
+                        format_finding_plain(f, report.redacted, true, false)
+                    };
                     match f.severity {
                         Severity::Review => wt_review[idx].push(phrase),
                         Severity::Unknown => wt_unknown[idx].push(phrase),
@@ -1637,7 +1725,11 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                                 .copied()
                                 .unwrap_or(BaseComparison::NotRequested),
                         });
-                    let phrase = format_finding_plain(f, report.redacted, false, false);
+                    let phrase = if f.code == EvidenceCode::BranchMissingUpstream {
+                        format_short_missing_upstream(st, br, report.redacted, false)
+                    } else {
+                        format_finding_plain(f, report.redacted, false, false)
+                    };
                     match f.severity {
                         Severity::Review => entry.review.push(phrase),
                         Severity::Unknown => entry.unknown.push(phrase),
@@ -1869,10 +1961,15 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
 
     // Footer: relevant caveats once, sessions caveat always, summary line, More hint
     let _ = writeln!(out);
-    if has_unpushed_finding || report.base_label.is_some() {
+    if compared_with_remotes {
+        let squash = if has_unpushed_finding {
+            ", and unpushed commits may already be squash-merged or rebased"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "Compared with your last fetch only. Nothing was fetched, and unpushed commits may already be squash-merged or rebased."
+            "Compared with your last fetch only. Nothing was fetched{squash}."
         );
     }
     if report.collectors.weight != CollectorStatus::NotRequested {
@@ -1887,11 +1984,17 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
             "Process matches show working directory only, not which agent or task owns them."
         );
     }
+    if has_skipped_files {
+        let _ = writeln!(
+            out,
+            "Straytree doesn't run programs a repository names for Git. If you trust a skipped repository and its submodules, run git status there."
+        );
+    }
     if report.redacted && !report.stores.is_empty() {
         let _ = writeln!(
             out,
             "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: {}",
-            reconstruct_unredacted_command(report, false)
+            reconstruct_unredacted_command(report, Some("--json"))
         );
     }
     let _ = writeln!(
@@ -1909,7 +2012,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
     );
     let _ = writeln!(
         out,
-        "More: --verbose for details and commands, --json for tools."
+        "More: --verbose for details and commands, --json for tools, --help for other options."
     );
 
     out
@@ -2262,7 +2365,7 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
         let _ = writeln!(
             out,
             "To map them, run the same command locally without --redact: {}",
-            reconstruct_unredacted_command(report, verbose)
+            reconstruct_unredacted_command(report, verbose.then_some("--verbose"))
         );
     }
 
@@ -2289,14 +2392,16 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::model::{
-        BaseComparison, BaseStoreStatus, OutsideCachedCount, Severity, StoreReport, TipTimestamp,
+        BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, Certainty, EvidenceCode,
+        FailureContext, Finding, OutsideCachedCount, Severity, StoreReport, TipTimestamp,
         WorktreeHead, WorktreeInspection, WorktreeReport,
     };
 
     use super::{
         ALL_EVIDENCE_CODES, ALL_FAILURE_CONTEXTS, EVIDENCE_PHRASES, FAILURE_CONTEXT_PHRASES,
         PathDisplayContext, evidence_base_phrase, failure_context_base_phrase, format_display_path,
-        format_overview_path_cell, format_relative_age, sanitize_table_cell, store_label,
+        format_overview_path_cell, format_relative_age, format_short_missing_upstream,
+        sanitize_table_cell, store_label,
     };
 
     #[test]
@@ -2389,6 +2494,7 @@ mod tests {
             branch_list_failed: false,
             worktree_list_failed: false,
             base_status: BaseStoreStatus::NotRequested,
+            may_have_cached_remote_refs: true,
             main_worktree_path: Some(PathBuf::from(dirty_root)),
         };
         let wt = WorktreeReport {
@@ -2523,5 +2629,66 @@ mod tests {
             ),
             "~/.t3/wt"
         );
+    }
+
+    #[test]
+    fn zero_unpushed_is_claimed_only_after_a_usable_comparison() {
+        let meta = BranchMeta {
+            branch_id: "br-01".to_owned(),
+            branch_key: None,
+            label: None,
+            worktree_id: None,
+        };
+        // Another branch was counted, so the store as a whole was compared.
+        let other = BranchMeta {
+            branch_id: "br-02".to_owned(),
+            ..meta.clone()
+        };
+        let branch = |meta: &BranchMeta, outside_cached| BranchOverview {
+            meta: meta.clone(),
+            has_upstream: false,
+            worktree_list_unknown: false,
+            outside_cached,
+            tip_committed: TipTimestamp::Unknown,
+            vs_base: BaseComparison::NotRequested,
+        };
+        let store = |outside_cached, findings| StoreReport {
+            store_id: "store-01".to_owned(),
+            store_key: None,
+            path: None,
+            status: Severity::Review,
+            last_fetch_age_days: None,
+            stashes: None,
+            worktrees: Vec::new(),
+            findings,
+            branches: vec![
+                branch(&meta, outside_cached),
+                branch(&other, OutsideCachedCount::Count(0)),
+            ],
+            branch_list_failed: false,
+            worktree_list_failed: false,
+            base_status: BaseStoreStatus::NotRequested,
+            may_have_cached_remote_refs: true,
+            main_worktree_path: None,
+        };
+        let phrase = |st: &StoreReport| format_short_missing_upstream(st, &meta, true, false);
+        let zero = "no upstream set, 0 commits not on any remote";
+        let unknown = "no upstream set, unpushed commits unknown";
+        let finding = |code| Finding::simple(code, Severity::Unknown, Certainty::Unavailable);
+
+        let compared = store(OutsideCachedCount::Count(0), Vec::new());
+        assert_eq!(phrase(&compared), zero);
+        let uncounted = store(OutsideCachedCount::Unknown, Vec::new());
+        assert_eq!(phrase(&uncounted), unknown);
+
+        for failure in [
+            finding(EvidenceCode::MissingRemote),
+            finding(EvidenceCode::MissingFetchRefspec),
+            finding(EvidenceCode::GitCommandFailed).with_failure(FailureContext::RemoteListCheck),
+            finding(EvidenceCode::GitCommandFailed).with_failure(FailureContext::FetchRefspecCheck),
+        ] {
+            let st = store(OutsideCachedCount::Count(0), vec![failure.clone()]);
+            assert_eq!(phrase(&st), unknown, "{failure:?}");
+        }
     }
 }

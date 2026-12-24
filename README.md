@@ -6,26 +6,35 @@
 
 Find the work left behind after parallel coding sessions.
 
-Straytree is a local, read-only Git workspace auditor. Start with a project directory and it follows registered worktrees, including checkouts outside that directory. It reports dirty files, detached commits, stale registrations and shared stashes. Optional checks show cache sizes and processes whose working directories match a checkout.
+Straytree is a command-line tool that looks through your Git repositories and worktrees and lists:
 
-## Try the Rust prototype
+- commits that are not on any remote, as of your last fetch
+- uncommitted and untracked files
+- detached commits
+- stale worktree registrations
+- stashes, which all worktrees of a repository share
 
-With Git and Rust 1.88 or newer, build from the repository root.
+It runs locally and is read-only. It follows registered worktrees, including checkouts outside the directory you name. It can also show cache sizes and the processes running in each checkout.
+
+## Install
+
+You need Git and Rust 1.88 or newer. From a local checkout of this repository:
 
 ```sh
-cargo build --release --locked
-target/release/straytree --help
+cargo install --path . --locked
 ```
 
-Replace the example directory with a trusted workspace. Default output is a short grouped summary for humans; pass `--verbose` for full per-repo tables, finding codes and inspection commands, or `--json` (schema `0.3`) for tools.
+To build without installing, run `cargo build --release --locked` and use `target/release/straytree`.
+
+## Check your work
+
+Name one or more directories that you trust. With none, Straytree scans the current directory.
 
 ```sh
-target/release/straytree ~/repos
-target/release/straytree --verbose ~/repos
-target/release/straytree --weight --processes --json --redact ~/repos
+straytree ~/repos
 ```
 
-Example default output:
+The default output is a short summary, grouped by what needs a look:
 
 ```text
 Straytree · ~/repos · 2 repos, 4 worktrees
@@ -44,6 +53,71 @@ Straytree can't tell whether an agent or person is still using a worktree.
 More: --verbose for details and commands, --json for tools.
 ```
 
+## See more detail
+
+Add options before or after the directories.
+
+```sh
+straytree --verbose --base origin/main ~/repos
+straytree --weight --processes ~/repos
+```
+
+| Option | What it does |
+|---|---|
+| **More information** | |
+| `--verbose` | Shows tables for each repository, finding codes, clean repositories and commands to inspect each finding. |
+| `--base <REF>` | Shows how far branches and checkouts are ahead of or behind a local ref, such as `origin/main`. Informational only. |
+| `--weight` | Shows the size of known dependency and build cache folders in each worktree. Actual disk savings may vary. |
+| `--processes` | Shows processes whose working directory is in a worktree, and their listening ports. |
+| **Sharing and scripts** | |
+| `--redact` | Hides paths, branch names and base refs. |
+| `--json` | Writes the report as JSON. |
+| `--identity-key <FILE>` | Adds keys to the JSON that stay the same across scans. |
+| **Settings** | |
+| `--config <FILE>` | Reads a [config file](#config-file). |
+| `--timeout <SECONDS>` | Limits each Git command. Default 10. A check that times out is reported as incomplete. |
+| `--jobs <N>` | Sets how many repositories are checked at once. Default: your CPU count, up to 8. |
+| `--color <WHEN>` | `auto` (default), `always` or `never`. |
+
+Run `straytree --help` for the full list.
+
+### Config file
+
+Straytree reads a config file only when you pass it with `--config`. It never loads one by itself. The file is a JSON object, and every key is optional.
+
+```json
+{
+  "exclude_dirs": ["vendor"],
+  "extra_rebuildable_dirs": [".cache"],
+  "extra_local_config_patterns": ["*.secret"],
+  "default_timeout_secs": 30,
+  "default_jobs": 4
+}
+```
+
+```sh
+straytree --config straytree.json ~/repos
+```
+
+| Key | What it does | Default |
+|---|---|---|
+| `exclude_dirs` | Folder names, not paths, to skip when looking for repositories. | none |
+| `extra_rebuildable_dirs` | More folder names to treat as caches, like `node_modules`. The search skips them unless they are checkouts, and `--weight` counts them. | none |
+| `extra_local_config_patterns` | More names of ignored files or folders to report as possible local config. A `*` works at the start or end of a pattern. Names such as `.env*`, `*.pem` and `*.key` are already reported. | none |
+| `default_timeout_secs` | Same as `--timeout`, which overrides it. `0` means the default. | 10 |
+| `default_jobs` | Same as `--jobs`, which overrides it. `0` means the default. | CPU count, up to 8 |
+
+An unknown key is an error, so a misspelled setting cannot be silently ignored.
+
+## Use it from agents and scripts
+
+```sh
+straytree --json ~/repos
+straytree --weight --processes --json --redact ~/repos
+```
+
+`--json` writes the report to stdout using schema `0.3`. Read the [JSON contract](skill/straytree-handoff/references/json-contract.md) before you parse it. The [handoff skill](skill/straytree-handoff/SKILL.md) shows an agent how to use it.
+
 | Exit | Meaning |
 |---|---|
 | 0 | Requested checks completed with no review findings in scope. |
@@ -52,9 +126,15 @@ More: --verbose for details and commands, --json for tools.
 | 64 | Usage error. No scan was performed and stdout is empty. |
 | 78 | Configuration or key-file error, including an unknown key in the config file. No scan was performed and stdout is empty. |
 
-Remote comparisons use cached refs. A squash merge or rebase can leave a commit outside those refs. A clean scan cannot establish backup coverage or deletion safety. A process match shows location, not which agent started it.
+`--redact` hides paths and branch names. Review output before sharing it, especially process names, PIDs and ports.
 
-Redaction hides paths and branch names. Review output before sharing it, especially process names, PIDs and ports. Positional IDs such as `store-01` apply to one scan; pass `--identity-key FILE` for keys that stay stable across scans.
+IDs such as `store-01` apply to one scan. To compare scans, pass the same `--identity-key` file each time. It must hold at least 16 bytes. Keep it private and apart from your reports.
+
+## What a report cannot tell you
+
+- Remote comparisons use cached refs. Nothing is fetched. A squash merge or rebase can leave a commit outside those refs.
+- A clean scan does not prove that work is backed up or safe to delete.
+- A process match shows where a process is running, not which agent or person started it.
 
 ## What a scan covers
 
@@ -63,7 +143,7 @@ A scan finds every checkout under the directories you name, including clones and
 A scan does not look for repositories in:
 
 - dependency and cache folders such as `node_modules` and `.venv`, or `build`, `dist` and `target` inside a checkout
-- folders named by `exclude_dirs` in your config file
+- folders named by `exclude_dirs` in your [config file](#config-file)
 - bare repositories stored inside a checkout, because their config can arrive with a clone
 - worktrees outside the directories you name, beyond the worktree itself
 
@@ -75,7 +155,8 @@ Scans block the hooks, filters, signature verifiers and similar programs that re
 
 ## Project status
 
-Private and unreleased, under the [MIT licence](LICENSE). CI tests it on macOS and x86-64 Linux.
-Read the [JSON contract](skill/straytree-handoff/references/json-contract.md) and
-[handoff skill](skill/straytree-handoff/SKILL.md) for integration guidance.
-See [contributing](CONTRIBUTING.md) for local checks and [security](SECURITY.md) for reporting issues.
+Unreleased, and the repository is private for now. [MIT licence](LICENSE).
+
+CI tests macOS, and Linux on x86-64. Windows is untested.
+
+Report bugs and ask questions in GitHub issues. See [security](SECURITY.md) before reporting a security problem, and [contributing](CONTRIBUTING.md) for local checks.

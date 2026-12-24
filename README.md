@@ -71,7 +71,7 @@ app · last fetch 3 days ago
            git -C ~/repos/app log --oneline refs/heads/spike --not --remotes
 ```
 
-The commands only read, and work from any folder. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. With `--redact`, IDs replace paths and names and there are no commands.
+The commands only read, and work from any folder. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. Where a folder is missing, replaced or not confirmed as that worktree, no command runs in it: the recorded commit is listed from the repository by its ID. A replaced registration gets its own row, marked `(old registration)` or `(stale registration)`. With `--redact`, IDs replace paths and names and there are no commands.
 
 Add options before or after the directories.
 
@@ -156,7 +156,7 @@ IDs such as `store-01` apply to one scan. To compare scans, pass the same `--ide
 
 ## What a scan covers
 
-A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered.
+A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and reported as moved from its old path, where Git still has it registered. If a registered folder does not hold that worktree's checkout, but another worktree, another repository or no checkout at all, the scan also reports what the old registration records, including detached commits that are not on any remote.
 
 A scan does not look for repositories in:
 

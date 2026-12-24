@@ -3,14 +3,14 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use thiserror::Error;
 
 use crate::collectors::{canonical_path, is_possible_local_config};
-use crate::model::{BaseAheadBehind, DirtyBreakdown};
+use crate::model::{BaseAheadBehind, DirtyBreakdown, Replacement};
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -133,6 +133,7 @@ pub struct GitRunner {
     pub git_bin: PathBuf,
     /// The user's own `core.excludesFile`, applied to `git status`.
     user_excludes_file: Option<OsString>,
+    inspected: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
 /// Settings in one repository's config that change how `git status` may be run.
@@ -148,6 +149,7 @@ impl GitRunner {
             timeout,
             git_bin: PathBuf::from("git"),
             user_excludes_file: None,
+            inspected: Arc::default(),
         }
     }
 
@@ -156,7 +158,23 @@ impl GitRunner {
             timeout,
             git_bin,
             user_excludes_file: None,
+            inspected: Arc::default(),
         }
+    }
+
+    fn record(&self, dir: &Path) {
+        self.inspected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.to_path_buf());
+    }
+
+    /// Every directory `git` was run in or sent into, for checks that span repositories.
+    pub fn inspected_dirs(&self) -> BTreeSet<PathBuf> {
+        self.inspected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Reads `core.excludesFile` from the user's own Git config, the one setting taken from
@@ -186,6 +204,7 @@ impl GitRunner {
         // Status can invoke clean/process drivers even with hooks and fsmonitor disabled.
         // It also runs a second `git status` in each submodule, which reads that
         // submodule's own config.
+        self.record(dir);
         let mut excludes_file = None;
         if args.first() == Some(&"status") {
             let config = self.status_config(dir)?;
@@ -280,6 +299,8 @@ impl GitRunner {
                         .into_iter()
                         .map(|link| repo.join(link))
                         .filter(|path| std::fs::symlink_metadata(path.join(".git")).is_ok())
+                        // `git status` looks into each of these, even one not listed itself.
+                        .inspect(|path| self.record(path))
                         .collect::<Vec<PathBuf>>()
                 })
         };
@@ -767,6 +788,9 @@ pub struct PorcelainWorktree {
     pub head_unborn: bool,
     pub head_oid: Option<String>,
     pub branch: Option<String>,
+    /// Never set by Git: the folder no longer holds this registration's checkout, and these
+    /// fields are what the registration still records.
+    pub replaced: Option<Replacement>,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -816,6 +840,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 head_unborn: false,
                 head_oid: None,
                 branch: None,
+                replaced: None,
             });
             continue;
         }

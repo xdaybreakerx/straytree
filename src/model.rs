@@ -399,6 +399,17 @@ pub enum WorktreeInspection {
     SkippedStale,
     SkippedRepoFilter,
     StatusFailed,
+    /// The folder is not confirmed as this registration's checkout, so Git was not run in it.
+    Unconfirmed,
+}
+
+/// Why an existing folder no longer holds the checkout of the registration that lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replacement {
+    /// Another checkout of this repository is there.
+    SameRepository,
+    OtherRepository,
+    NotACheckout,
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +434,20 @@ pub struct WorktreeReport {
     pub vs_base: BaseComparison,
     /// `worktree_id` in the same store that this missing registration's folder moved to.
     pub moved_to: Option<String>,
+    pub replaced: Option<Replacement>,
+    /// `worktree_id` in the same store of the checkout now in this registration's folder.
+    pub replaced_by: Option<String>,
+    /// The commit Git lists for this entry. Human output names it in commands where the
+    /// folder is not confirmed, so `HEAD` there cannot be used. Never serialised.
+    pub recorded_oid: Option<String>,
+}
+
+impl WorktreeReport {
+    /// Whether this is known to be the registration's own checkout. Without that, nothing
+    /// reported for it may come from running Git in the folder.
+    pub fn folder_confirmed(&self) -> bool {
+        !self.stale && self.inspection != WorktreeInspection::Unconfirmed
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -581,6 +606,8 @@ struct SerializedWorktree<'a> {
     stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     moved_to: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<&'a str>,
     reclaimable_cache_bytes: u64,
     live_process_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -737,6 +764,7 @@ fn serialize_worktree(wt: &WorktreeReport, redacted: bool) -> SerializedWorktree
         detached: wt.detached,
         stale: wt.stale,
         moved_to: wt.moved_to.as_deref(),
+        replaced_by: wt.replaced_by.as_deref(),
         reclaimable_cache_bytes: wt.reclaimable_cache_bytes,
         live_process_count: wt.live_process_count,
         live_processes: &wt.live_processes,

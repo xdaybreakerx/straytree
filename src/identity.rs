@@ -186,6 +186,23 @@ impl IdentityKey {
         )
     }
 
+    /// `worktrees[].worktree_key` of an entry with `replaced_by`, which shares its path with
+    /// the checkout now there:
+    /// HMAC-SHA256-128 over `"wt-replaced\0" || canon_common_dir || "\0" || canon_wt_path`.
+    pub fn replaced_worktree_key(&self, canon_common_dir: &Path, canon_wt_path: &Path) -> String {
+        let common_bytes = path_bytes(canon_common_dir);
+        let wt_bytes = path_bytes(canon_wt_path);
+        hmac_sha256_128_hex(
+            &self.bytes,
+            &[
+                b"wt-replaced\0",
+                common_bytes.as_ref(),
+                b"\0",
+                wt_bytes.as_ref(),
+            ],
+        )
+    }
+
     /// `branches[].branch_key` and `findings[].branch.branch_key`:
     /// HMAC-SHA256-128 over `"branch\0" || canon_common_dir || "\0" || raw_refname`.
     pub fn branch_key(&self, canon_common_dir: &Path, raw_refname: &str) -> String {

@@ -8,9 +8,11 @@ use std::time::Duration;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use straytree::audit::{AuditOptions, audit_roots};
-use straytree::model::{Certainty, EvidenceCode, Finding, Severity, StoreReport};
+use straytree::model::{Certainty, EvidenceCode, Finding, Report, Severity, StoreReport};
 use tempfile::TempDir;
 use walkdir::WalkDir;
+
+mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 
@@ -126,7 +128,7 @@ fn create_git_fault_shim(
         FaultMode::Exit(code) => format!(
             "echo 'SECRET_REPO_TOKEN_991 simulated git failure on {target_subcmd}' >&2\nexit {code}"
         ),
-        FaultMode::Timeout => "exec sleep 30".to_owned(),
+        FaultMode::Timeout => common::HANG.to_owned(),
         FaultMode::Malformed(payload_printf) => {
             format!("printf '{payload_printf}'\nexit 0")
         }
@@ -177,7 +179,23 @@ exec "{real_git}" "$@"
 
     fs::write(&shim_path, script).unwrap();
     fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::warm_up(&shim_path);
     shim_path
+}
+
+/// Scans with a fake Git. Only a hanging call gets the short limit.
+fn audit_fault(ws: &PathBuf, git_bin: PathBuf, mode: FaultMode<'_>) -> Report {
+    let roots = std::slice::from_ref(ws);
+    let opts = AuditOptions {
+        timeout: Some(Duration::from_secs(5)),
+        jobs: Some(1),
+        git_bin: Some(git_bin),
+        ..AuditOptions::default()
+    };
+    match mode {
+        FaultMode::Timeout => common::audit_hung(roots, opts),
+        _ => audit_roots(roots, &opts),
+    }
 }
 
 fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
@@ -366,19 +384,7 @@ fn gate_a_stash_list_failure_never_reports_false_clean_and_retains_dirty_finding
     ] {
         let shim_dir = root.join(format!("shim-stash-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "stash", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "stash {label} must exit 2");
         assert_eq!(rep.stores[0].status, Severity::Unknown, "stash {label}");
         assert_eq!(
@@ -419,19 +425,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-rev-parse-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "rev-parse", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "rev-parse {label} must exit 2");
         assert!(
             has_finding(&rep.unscoped_errors, EvidenceCode::GitCommandFailed),
@@ -448,19 +442,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-remote-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "remote", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "remote {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].findings,
@@ -516,19 +498,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-config-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "config", Some("--get-all"), mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "config {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].findings,
@@ -561,19 +531,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-foreach-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "for-each-ref", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "for-each-ref {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].findings,
@@ -603,19 +561,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-revlist-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "rev-list", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "rev-list {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].findings,
@@ -641,19 +587,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-worktree-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "worktree", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "worktree {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].findings,
@@ -681,19 +615,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-status-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "status", None, mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "status {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].worktrees[0].findings,
@@ -716,19 +638,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     ] {
         let shim_dir = root.join(format!("shim-detached-revlist-{label}"));
         let git_bin = create_git_fault_shim(&shim_dir, "rev-list", Some("HEAD"), mode);
-        let timeout = match mode {
-            FaultMode::Timeout => Duration::from_millis(500),
-            _ => Duration::from_secs(5),
-        };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                timeout: Some(timeout),
-                jobs: Some(1),
-                git_bin: Some(git_bin),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "detached rev-list {label} must exit 2");
         assert!(has_finding(
             &rep.stores[0].worktrees[0].findings,

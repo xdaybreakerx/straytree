@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, CollectorStatus,
-    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo, Report,
-    Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
+    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo,
+    Replacement, Report, Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection,
+    WorktreeReport,
 };
 
 /// All `EvidenceCode` variants in canonical order (for table-driven tests and cross-tool parity).
@@ -561,6 +562,62 @@ pub fn format_finding_plain(
     }
 }
 
+const FOLDER_UNCONFIRMED: &str = "folder not confirmed as this worktree; changed files not checked";
+
+fn status_not_run(wt: &WorktreeReport, f: &Finding) -> bool {
+    wt.inspection == WorktreeInspection::Unconfirmed
+        && f.failure_context == Some(FailureContext::StatusCheck)
+}
+
+/// A registration to report as replaced. One whose folder was found elsewhere is reported
+/// as moved instead.
+fn is_replaced(wt: &WorktreeReport) -> bool {
+    wt.replaced.is_some() && wt.moved_to.is_none()
+}
+
+/// What both views say about a registration whose folder no longer holds its checkout.
+/// A branch's commits are counted where the branch is listed.
+fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool) -> String {
+    // Nothing shows that another repository's checkout ever took over: a copied repository
+    // lists folders that never held its own.
+    let (lead, holds) = match wt.replaced {
+        Some(Replacement::OtherRepository) => (
+            "this registration points to another repository's checkout",
+            "it records",
+        ),
+        Some(Replacement::NotACheckout) => {
+            ("this folder is no longer a checkout", "the old one had")
+        }
+        _ => (
+            "another checkout now sits in this folder",
+            "the old one had",
+        ),
+    };
+    let unpushed = wt
+        .findings
+        .iter()
+        .find(|f| f.code == EvidenceCode::DetachedTipOutsideCachedRefs)
+        .and_then(|f| f.commit_count);
+    match (unpushed, &wt.head) {
+        (Some(n), _) => format!(
+            "{lead}; {holds} {n} {} not on any remote (detached, stale registration)",
+            plural(n, "commit", "commits")
+        ),
+        (None, WorktreeHead::Branch(br)) => {
+            let was = if wt.replaced == Some(Replacement::OtherRepository) {
+                "it records"
+            } else {
+                "the old one was on"
+            };
+            format!(
+                "{lead}; {was} branch {} (stale registration)",
+                branch_display_name(br, redacted)
+            )
+        }
+        _ => format!("{lead} (stale registration)"),
+    }
+}
+
 /// Whether commits in this store were counted against cached remote-tracking refs.
 fn remote_compared(st: &StoreReport) -> bool {
     let no_comparison = st.findings.iter().any(|f| {
@@ -708,18 +765,18 @@ fn short_worktree_name(
 }
 
 fn store_anchor_worktree_index(st: &StoreReport) -> Option<usize> {
+    // Repository-wide commands run here, so never in a folder that is missing or unconfirmed.
     if let Some(ref main_path) = st.main_worktree_path
-        && let Some(idx) = st
-            .worktrees
-            .iter()
-            .position(|w| !w.stale && w.canon_path.as_ref().is_some_and(|cp| cp == main_path))
+        && let Some(idx) = st.worktrees.iter().position(|w| {
+            w.folder_confirmed() && w.canon_path.as_ref().is_some_and(|cp| cp == main_path)
+        })
     {
         return Some(idx);
     }
     if let Some(idx) = st.worktrees.iter().position(|w| w.bare) {
         return Some(idx);
     }
-    st.worktrees.iter().position(|w| !w.stale)
+    st.worktrees.iter().position(|w| w.folder_confirmed())
 }
 
 fn render_aligned_rows(out: &mut String, rows: &[(String, String)]) {
@@ -1006,8 +1063,34 @@ fn worktree_row<'a>(
             && wt.inspection != WorktreeInspection::SkippedRepoFilter
         {
             fact = Fact::new(f.severity, SUBMODULE_FILES_SKIPPED, None);
+        } else if status_not_run(wt, f) {
+            fact = Fact::new(f.severity, FOLDER_UNCONFIRMED, None);
+        }
+        // `HEAD` in this folder may be another checkout's, so name the recorded commit.
+        if !wt.folder_confirmed() && fact.inspect == Some(Inspect::DetachedCommits) {
+            fact.inspect = wt.recorded_oid.clone().map(Inspect::Unpushed);
         }
         row.facts.push(fact);
+    }
+    // One phrase says what became of a replaced folder and what its registration holds.
+    if is_replaced(wt) {
+        let inspect = row
+            .facts
+            .iter()
+            .find_map(|f| match &f.inspect {
+                Some(i @ Inspect::Unpushed(_)) => Some(i.clone()),
+                _ => None,
+            })
+            .unwrap_or(Inspect::Worktrees);
+        row.facts.retain(|f| f.severity != Severity::Review);
+        row.facts.insert(
+            0,
+            Fact::new(
+                Severity::Review,
+                replaced_registration_phrase(wt, report.redacted),
+                Some(inspect),
+            ),
+        );
     }
     if wt.weight_incomplete && !wt.bare && !wt.stale {
         if wt.reclaimable_cache_bytes > 0 {
@@ -1293,10 +1376,51 @@ fn overview<'a>(report: &'a Report, path_ctx: &PathDisplayContext) -> Overview<'
 fn group_rows(overview: &Overview) -> Groups {
     let mut groups = Groups::default();
     for repo in &overview.repos {
-        for row in &repo.worktrees {
+        let replaced_into = |row: &Row| {
+            let now = row
+                .worktree
+                .filter(|wt| is_replaced(wt))?
+                .replaced_by
+                .as_deref()?;
+            repo.worktrees
+                .iter()
+                .position(|r| r.worktree.is_some_and(|wt| wt.worktree_id == now))
+        };
+        for (idx, row) in repo.worktrees.iter().enumerate() {
+            if replaced_into(row).is_some() {
+                continue;
+            }
             let mut review = row.phrases(Severity::Review);
             let mut unknown = row.phrases(Severity::Unknown);
-            let extras: Vec<String> = row.tags.iter().chain(&row.collected).cloned().collect();
+            let mut tags = row.tags.clone();
+            let replaced = repo
+                .worktrees
+                .iter()
+                .filter(|old| replaced_into(old) == Some(idx));
+            let own = row.worktree.is_some_and(is_replaced).then_some(row);
+            if let Some(wt) = own.and_then(|r| r.worktree) {
+                let which = if wt.replaced == Some(Replacement::OtherRepository) {
+                    "stale"
+                } else {
+                    "old"
+                };
+                for phrase in &mut unknown {
+                    *phrase = format!("{which} registration: {phrase}");
+                }
+            }
+            for old in replaced {
+                review.extend(old.phrases(Severity::Review));
+                unknown.extend(
+                    old.phrases(Severity::Unknown)
+                        .into_iter()
+                        .map(|phrase| format!("old registration: {phrase}")),
+                );
+                // The phrase already says `detached` where it reports commits.
+                if old.facts.iter().any(|f| f.full.contains("(detached")) {
+                    tags.retain(|t| t != "detached");
+                }
+            }
+            let extras: Vec<String> = tags.iter().chain(&row.collected).cloned().collect();
             if review.is_empty() && unknown.is_empty() {
                 groups.nothing_found_has_collector_facts |= !row.collected.is_empty();
                 groups
@@ -1736,11 +1860,20 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
     );
     parts.extend(row.collected.iter().cloned());
 
-    // A missing folder's branch is listed with the branches, which say the rest.
-    if row
+    // A missing folder's branch is listed with the branches, which say the rest. What a
+    // replaced registration last committed is still shown with it.
+    if let Some(wt) = row
         .worktree
-        .is_some_and(|wt| wt.stale && matches!(wt.head, WorktreeHead::Branch(_)))
+        .filter(|wt| wt.stale && matches!(wt.head, WorktreeHead::Branch(_)))
     {
+        if is_replaced(wt)
+            && let TipTimestamp::Unix(ts) = wt.tip_committed
+        {
+            parts.push(format!(
+                "last commit {}",
+                format_relative_age(ts, report.scan_now_unix)
+            ));
+        }
         return parts;
     }
 
@@ -1896,12 +2029,24 @@ fn write_repo(
         .iter()
         .filter_map(|row| row.worktree.map(|wt| head_name(wt, report.redacted)))
         .collect();
-    let label_width = column_width(repo.worktrees.iter().map(|r| r.label.as_str()), 32);
+    // Two rows can have one path: say which of them is the registration.
+    let labels: Vec<String> = repo
+        .worktrees
+        .iter()
+        .map(|row| match row.worktree.filter(|wt| is_replaced(wt)) {
+            Some(wt) if wt.replaced == Some(Replacement::OtherRepository) => {
+                format!("{} (stale registration)", row.label)
+            }
+            Some(_) => format!("{} (old registration)", row.label),
+            None => row.label.clone(),
+        })
+        .collect();
+    let label_width = column_width(labels.iter().map(String::as_str), 32);
     let head_width = column_width(heads.iter().map(String::as_str), 24);
-    for (row, head) in repo.worktrees.iter().zip(&heads) {
+    for ((row, label), head) in repo.worktrees.iter().zip(&labels).zip(&heads) {
         let own = match row.worktree {
-            // There is no folder to run anything in.
-            Some(wt) if wt.stale => repo_target(),
+            // Missing, or Git there may answer for a different repository.
+            Some(wt) if !wt.folder_confirmed() => repo_target(),
             Some(wt) => target(wt.path.as_deref(), wt.bare),
             None => repo_target(),
         };
@@ -1909,7 +2054,7 @@ fn write_repo(
         write_detail_row(
             out,
             2,
-            (&row.label, label_width),
+            (label, label_width),
             Some((head, head_width)),
             &row_details(report, st, row),
             &inspection_commands(&own, &facts),
@@ -2126,6 +2271,9 @@ mod tests {
             tip_committed: TipTimestamp::NotApplicable,
             vs_base: BaseComparison::NotRequested,
             moved_to: None,
+            replaced: None,
+            replaced_by: None,
+            recorded_oid: None,
         };
 
         let path_ctx = PathDisplayContext {

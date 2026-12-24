@@ -34,6 +34,8 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
 
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Fixture")

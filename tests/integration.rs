@@ -14,6 +14,8 @@ use walkdir::WalkDir;
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")

@@ -32,7 +32,8 @@ def git_setup(cwd: Path, *args: str, check: bool = True) -> subprocess.Completed
         }
     )
     return subprocess.run(
-        ["git", *args],
+        # Background maintenance would show up as a write between tree snapshots.
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
         cwd=str(cwd),
         env=env,
         text=True,

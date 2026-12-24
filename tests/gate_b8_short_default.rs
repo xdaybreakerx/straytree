@@ -55,6 +55,8 @@ fn run_cli(args: &[&str]) -> Output {
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Gate B8 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")

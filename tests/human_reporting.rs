@@ -1052,6 +1052,8 @@ fn dirty_breakdown_handles_overlap_renames_conflicts_ignored_and_untracked_dirs_
     // Trigger conflict (expect non-zero exit from git merge)
     let merge_out = Command::new("git")
         .current_dir(&r2)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["merge", "side"])
         .env("GIT_AUTHOR_NAME", "Human Report Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")

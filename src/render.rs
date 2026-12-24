@@ -1661,11 +1661,27 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
             }
         }
 
+        // A moved folder is one worktree: show it once, at its new path, and name the
+        // old one there.
+        for (old, wt) in st.worktrees.iter().enumerate() {
+            if let Some(&new) = wt.moved_to.as_deref().and_then(|id| wt_id_to_idx.get(id)) {
+                let from = short_worktree_name(st, wt, &path_ctx, report.redacted);
+                wt_review[old].clear();
+                wt_review[new].insert(
+                    0,
+                    format!("folder moved here from {from} (stale registration)"),
+                );
+            }
+        }
+
         // 3. Emit worktree rows into the appropriate groups
         let include_weight = report.collectors.weight != CollectorStatus::NotRequested;
         let include_base = report.collectors.base != CollectorStatus::NotRequested;
 
         for (idx, wt) in st.worktrees.iter().enumerate() {
+            if wt.moved_to.is_some() && wt_review[idx].is_empty() && wt_unknown[idx].is_empty() {
+                continue;
+            }
             let label = short_worktree_name(st, wt, &path_ctx, report.redacted);
             let mut extra_tags: Vec<String> = Vec::new();
             if wt.bare {
@@ -2070,7 +2086,18 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
                     continue;
                 }
                 printed_wt_finding = true;
-                let detail = format_finding_detail(f);
+                let mut detail = format_finding_detail(f);
+                if f.code == EvidenceCode::StaleWorktreeRegistration
+                    && let Some(new) = st
+                        .worktrees
+                        .iter()
+                        .find(|w| wt.moved_to.as_deref() == Some(w.worktree_id.as_str()))
+                {
+                    detail = format!(
+                        "folder moved to {}; {detail}",
+                        worktree_label(new, &path_ctx)
+                    );
+                }
                 let hint = format_worktree_next_check(st, wt, f);
                 let _ = writeln!(
                     out,
@@ -2383,6 +2410,7 @@ mod tests {
             outside_cached: OutsideCachedCount::NotApplicable,
             tip_committed: TipTimestamp::NotApplicable,
             vs_base: BaseComparison::NotRequested,
+            moved_to: None,
         };
 
         let path_ctx = PathDisplayContext {

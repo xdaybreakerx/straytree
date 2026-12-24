@@ -1463,7 +1463,7 @@ fn folding_a_moved_folder_keeps_the_commit_only_its_old_registration_reports() {
     fs::rename(&old, &new).unwrap();
 
     let report = fx.scan_with(AuditOptions {
-        git_bin: Some(fx.failing_git("*/moved\\ *rev-list*HEAD\\ --not*")),
+        git_bin: Some(fx.failing_git("*/moved\\ *rev-list\\ --count*")),
         base_ref: Some("main".to_owned()),
         ..AuditOptions::default()
     });
@@ -1699,7 +1699,7 @@ fn a_carried_unpushed_commit_says_detached_once() {
     fs::rename(&old, fx.ws.join("moved")).unwrap();
 
     let report = fx.scan_with(AuditOptions {
-        git_bin: Some(fx.failing_git("*/moved\\ *rev-list*HEAD\\ --not*")),
+        git_bin: Some(fx.failing_git("*/moved\\ *rev-list\\ --count*")),
         ..AuditOptions::default()
     });
     let [short, _] = both_views(&report);
@@ -2069,4 +2069,29 @@ fn no_layout_leaves_an_unpushed_commit_out() {
             });
         }
     });
+}
+
+#[test]
+fn a_head_that_moves_during_the_scan_hides_no_commit() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    // Another tip with more commits on no remote, so that its count shows.
+    let other = fx.add_worktree("other", true);
+    commit(&other, "one.txt");
+    let elsewhere = commit(&other, "two.txt");
+    fs::rename(&b, fx.ws.join("moved")).unwrap();
+
+    let head = fx.app.join(".git/worktrees/b/HEAD");
+    let moves_head = format!("echo {elsewhere} > '{}'", head.display());
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(fx.fake_git("*/moved\\ *rev-list\\ --count*", &moves_head)),
+        base_ref: Some("main".to_owned()),
+        ..AuditOptions::default()
+    });
+    assert_eq!(fs::read_to_string(head).unwrap().trim(), elsewhere);
+    let now = only_entry(&report, &fx.ws.join("moved"));
+    assert_eq!(codes(&now), [UNPUSHED], "{now}");
+    assert_eq!(now["findings"][0]["commit_count"], 1, "{now}");
+    assert_eq!(now["vs_base"]["ahead"], 1, "{now}");
 }

@@ -345,8 +345,9 @@ fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
     };
     let mut rest = VecDeque::from(owned(&base.join(path)));
     let mut resolved = PathBuf::new();
-    // Git gives up on a longer chain of links than this.
-    let mut links_left = 32;
+    // Git follows one link more than the system's `MAXSYMLINKS`, which is 32 on macOS and no
+    // higher than 40 on Linux.
+    let mut links_left = 41;
     while let Some(part) = rest.pop_front() {
         if part == ".." {
             resolved.pop();
@@ -623,41 +624,6 @@ fn unfollowed_link(path: &Path) -> Option<PathBuf> {
     is_link.then(|| canonical_or_ancestor_path(parent).join(name))
 }
 
-/// Whether Git's search for a repository ends at `dir/.git`. It passes over a directory that
-/// is not a Git directory, such as an empty one.
-fn git_stops_at(dir: &Path) -> bool {
-    let dot_git = dir.join(".git");
-    let Ok(meta) = fs::metadata(&dot_git) else {
-        return false;
-    };
-    if !meta.is_dir() {
-        return true;
-    }
-    let head = dot_git.join("HEAD");
-    let valid_head = match fs::read_link(&head) {
-        Ok(target) => target.starts_with("refs"),
-        Err(_) => matches!(read_pointer_file(&head), Ok(Some(bytes))
-            if bytes.starts_with(b"ref:")
-                || bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)),
-    };
-    valid_head
-        && (dot_git.join("commondir").is_file()
-            || dot_git.join("objects").is_dir() && dot_git.join("refs").is_dir())
-}
-
-/// Every folder around `dir` that Git may take for the checkout when run there: the nearest
-/// with a `.git`, and further ones for as long as Git would look past it.
-fn checkouts_around(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for around in dir.ancestors().filter(|a| has_git_entry(a)) {
-        found.push(canonical_path(around));
-        if git_stops_at(around) {
-            break;
-        }
-    }
-    found
-}
-
 /// Whether the two entries are known to have different `HEAD`s. A moved folder and its
 /// registration share one Git directory, so then one is not where the other's folder went.
 fn heads_differ(a: &WorktreeReport, b: &WorktreeReport) -> bool {
@@ -681,11 +647,17 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
     let listed = stores
         .iter()
         .flat_map(|(_, st)| st.worktrees.iter().filter_map(|wt| wt.canon_path.clone()));
-    // Git answers for the nearest checkout around the directory it runs in.
+    // Git answers for a checkout around the directory it runs in, and passes over a `.git`
+    // it cannot use, so every folder above with one counts.
     let folders: BTreeSet<PathBuf> = inspected
         .into_iter()
         .chain(listed)
-        .flat_map(|dir| checkouts_around(&dir))
+        .flat_map(|dir| {
+            dir.ancestors()
+                .filter(|a| has_git_entry(a))
+                .map(canonical_path)
+                .collect::<Vec<_>>()
+        })
         .collect();
 
     for (common_dir, st) in stores {
@@ -1450,7 +1422,9 @@ fn inspect_active_worktree(
         }
         None => {
             inspect_status(runner, wt_canon, opts, rebuildable, wtr);
-            (wt_canon, Some("HEAD"))
+            // Count the commit Git listed, which is what a move is matched on, even where
+            // `HEAD` has moved since.
+            (wt_canon, Some(check.head_oid.unwrap_or("HEAD")))
         }
     };
 

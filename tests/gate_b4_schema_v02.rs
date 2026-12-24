@@ -878,6 +878,16 @@ fn failure_context_set_on_every_injected_failure_and_tip_null_on_fault() {
         out
     };
 
+    // The detached worktree is at `main`, and its commits are counted by ID.
+    let main = Command::new(find_real_bin("git"))
+        .current_dir(&repo)
+        .args(["rev-parse", "main"])
+        .output()
+        .expect("git spawn");
+    assert!(main.status.success());
+    let main = String::from_utf8(main.stdout).unwrap();
+    let detached_count = format!("{} --not", main.trim());
+
     let cases: &[(&str, &str, Option<&str>, &str, &str)] = &[
         (
             "common_dir",
@@ -920,7 +930,7 @@ fn failure_context_set_on_every_injected_failure_and_tip_null_on_fault() {
         (
             "detached_commit",
             "rev-list",
-            Some("HEAD --not"),
+            Some(&detached_count),
             "exit 128",
             "detached_commit_check",
         ),

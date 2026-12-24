@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -454,4 +454,159 @@ fn redacted_reports_link_by_id_and_leak_nothing() {
             assert!(!output.contains(secret), "{secret} leaked: {output}");
         }
     }
+}
+
+/// Where Git itself says `dir/.git` leads, or `None` when Git rejects it.
+fn git_dir_of(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "--path-format=absolute", "--git-dir"])
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| fs::canonicalize(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap())
+}
+
+/// Moves `alpha` away and puts a second folder beside it with `pointer` as its `.git` file.
+fn moved_alpha_with_second_folder(
+    fx: &Fixture,
+    pointer: impl Fn(&str) -> String,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let old = fx.add_worktree("alpha", false);
+    let new = fx.mv(&old, "workspace/moved");
+    let second = fx.ws.join("second");
+    fs::create_dir(&second).unwrap();
+    let original = fs::read_to_string(new.join(".git")).unwrap();
+    fs::write(second.join(".git"), pointer(original.trim_end())).unwrap();
+    (old, new, second)
+}
+
+#[test]
+fn second_claimant_is_counted_however_git_accepts_its_pointer() {
+    for ending in ["\r\n", "\n\r\n\n", ""] {
+        let fx = Fixture::new();
+        let (old, new, second) =
+            moved_alpha_with_second_folder(&fx, |line| format!("{line}{ending}"));
+        assert_eq!(git_dir_of(&second), git_dir_of(&new), "{ending:?}");
+
+        let report = fx.scan();
+        assert_eq!(entry(&report, &old).moved_to, None, "{ending:?}");
+    }
+}
+
+#[test]
+fn pointer_git_rejects_is_not_a_claimant() {
+    let fx = Fixture::new();
+    let (old, new, second) = moved_alpha_with_second_folder(&fx, |line| format!("{line} \n"));
+    assert_eq!(git_dir_of(&second), None);
+
+    let report = fx.scan();
+    assert_eq!(
+        entry(&report, &old).moved_to.as_ref(),
+        Some(&entry(&report, &new).worktree_id)
+    );
+}
+
+#[test]
+fn second_claimant_through_a_symlinked_git_directory_is_counted() {
+    let fx = Fixture::new();
+    let (old, new, second) = moved_alpha_with_second_folder(&fx, str::to_owned);
+    fs::remove_file(second.join(".git")).unwrap();
+    symlink(git_dir_of(&new).unwrap(), second.join(".git")).unwrap();
+    assert_eq!(git_dir_of(&second), git_dir_of(&new));
+
+    assert_eq!(entry(&fx.scan(), &old).moved_to, None);
+}
+
+#[test]
+fn second_claimant_spelled_in_another_case_is_counted() {
+    let fx = Fixture::new();
+    let (old, new, second) = moved_alpha_with_second_folder(&fx, |line| {
+        line.replace("worktrees/alpha", "worktrees/ALPHA")
+    });
+    // Only a case-insensitive file system lets Git follow this pointer.
+    if git_dir_of(&second).is_none() {
+        return;
+    }
+    assert!(new.exists());
+
+    assert_eq!(entry(&fx.scan(), &old).moved_to, None);
+}
+
+#[test]
+fn pointer_through_a_symlink_is_resolved_on_disk() {
+    let fx = Fixture::new();
+    let alpha = fx.add_worktree("alpha", false);
+    let beta = fx.add_worktree("beta", false);
+    let new = fx.mv(&alpha, "workspace/moved");
+    fs::remove_dir_all(&beta).unwrap();
+
+    // `<common>/link/../worktrees/alpha` reads as alpha but leads to beta on disk.
+    let common = fx.app.join(".git");
+    let other = fx.root.join("other");
+    fs::create_dir_all(other.join("child")).unwrap();
+    fs::create_dir_all(other.join("worktrees")).unwrap();
+    symlink(common.join("worktrees/beta"), other.join("worktrees/alpha")).unwrap();
+    symlink(other.join("child"), common.join("link")).unwrap();
+    fs::write(
+        new.join(".git"),
+        format!("gitdir: {}/link/../worktrees/alpha\n", common.display()),
+    )
+    .unwrap();
+    assert_eq!(git_dir_of(&new), Some(common.join("worktrees/beta")));
+
+    let report = fx.scan();
+    assert_eq!(entry(&report, &alpha).moved_to, None);
+    assert_eq!(
+        entry(&report, &beta).moved_to.as_ref(),
+        Some(&entry(&report, &new).worktree_id)
+    );
+}
+
+/// A `git` that cannot resolve the common directory of the folder named `name`.
+fn git_failing_to_resolve(fx: &Fixture, name: &str) -> PathBuf {
+    let wrapper = fx.root.join("git-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$PWD $*\" in */{name}\\ *--git-common-dir*) exit 128;; esac\nexec git \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[test]
+fn unresolved_folder_that_may_claim_the_registration_prevents_the_link() {
+    let fx = Fixture::new();
+    let (old, _, _) = moved_alpha_with_second_folder(&fx, |line| format!("{line}\n"));
+
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(git_failing_to_resolve(&fx, "second")),
+        ..AuditOptions::default()
+    });
+    assert_eq!(report.exit_code, 2);
+    assert_eq!(entry(&report, &old).moved_to, None);
+}
+
+#[test]
+fn unresolved_folder_that_cannot_claim_the_registration_keeps_the_link() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("alpha", false);
+    let new = fx.mv(&old, "workspace/moved");
+    let unrelated = fx.ws.join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    git(&unrelated, &["init", "-b", "main"]);
+
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(git_failing_to_resolve(&fx, "unrelated")),
+        ..AuditOptions::default()
+    });
+    assert_eq!(report.exit_code, 2);
+    assert_eq!(
+        entry(&report, &old).moved_to.as_ref(),
+        Some(&entry(&report, &new).worktree_id)
+    );
 }

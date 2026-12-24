@@ -21,6 +21,10 @@ pub const DEFAULT_REBUILDABLE_DIRS: &[&str] = &[
     "DerivedData",
 ];
 
+/// Cache names that are also ordinary folder names. Outside a checkout they may simply
+/// hold repositories, so discovery looks inside them.
+pub const AMBIGUOUS_CACHE_DIRS: &[&str] = &["target", "dist", "build"];
+
 pub fn build_rebuildable_set(extra: &[String]) -> BTreeSet<String> {
     let mut set: BTreeSet<String> = DEFAULT_REBUILDABLE_DIRS
         .iter()
@@ -50,9 +54,12 @@ pub struct WeightMeasurement {
     pub had_inaccessible: bool,
 }
 
+/// Measures cache directories in one checkout. `checkouts` are measured on their own, so
+/// any that sit below `worktree_root` are left out here.
 pub fn measure_rebuildable_weight(
     worktree_root: &Path,
     rebuildable: &BTreeSet<String>,
+    checkouts: &BTreeSet<PathBuf>,
 ) -> WeightMeasurement {
     let mut total: u64 = 0;
     let mut had_inaccessible = false;
@@ -79,12 +86,12 @@ pub fn measure_rebuildable_weight(
         }
         if entry.file_type().is_dir() {
             let name = entry.file_name().to_string_lossy();
-            if name == ".git" {
+            if name == ".git" || checkouts.contains(entry.path()) {
                 it.skip_current_dir();
                 continue;
             }
             if rebuildable.contains(name.as_ref()) {
-                let sub = sum_dir_bytes_no_symlinks(entry.path());
+                let sub = sum_dir_bytes_no_symlinks(entry.path(), checkouts);
                 total = total.saturating_add(sub.bytes);
                 had_inaccessible |= sub.had_inaccessible;
                 it.skip_current_dir();
@@ -97,10 +104,15 @@ pub fn measure_rebuildable_weight(
     }
 }
 
-fn sum_dir_bytes_no_symlinks(dir: &Path) -> WeightMeasurement {
+fn sum_dir_bytes_no_symlinks(dir: &Path, checkouts: &BTreeSet<PathBuf>) -> WeightMeasurement {
     let mut sum: u64 = 0;
     let mut had_inaccessible = false;
-    for entry_res in WalkDir::new(dir).follow_links(false).same_file_system(true) {
+    for entry_res in WalkDir::new(dir)
+        .follow_links(false)
+        .same_file_system(true)
+        .into_iter()
+        .filter_entry(|entry| !checkouts.contains(entry.path()))
+    {
         let entry = match entry_res {
             Ok(e) => e,
             Err(_) => {
@@ -167,6 +179,33 @@ pub fn canonical_or_ancestor_path(p: &Path) -> PathBuf {
 
 pub fn is_within_root(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
+}
+
+/// Whether both paths name the same directory. Case-insensitive filesystems keep the
+/// caller's spelling when canonicalizing, so compare the files where possible.
+pub fn is_same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => a == b,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        canonical_path(a) == canonical_path(b)
+    }
+}
+
+/// The innermost checkout containing `cwd`, so nested checkouts do not share a process.
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+fn innermost_root<'a>(cwd: &Path, roots: &BTreeSet<&'a PathBuf>) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .copied()
+        .filter(|root| is_within_root(cwd, root))
+        .max_by_key(|root| root.components().count())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,18 +277,13 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
         } else if let Some(path_str) = line.strip_prefix('n') {
             if let Some(pid) = cur_pid {
                 let cwd = canonical_path(Path::new(path_str));
-                for root in &unique_roots {
-                    if is_within_root(&cwd, root) {
-                        let ports = ports_by_pid.get(&pid).cloned().unwrap_or_default();
-                        result
-                            .entry((*root).clone())
-                            .or_default()
-                            .push(ProcessInfo {
-                                pid,
-                                command: cur_cmd.clone(),
-                                ports,
-                            });
-                    }
+                if let Some(root) = innermost_root(&cwd, &unique_roots) {
+                    let ports = ports_by_pid.get(&pid).cloned().unwrap_or_default();
+                    result.entry(root.clone()).or_default().push(ProcessInfo {
+                        pid,
+                        command: cur_cmd.clone(),
+                        ports,
+                    });
                 }
             }
         } else {
@@ -406,26 +440,19 @@ fn inspect_proc(proc_root: &Path, worktree_roots: &[PathBuf]) -> ProcessCollecti
             }
         };
         let cwd = canonical_path(&cwd_raw);
-        let matched: Vec<&PathBuf> = unique_roots
-            .iter()
-            .copied()
-            .filter(|r| is_within_root(&cwd, r))
-            .collect();
-        if matched.is_empty() {
+        let Some(root) = innermost_root(&cwd, &unique_roots) else {
             continue;
-        }
+        };
         let comm = std::fs::read_to_string(proc_dir.join("comm"))
             .unwrap_or_default()
             .trim()
             .to_owned();
         let ports = collect_linux_pid_ports(&proc_dir, &listening_inodes, &mut complete);
-        for root in matched {
-            result.entry(root.clone()).or_default().push(ProcessInfo {
-                pid,
-                command: comm.clone(),
-                ports: ports.clone(),
-            });
-        }
+        result.entry(root.clone()).or_default().push(ProcessInfo {
+            pid,
+            command: comm,
+            ports,
+        });
     }
 
     for procs in result.values_mut() {

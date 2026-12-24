@@ -56,6 +56,19 @@ Remote comparisons use cached refs. A squash merge or rebase can leave a commit 
 
 Redaction hides paths and branch names. Review output before sharing it, especially process names, PIDs and ports. Positional IDs such as `store-01` apply to one scan; pass `--identity-key FILE` for keys that stay stable across scans.
 
+## What a scan covers
+
+A scan finds every checkout under the directories you name, including clones and submodules inside other checkouts, then follows registered worktrees elsewhere. If you start inside a repository's subfolder, it reports that repository. A worktree folder moved by hand is inspected where it is now, and its old registration is listed as missing.
+
+A scan does not look for repositories in:
+
+- dependency and cache folders such as `node_modules` and `.venv`, or `build`, `dist` and `target` inside a checkout
+- folders named by `exclude_dirs` in your config file
+- bare repositories stored inside a checkout, because their config can arrive with a clone
+- worktrees outside the directories you name, beyond the worktree itself
+
+A folder that cannot be read gives exit 2.
+
 ## Project status
 
 Private and unreleased. The scanner has been tested on macOS and Linux ARM64.

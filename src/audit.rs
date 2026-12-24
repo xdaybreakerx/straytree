@@ -13,15 +13,16 @@ use crate::collectors::collect_live_processes;
 #[cfg(target_os = "linux")]
 use crate::collectors::collect_live_processes_with_proc_root;
 use crate::collectors::{
-    build_rebuildable_set, canonical_or_ancestor_path, canonical_path, is_within_root,
-    measure_rebuildable_weight,
+    AMBIGUOUS_CACHE_DIRS, build_rebuildable_set, canonical_or_ancestor_path, canonical_path,
+    is_same_dir, is_within_root, measure_rebuildable_weight,
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps,
-    parse_fetch_refspecs, parse_for_each_ref_branches_with_committer, parse_git_common_dir,
-    parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
-    parse_status_porcelain_z, parse_worktree_porcelain_z,
+    GitError, GitRunner, PorcelainWorktree, parse_absolute_dir, parse_bare_stash_ref,
+    parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
+    parse_for_each_ref_branches_with_committer, parse_inside_work_tree, parse_remotes,
+    parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
+    parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
 };
 use crate::identity::{
     IDENTITY_ALGORITHM, IdentityKey, keyless_config_digest, serialize_normalized_config,
@@ -180,7 +181,130 @@ fn resolve_common_dir(runner: &GitRunner, dir: &Path) -> Result<PathBuf, GitErro
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    parse_git_common_dir(&out)
+    parse_absolute_dir(&out)
+}
+
+fn has_git_entry(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// Finds checkouts and bare repositories under `root`.
+///
+/// Checkouts are walked too, because clones and submodules inside them are separate
+/// repositories. Bare repositories are only accepted outside checkouts: a clone can carry
+/// a bare repository, config included, as ordinary tracked files, but never a `.git` entry.
+fn discover_under_root(
+    root: &Path,
+    rebuildable: &BTreeSet<String>,
+    config: &UserConfig,
+    errors: &mut Vec<Finding>,
+) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    let mut checkout_depth: Option<usize> = None;
+    let mut it = WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            errors.push(Finding::simple(
+                EvidenceCode::InaccessiblePath,
+                Severity::Unknown,
+                Certainty::Unavailable,
+            ));
+            continue;
+        };
+        if checkout_depth.is_some_and(|depth| entry.depth() <= depth) {
+            checkout_depth = None;
+        }
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let is_checkout = has_git_entry(path);
+        if path != root {
+            let name = entry.file_name().to_string_lossy();
+            let name = name.as_ref();
+            let excluded = name == ".git" || config.exclude_dirs.iter().any(|ex| ex == name);
+            let may_hold_repos = is_checkout
+                || (checkout_depth.is_none()
+                    && AMBIGUOUS_CACHE_DIRS.contains(&name)
+                    && !config.extra_rebuildable_dirs.iter().any(|ex| ex == name));
+            if excluded || (rebuildable.contains(name) && !may_hold_repos) {
+                it.skip_current_dir();
+                continue;
+            }
+        }
+        if is_checkout {
+            found.insert(path.to_path_buf());
+            checkout_depth.get_or_insert(entry.depth());
+        } else if checkout_depth.is_none() && is_bare_repo_dir(path) {
+            found.insert(path.to_path_buf());
+            it.skip_current_dir();
+        }
+    }
+    found
+}
+
+/// The checkout a scan root sits inside, when the root itself is not a checkout.
+fn enclosing_checkout(root: &Path) -> Option<&Path> {
+    if !root.is_dir() || has_git_entry(root) {
+        return None;
+    }
+    root.ancestors().skip(1).find(|dir| has_git_entry(dir))
+}
+
+/// Whether the repository containing `dir` tracks anything below it. A failed check counts
+/// as yes, so the repository is still reported.
+fn has_tracked_files(runner: &GitRunner, dir: &Path) -> bool {
+    runner
+        .run_bytes(dir, &["ls-files", "-z", "--", "."])
+        .map_or(true, |out| !out.is_empty())
+}
+
+/// A checkout on disk that `git worktree list` does not report at its real path.
+struct UnlistedCheckout {
+    worktree: PorcelainWorktree,
+    /// The checkout uses the store's own Git directory rather than `worktrees/<id>`.
+    is_main: bool,
+}
+
+/// Describes a discovered directory missing from `git worktree list`: a linked worktree
+/// moved without `git worktree move`, a submodule, or a repository whose Git directory
+/// lives elsewhere. Returns `None` for a bare hub's `.git` pointer, which has no files.
+fn inspect_unlisted_checkout(
+    runner: &GitRunner,
+    dir: &Path,
+    common_dir: &Path,
+) -> Result<Option<UnlistedCheckout>, GitError> {
+    let inside = runner.run_bytes(dir, &["rev-parse", "--is-inside-work-tree"])?;
+    if !parse_inside_work_tree(&inside)? {
+        return Ok(None);
+    }
+    let resolve = |flag: &str| {
+        runner
+            .run_bytes(dir, &["rev-parse", "--path-format=absolute", flag])
+            .and_then(|out| parse_absolute_dir(&out))
+    };
+    if !is_same_dir(&resolve("--show-toplevel")?, dir) {
+        // Git ignored a broken `.git` here and answered for a repository further up.
+        return Err(GitError::MalformedOutput(".git entry is not a repository"));
+    }
+    let git_dir = resolve("--git-dir")?;
+    let head_oid = resolve_base_commit(runner, dir, "HEAD")?;
+    let branch = match runner.run_bytes(dir, &["symbolic-ref", "--quiet", "HEAD"]) {
+        Ok(out) => Some(parse_symbolic_ref(&out)?),
+        Err(GitError::NonZero(Some(1))) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(Some(UnlistedCheckout {
+        worktree: PorcelainWorktree {
+            path: dir.to_path_buf(),
+            detached: branch.is_none(),
+            head_unborn: head_oid.is_none(),
+            head_oid,
+            branch,
+            ..PorcelainWorktree::default()
+        },
+        is_main: is_same_dir(&git_dir, common_dir),
+    }))
 }
 
 pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
@@ -219,13 +343,6 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         .unwrap_or_else(default_jobs);
 
     let rebuildable = build_rebuildable_set(&opts.config.extra_rebuildable_dirs);
-    let mut skip_walk = rebuildable.clone();
-    skip_walk.insert(".git".to_owned());
-    for ex in &opts.config.exclude_dirs {
-        if !ex.is_empty() {
-            skip_walk.insert(ex.clone());
-        }
-    }
 
     let canon_roots: Vec<PathBuf> = roots_in
         .iter()
@@ -286,38 +403,19 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     let mut discovered_set: BTreeSet<PathBuf> = BTreeSet::new();
 
     for root in &canon_roots {
-        let mut it = WalkDir::new(root).follow_links(false).into_iter();
-        while let Some(entry_res) = it.next() {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => {
-                    unscoped_errors.push(Finding::simple(
-                        EvidenceCode::InaccessiblePath,
-                        Severity::Unknown,
-                        Certainty::Unavailable,
-                    ));
-                    continue;
-                }
-            };
-            if !entry.file_type().is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if path != root {
-                let name = entry.file_name().to_string_lossy();
-                if skip_walk.contains(name.as_ref()) {
-                    it.skip_current_dir();
-                    continue;
-                }
-            }
-            if fs::symlink_metadata(path.join(".git")).is_ok() || is_bare_repo_dir(path) {
-                discovered_set.insert(path.to_path_buf());
-                it.skip_current_dir();
-            }
+        let found = discover_under_root(root, &rebuildable, &opts.config, &mut unscoped_errors);
+        // A root below a checkout still belongs to it. When the root holds other
+        // repositories, only report the outer one if it tracks files here, so a dotfiles
+        // repository in the home directory does not join every scan.
+        if let Some(outer) = enclosing_checkout(root)
+            && (found.is_empty() || has_tracked_files(&runner, root))
+        {
+            discovered_set.insert(outer.to_path_buf());
         }
+        discovered_set.extend(found);
     }
 
-    let discovered: Vec<PathBuf> = discovered_set.into_iter().collect();
+    let discovered: Vec<PathBuf> = discovered_set.iter().cloned().collect();
 
     type ResolvedStore = (PathBuf, Result<PathBuf, GitError>);
 
@@ -360,11 +458,11 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
             .collect()
     };
 
-    let mut stores_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut stores_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for (dir, res) in resolved {
         match res {
             Ok(common) => {
-                stores_map.entry(common).or_insert(dir);
+                stores_map.entry(common).or_default().push(dir);
             }
             Err(_) => {
                 unscoped_errors.push(
@@ -379,18 +477,19 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         }
     }
 
-    let store_pairs: Vec<(PathBuf, PathBuf)> = stores_map.into_iter().collect();
+    let store_pairs: Vec<(PathBuf, Vec<PathBuf>)> = stores_map.into_iter().collect();
 
     // Audit unique stores concurrently into pre-indexed deterministic slots.
     let mut stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
         store_pairs
             .iter()
             .enumerate()
-            .map(|(idx, (common_dir, entry_dir))| {
+            .map(|(idx, (common_dir, store_dirs))| {
                 audit_store(
                     &runner,
                     common_dir,
-                    entry_dir,
+                    store_dirs,
+                    &discovered_set,
                     &canon_roots,
                     idx + 1,
                     opts,
@@ -410,11 +509,12 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                         if i >= store_pairs.len() {
                             break;
                         }
-                        let (ref common_dir, ref entry_dir) = store_pairs[i];
+                        let (ref common_dir, ref store_dirs) = store_pairs[i];
                         let st = audit_store(
                             &runner,
                             common_dir,
-                            entry_dir,
+                            store_dirs,
+                            &discovered_set,
                             &canon_roots,
                             i + 1,
                             opts,
@@ -616,6 +716,8 @@ struct ActiveWorktreeCheck<'a> {
     batch_tips: Option<&'a BTreeMap<String, i64>>,
     base_status: BaseStoreStatus,
     base_oid: Option<&'a str>,
+    /// Every known checkout, so nested ones are not measured twice.
+    checkouts: &'a BTreeSet<PathBuf>,
 }
 
 fn inspect_active_worktree(
@@ -627,7 +729,7 @@ fn inspect_active_worktree(
     wtr: &mut WorktreeReport,
 ) {
     if opts.weight {
-        let weight = measure_rebuildable_weight(wt_canon, rebuildable);
+        let weight = measure_rebuildable_weight(wt_canon, rebuildable, check.checkouts);
         wtr.reclaimable_cache_bytes = weight.bytes;
         if weight.had_inaccessible {
             wtr.weight_incomplete = true;
@@ -639,24 +741,21 @@ fn inspect_active_worktree(
         }
     }
 
-    match runner
-        .run_bytes(
-            wt_canon,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--ignored=matching",
-                "--untracked-files=normal",
-            ],
+    const STATUS_ARGS: [&str; 5] = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignored=matching",
+        "--untracked-files=normal",
+    ];
+    let status = runner.run_bytes(wt_canon, &STATUS_ARGS);
+    match status.and_then(|bytes| {
+        parse_status_porcelain_z(
+            &bytes,
+            rebuildable,
+            &opts.config.extra_local_config_patterns,
         )
-        .and_then(|bytes| {
-            parse_status_porcelain_z(
-                &bytes,
-                rebuildable,
-                &opts.config.extra_local_config_patterns,
-            )
-        }) {
+    }) {
         Err(GitError::UnsafeFilter) => {
             wtr.inspection = WorktreeInspection::SkippedRepoFilter;
             wtr.findings.push(
@@ -850,15 +949,18 @@ fn inspect_store_stashes(
     parse_rev_list_count(&cnt_out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audit_store(
     runner: &GitRunner,
     common_dir: &Path,
-    entry_dir: &Path,
+    store_dirs: &[PathBuf],
+    discovered: &BTreeSet<PathBuf>,
     canon_roots: &[PathBuf],
     store_num: usize,
     opts: &AuditOptions,
     rebuildable: &BTreeSet<String>,
 ) -> StoreReport {
+    let entry_dir = store_dirs[0].as_path();
     let mut findings: Vec<Finding> = Vec::new();
 
     let last_fetch_age_days = fs::metadata(common_dir.join("FETCH_HEAD"))
@@ -1014,6 +1116,7 @@ fn audit_store(
                         batch_tips: None,
                         base_status: BaseStoreStatus::NotRequested,
                         base_oid: None,
+                        checkouts: discovered,
                     },
                     &AuditOptions {
                         base_ref: None,
@@ -1027,12 +1130,41 @@ fn audit_store(
             }
         }
         Ok(mut wts) => {
+            for dir in store_dirs {
+                if !has_git_entry(dir) || wts.iter().any(|wt| is_same_dir(&wt.path, dir)) {
+                    continue;
+                }
+                match inspect_unlisted_checkout(runner, dir, common_dir) {
+                    Ok(None) => {}
+                    Ok(Some(found)) => {
+                        // Git lists the Git directory itself when it cannot tell where the
+                        // main checkout is.
+                        let listed_as_git_dir =
+                            !wts[0].bare && is_same_dir(&wts[0].path, common_dir);
+                        if found.is_main && listed_as_git_dir {
+                            wts[0].path = found.worktree.path;
+                        } else {
+                            wts.push(found.worktree);
+                        }
+                    }
+                    Err(_) => findings.push(
+                        Finding::simple(
+                            EvidenceCode::GitCommandFailed,
+                            Severity::Unknown,
+                            Certainty::Unavailable,
+                        )
+                        .with_failure(FailureContext::CommonDirCheck),
+                    ),
+                }
+            }
             main_worktree_path = wts
                 .first()
                 .filter(|wt| !wt.bare)
                 .map(|wt| canonical_path(&wt.path));
             wts.sort_by(|a, b| a.path.cmp(&b.path));
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
+            let checkouts: BTreeSet<PathBuf> =
+                discovered.iter().chain(&wt_canons).cloned().collect();
             let batch_tips: Option<BTreeMap<String, i64>> = {
                 let unique_oids: BTreeSet<&str> = wts
                     .iter()
@@ -1134,6 +1266,7 @@ fn audit_store(
                         batch_tips: batch_tips.as_ref(),
                         base_status,
                         base_oid: base_oid.as_deref(),
+                        checkouts: &checkouts,
                     },
                     opts,
                     rebuildable,

@@ -141,22 +141,8 @@ impl GitRunner {
     /// and empty output (never log raw stderr).
     pub fn run_output(&self, dir: &Path, args: &[&str]) -> Result<Output, GitError> {
         // Status can invoke clean/process drivers even with hooks and fsmonitor disabled.
-        // Inspect only key names, including worktree config and conditional includes.
-        if args.first() == Some(&"status") {
-            match self.run_bytes(
-                dir,
-                &[
-                    "config",
-                    "--includes",
-                    "--name-only",
-                    "--get-regexp",
-                    r"^filter\..*\.(clean|process|smudge)$",
-                ],
-            ) {
-                Err(GitError::NonZero(Some(1))) => {} // no matching keys
-                Ok(_) => return Err(GitError::UnsafeFilter),
-                Err(error) => return Err(error),
-            }
+        if args.first() == Some(&"status") && self.has_configured_filter(dir)? {
+            return Err(GitError::UnsafeFilter);
         }
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(dir)
@@ -187,6 +173,24 @@ impl GitRunner {
             .env_remove("GIT_SSH");
 
         run_output_with_timeout(cmd, self.timeout)
+    }
+
+    /// Inspects only key names, including worktree config and conditional includes.
+    fn has_configured_filter(&self, dir: &Path) -> Result<bool, GitError> {
+        match self.run_bytes(
+            dir,
+            &[
+                "config",
+                "--includes",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|process|smudge)$",
+            ],
+        ) {
+            Ok(_) => Ok(true),
+            Err(GitError::NonZero(Some(1))) => Ok(false), // no matching keys
+            Err(error) => Err(error),
+        }
     }
 
     /// Runs `git` with hardened read-only, local-only flags, sanitized env, and a timeout.
@@ -227,29 +231,45 @@ fn bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, GitError> {
     }
 }
 
-/// Parses `git rev-parse --path-format=absolute --git-common-dir`.
-pub fn parse_git_common_dir(out: &[u8]) -> Result<PathBuf, GitError> {
+/// Parses `git rev-parse --is-inside-work-tree`.
+pub fn parse_inside_work_tree(out: &[u8]) -> Result<bool, GitError> {
+    match strip_single_trailing_newline(out) {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => Err(GitError::MalformedOutput("unexpected work tree answer")),
+    }
+}
+
+/// Parses `git symbolic-ref HEAD` on exit 0.
+pub fn parse_symbolic_ref(out: &[u8]) -> Result<String, GitError> {
+    let name = std::str::from_utf8(strip_single_trailing_newline(out))
+        .map_err(|_| GitError::MalformedOutput("non-UTF-8 symbolic ref"))?;
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GitError::MalformedOutput("invalid symbolic ref"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Parses `git rev-parse --path-format=absolute` output for a single existing directory
+/// (`--git-common-dir`, `--git-dir` or `--show-toplevel`).
+pub fn parse_absolute_dir(out: &[u8]) -> Result<PathBuf, GitError> {
     if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in git-common-dir"));
+        return Err(GitError::MalformedOutput("NUL byte in directory path"));
     }
     let line = strip_single_trailing_newline(out);
     if line.is_empty() {
-        return Err(GitError::MalformedOutput("empty git-common-dir output"));
+        return Err(GitError::MalformedOutput("empty directory path"));
     }
     if line.contains(&b'\n') || line.contains(&b'\r') {
-        return Err(GitError::MalformedOutput(
-            "multi-line git-common-dir output",
-        ));
+        return Err(GitError::MalformedOutput("multi-line directory path"));
     }
     let path = bytes_to_pathbuf(line)?;
     if !path.is_absolute() {
-        return Err(GitError::MalformedOutput(
-            "non-absolute git-common-dir output",
-        ));
+        return Err(GitError::MalformedOutput("non-absolute directory path"));
     }
     if !path.is_dir() {
         return Err(GitError::MalformedOutput(
-            "git-common-dir path is not an existing directory",
+            "path is not an existing directory",
         ));
     }
     Ok(canonical_path(&path))
@@ -839,24 +859,37 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn parse_git_common_dir_valid_and_malformed() {
+    fn parse_absolute_dir_valid_and_malformed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let valid_dir = tmp.path().join("repo.git");
         std::fs::create_dir(&valid_dir).unwrap();
 
         let with_nl = format!("{}\n", valid_dir.display());
-        let parsed = parse_git_common_dir(with_nl.as_bytes()).unwrap();
+        let parsed = parse_absolute_dir(with_nl.as_bytes()).unwrap();
         assert_eq!(parsed, canonical_path(&valid_dir));
 
         // Empty, whitespace, multi-line, relative, non-existent, and NUL outputs must fail.
-        assert!(parse_git_common_dir(b"").is_err());
-        assert!(parse_git_common_dir(b"\n").is_err());
-        assert!(parse_git_common_dir(b"relative/path/.git\n").is_err());
-        assert!(parse_git_common_dir(b"/nonexistent/path/for/straytree/test\n").is_err());
+        assert!(parse_absolute_dir(b"").is_err());
+        assert!(parse_absolute_dir(b"\n").is_err());
+        assert!(parse_absolute_dir(b"relative/path/.git\n").is_err());
+        assert!(parse_absolute_dir(b"/nonexistent/path/for/straytree/test\n").is_err());
         let multi = format!("{}\nextra\n", valid_dir.display());
-        assert!(parse_git_common_dir(multi.as_bytes()).is_err());
+        assert!(parse_absolute_dir(multi.as_bytes()).is_err());
         let with_nul = format!("{}\0\n", valid_dir.display());
-        assert!(parse_git_common_dir(with_nul.as_bytes()).is_err());
+        assert!(parse_absolute_dir(with_nul.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn parse_work_tree_answer_and_symbolic_ref() {
+        assert!(parse_inside_work_tree(b"true\n").unwrap());
+        assert!(!parse_inside_work_tree(b"false\n").unwrap());
+        assert!(parse_inside_work_tree(b"").is_err());
+        assert_eq!(
+            parse_symbolic_ref(b"refs/heads/feat/x\n").unwrap(),
+            "refs/heads/feat/x"
+        );
+        assert!(parse_symbolic_ref(b"\n").is_err());
+        assert!(parse_symbolic_ref(b"a\nb\n").is_err());
     }
 
     #[test]

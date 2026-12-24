@@ -47,6 +47,7 @@ fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
 
 fn run_cli_with_path(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.args(args);
     if let Some(dir) = extra_path {
         cmd.env("PATH", prepend_path(dir));
@@ -249,6 +250,7 @@ fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -1052,6 +1054,8 @@ fn dirty_breakdown_handles_overlap_renames_conflicts_ignored_and_untracked_dirs_
     // Trigger conflict (expect non-zero exit from git merge)
     let merge_out = Command::new("git")
         .current_dir(&r2)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["merge", "side"])
         .env("GIT_AUTHOR_NAME", "Human Report Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")

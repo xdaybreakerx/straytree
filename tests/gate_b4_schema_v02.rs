@@ -34,6 +34,7 @@ fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -41,6 +42,7 @@ fn run_cli(args: &[&str]) -> Output {
 
 fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .env("PATH", prepend_path(extra_path))
         .output()
@@ -50,6 +52,8 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
 fn git_setup_at(dir: &Path, args: &[&str], committer_unix: Option<i64>) {
     let mut cmd = Command::new(find_real_bin("git"));
     cmd.current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Gate B4 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
@@ -727,6 +731,8 @@ fn dirty_breakdown_matches_porcelain_cases_and_total_equals_count() {
     // Merge side into main (expected to fail with conflict on conflict.txt).
     let merge_out = Command::new(find_real_bin("git"))
         .current_dir(&repo)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["merge", "side"])
         .env("GIT_AUTHOR_NAME", "Gate B4 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")

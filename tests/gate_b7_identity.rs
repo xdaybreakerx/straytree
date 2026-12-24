@@ -16,6 +16,7 @@ const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (e
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -27,6 +28,7 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
     joined.push(":");
     joined.push(orig);
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .env("PATH", joined)
         .output()
@@ -36,6 +38,8 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Gate B7 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")

@@ -61,6 +61,8 @@ Always carry certainty caveats into the handoff summary:
 - `heuristic`: filename pattern match without reading file contents (e.g., `ignored_possible_local_config` for `.env*`).
 - `unavailable`: requested check could not establish a conclusion (`unknown`).
 
+A `stale` entry can be a folder that was moved by hand. Look for another worktree on the same branch or commit before describing the work as gone, and hold any pruning: it would delete the Git data the moved folder still needs.
+
 ## 4. Join with orchestrator session evidence
 
 Canonicalize paths (resolve symlinks, expand `~`, normalize macOS `/private/var` vs `/var`) before matching orchestrator records to each `worktree.path` (including `outside_scan_root: true` entries).

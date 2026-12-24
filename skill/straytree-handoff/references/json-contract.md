@@ -8,7 +8,7 @@ Every field below was verified against the Straytree Rust release binary (`targe
 
 1. **Refuse unknown `schema_version`:** accept only `"0.3"`. If `schema_version` is missing or any other value, abort and report an incompatible schema rather than guessing field meanings.
 2. **Require read-only mode:** assert `mode == "read_only_local"`.
-3. **Distinguish invocation errors from `unknown` scans:** exit `64` is a usage error (unknown or invalid flag, removed flags such as `--schema` or `--overview`) and `78` is a configuration or identity key error. Both leave stdout empty and end stderr with a no-scan line. Exit `0`/`1`/`2` always comes with a JSON report. If exit `2` arrives with empty or invalid stdout (older builds used `2` for usage errors), treat the run as failed. Never treat empty output as clean.
+3. **Distinguish invocation errors from `unknown` scans:** exit `64` is a usage error (unknown or invalid flag, removed flags such as `--schema` or `--overview`) and `78` is a configuration or identity key error. Both leave stdout empty and end stderr with a no-scan line. Exit `0`/`1`/`2` always comes with a JSON report. If exit `2` arrives with empty or invalid stdout (the report could not be written, or an older build used `2` for usage errors), treat the run as failed. Never treat empty output as clean.
 4. **Match exit status:** require process exit code `∈ {0, 1, 2}` and `process_exit == report.exit_code`.
 5. **Check redaction mode:** verify `redacted` matches intent (`false` for local orchestrator path-joining; `true` when consuming or emitting a redacted handoff).
 6. **Validate scopes & findings:** read findings from all three scopes:
@@ -40,6 +40,10 @@ Every field below was verified against the Straytree Rust release binary (`targe
 | `stores` | array | yes | Deduplicated Git stores (`StoreReport[]`), deterministically sorted by canonical path |
 | `unscoped_errors` | array | yes | Scan-level `Finding[]` not tied to a store (e.g., unreadable `chmod 000` dir) |
 
+## Stores and nested repositories
+
+Clones and submodules inside a checkout are separate `stores[]` entries. A submodule with uncommitted changes appears in its own store and as a changed path in its parent. The README lists the folders discovery does not enter. Absence from `stores[]` is not evidence that no repository exists there.
+
 ## `summary` object (`Summary`)
 
 | Field | Type | Notes |
@@ -48,7 +52,7 @@ Every field below was verified against the Straytree Rust release binary (`targe
 | `review` | int | Count of **stores** with `status == "review"`. **Can be `0` while `review` findings exist inside `unknown` stores.** |
 | `unknown` | int | Count of **stores** with `status == "unknown"` |
 | `stores_scanned` | int | Total deduplicated stores (`ok + review + unknown`) |
-| `worktrees_scanned` | int | Total registered worktree entries across all stores |
+| `worktrees_scanned` | int | Total `worktrees[]` entries across all stores: registered worktrees plus checkouts found where no registration points |
 | `worktrees_outside_root` | int | Registered worktrees whose canonical path lies outside the scan root(s) |
 | `reclaimable_cache_bytes` | int | Sum of known rebuildable cache bytes; **`0` placeholder when `collectors.weight == "not_requested"`** |
 | `live_processes` | int | Total matched live processes; **`0` placeholder when `collectors.processes == "not_requested"`** |
@@ -75,9 +79,9 @@ Every field below was verified against the Straytree Rust release binary (`targe
 | `outside_scan_root` | bool | yes | `true` if the registered worktree sits outside every scanned root |
 | `bare` | bool | when `true` | Omitted when `false` |
 | `detached` | bool | when `true` | Omitted when `false` |
-| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable` |
-| `reclaimable_cache_bytes` | int | yes | Rebuildable cache bytes in this worktree; `0` when `--weight` was not requested |
-| `live_process_count` | int | yes | Matched processes with `cwd` inside this worktree; `0` when `--processes` was not requested |
+| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable`. A folder moved by hand has a second entry at its current path when that path was scanned |
+| `reclaimable_cache_bytes` | int | yes | Rebuildable cache bytes in this worktree, excluding checkouts nested inside it; `0` when `--weight` was not requested |
+| `live_process_count` | int | yes | Matched processes with `cwd` inside this worktree, counted for the innermost checkout only; `0` when `--processes` was not requested |
 | `live_processes` | array | when non-empty | `ProcessInfo[]`: `{ pid: int, command: string, ports?: int[] }` (`ports` omitted when empty; CLI args are never emitted) |
 | `findings` | array | yes | Worktree-scoped `Finding[]` |
 
@@ -115,7 +119,7 @@ Every field below was verified against the Straytree Rust release binary (`targe
 
 ## Snapshot identity (`--identity-key FILE`)
 
-`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. Positional IDs do not. Compare keyed reports only when their keys and coverage match. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
+`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. Positional IDs do not. Compare keyed reports only when their keys and coverage match. `config_digest` covers the Straytree config file, not the user's global Git ignore file, so a change there can move files between `dirty_worktree` and the `ignored_*` codes. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
 
 ## Redaction
 
@@ -136,5 +140,6 @@ Every field below was verified against the Straytree Rust release binary (`targe
 
 - `vs_base` is `{status: compared|base_not_present|failed, ahead?, behind?, contained?}`. `contained` uses cached refs only, and `false` may still mean squash-merged or a stale fetch. `base_not_present` is informational. `failed` comes with a `git_command_failed` finding and exit 2.
 - `null` (`outside_cached_count`, `tip_committed_unix`) means the value could not be established, and a matching `git_command_failed` exists. Never read `null` as zero.
+- `status_skipped_repo_filter` means file changes were not checked because a Git filter is configured. When only a submodule configures one, the parent worktree keeps its own `dirty_worktree` finding alongside it.
 - `label` values are sanitized branch names, present only in unredacted output. `branch_id`, `worktree_id` and `store_id` are positional within one scan; don't compare them across scans.
 - Redaction keeps IDs, counts, booleans, statuses and timestamps. Treat timestamps as low-risk metadata, not as anonymous.

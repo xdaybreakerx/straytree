@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -21,6 +22,8 @@ pub enum GitError {
     NonZero(Option<i32>),
     #[error("status skipped because a repository filter could execute")]
     UnsafeFilter,
+    #[error("status would enter a submodule whose filter could execute")]
+    UnsafeSubmoduleFilter,
     #[error("git produced malformed output: {0}")]
     MalformedOutput(&'static str),
 }
@@ -52,7 +55,13 @@ pub const HARDENED_GIT_ARGS: &[&str] = &[
     "safe.bareRepository=all",
     "-c",
     "submodule.recurse=false",
+    // `git log` and `git stash list` would otherwise run the configured `gpg.program`.
+    "-c",
+    "log.showSignature=false",
 ];
+
+/// Keeps `git status` out of submodule work trees. Moved submodule HEADs are still reported.
+pub const IGNORE_SUBMODULE_CONTENTS: &str = "--ignore-submodules=dirty";
 
 /// Runs a prepared command with bounded execution and pipe draining.
 pub fn run_output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, GitError> {
@@ -122,6 +131,15 @@ pub fn run_output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Ou
 pub struct GitRunner {
     pub timeout: Duration,
     pub git_bin: PathBuf,
+    /// The user's own `core.excludesFile`, applied to `git status`.
+    user_excludes_file: Option<OsString>,
+}
+
+/// Settings in one repository's config that change how `git status` may be run.
+#[derive(Debug, Default)]
+struct StatusConfig {
+    has_filter: bool,
+    sets_excludes_file: bool,
 }
 
 impl GitRunner {
@@ -129,11 +147,36 @@ impl GitRunner {
         Self {
             timeout,
             git_bin: PathBuf::from("git"),
+            user_excludes_file: None,
         }
     }
 
     pub fn with_git_bin(timeout: Duration, git_bin: PathBuf) -> Self {
-        Self { timeout, git_bin }
+        Self {
+            timeout,
+            git_bin,
+            user_excludes_file: None,
+        }
+    }
+
+    /// Reads `core.excludesFile` from the user's own Git config, the one setting taken from
+    /// there, so files they ignore everywhere are not reported as untracked. If it cannot be
+    /// read, those files are reported rather than hidden.
+    pub fn with_user_excludes(mut self) -> Self {
+        let mut cmd = self.command(Path::new("."), true);
+        // No repository takes part in this lookup.
+        cmd.env("GIT_DIR", "/dev/null").args([
+            "config",
+            "-z",
+            "--type=path",
+            "--get",
+            "core.excludesFile",
+        ]);
+        self.user_excludes_file = run_output_with_timeout(cmd, self.timeout)
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| parse_config_path(&out.stdout).ok());
+        self
     }
 
     /// Runs `git` with hardened read-only, local-only flags, sanitized env, and a timeout,
@@ -141,33 +184,42 @@ impl GitRunner {
     /// and empty output (never log raw stderr).
     pub fn run_output(&self, dir: &Path, args: &[&str]) -> Result<Output, GitError> {
         // Status can invoke clean/process drivers even with hooks and fsmonitor disabled.
-        // Inspect only key names, including worktree config and conditional includes.
+        // It also runs a second `git status` in each submodule, which reads that
+        // submodule's own config.
+        let mut excludes_file = None;
         if args.first() == Some(&"status") {
-            match self.run_bytes(
-                dir,
-                &[
-                    "config",
-                    "--includes",
-                    "--name-only",
-                    "--get-regexp",
-                    r"^filter\..*\.(clean|process|smudge)$",
-                ],
-            ) {
-                Err(GitError::NonZero(Some(1))) => {} // no matching keys
-                Ok(_) => return Err(GitError::UnsafeFilter),
-                Err(error) => return Err(error),
+            let config = self.status_config(dir)?;
+            if config.has_filter {
+                return Err(GitError::UnsafeFilter);
+            }
+            if !args.contains(&IGNORE_SUBMODULE_CONTENTS) && self.submodule_filter_possible(dir)? {
+                return Err(GitError::UnsafeSubmoduleFilter);
+            }
+            // Command-line config would override the repository's own choice.
+            if !config.sets_excludes_file {
+                excludes_file = self.user_excludes_file.as_ref();
             }
         }
+        let mut cmd = self.command(dir, false);
+        if let Some(path) = excludes_file {
+            let mut setting = OsString::from("core.excludesFile=");
+            setting.push(path);
+            cmd.arg("-c").arg(setting);
+        }
+        cmd.args(args);
+        run_output_with_timeout(cmd, self.timeout)
+    }
+
+    /// `git` with hardened flags and a sanitized environment. System and user config stay
+    /// out unless `with_user_config` is set.
+    fn command(&self, dir: &Path, with_user_config: bool) -> Command {
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(dir)
             .args(HARDENED_GIT_ARGS)
-            .args(args)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_PAGER", "cat")
             .env("GIT_ASKPASS", "")
@@ -185,8 +237,66 @@ impl GitRunner {
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_SSH");
+        if !with_user_config {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
+        cmd
+    }
 
-        run_output_with_timeout(cmd, self.timeout)
+    /// Inspects only key names, including worktree config and conditional includes.
+    fn status_config(&self, dir: &Path) -> Result<StatusConfig, GitError> {
+        match self.run_bytes(
+            dir,
+            &[
+                "config",
+                "--includes",
+                "--name-only",
+                "--get-regexp",
+                r"^(filter\..*\.(clean|process|smudge)|core\.excludesfile)$",
+            ],
+        ) {
+            Ok(names) => {
+                let is_excludes = |name: &[u8]| name == b"core.excludesfile";
+                let mut names = names.split(|&b| b == b'\n').filter(|name| !name.is_empty());
+                Ok(StatusConfig {
+                    has_filter: names.clone().any(|name| !is_excludes(name)),
+                    sets_excludes_file: names.any(is_excludes),
+                })
+            }
+            Err(GitError::NonZero(Some(1))) => Ok(StatusConfig::default()), // no matching keys
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether any checked-out submodule below `dir` configures a filter, or cannot be
+    /// inspected well enough to rule one out.
+    fn submodule_filter_possible(&self, dir: &Path) -> Result<bool, GitError> {
+        let list = |repo: &Path| {
+            self.run_bytes(repo, &["ls-files", "--stage", "-z"])
+                .and_then(|bytes| parse_gitlink_paths(&bytes))
+                .map(|links| {
+                    links
+                        .into_iter()
+                        .map(|link| repo.join(link))
+                        .filter(|path| std::fs::symlink_metadata(path.join(".git")).is_ok())
+                        .collect::<Vec<PathBuf>>()
+                })
+        };
+        let mut pending = list(dir)?;
+        while let Some(submodule) = pending.pop() {
+            if self
+                .status_config(&submodule)
+                .map_or(true, |config| config.has_filter)
+            {
+                return Ok(true);
+            }
+            match list(&submodule) {
+                Ok(nested) => pending.extend(nested),
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 
     /// Runs `git` with hardened read-only, local-only flags, sanitized env, and a timeout.
@@ -227,29 +337,78 @@ fn bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, GitError> {
     }
 }
 
-/// Parses `git rev-parse --path-format=absolute --git-common-dir`.
-pub fn parse_git_common_dir(out: &[u8]) -> Result<PathBuf, GitError> {
+/// Parses `git ls-files --stage -z` and returns the paths of gitlinks (submodules).
+pub fn parse_gitlink_paths(out: &[u8]) -> Result<Vec<PathBuf>, GitError> {
+    if out.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(records) = out.strip_suffix(b"\0") else {
+        return Err(GitError::MalformedOutput(
+            "ls-files output missing NUL terminator",
+        ));
+    };
+    let mut paths = Vec::new();
+    for record in records.split(|&b| b == 0) {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return Err(GitError::MalformedOutput("missing tab in ls-files record"));
+        };
+        if record.starts_with(b"160000 ") {
+            paths.push(bytes_to_pathbuf(&record[tab + 1..])?);
+        }
+    }
+    Ok(paths)
+}
+
+/// Parses `git config -z --type=path --get` output. An empty value is a valid setting.
+pub fn parse_config_path(out: &[u8]) -> Result<OsString, GitError> {
+    let Some(value) = out.strip_suffix(b"\0") else {
+        return Err(GitError::MalformedOutput("config path missing NUL"));
+    };
+    if value.is_empty() {
+        return Ok(OsString::new());
+    }
+    bytes_to_pathbuf(value).map(PathBuf::into_os_string)
+}
+
+/// Parses `git rev-parse --is-inside-work-tree`.
+pub fn parse_inside_work_tree(out: &[u8]) -> Result<bool, GitError> {
+    match strip_single_trailing_newline(out) {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => Err(GitError::MalformedOutput("unexpected work tree answer")),
+    }
+}
+
+/// Parses `git symbolic-ref HEAD` on exit 0.
+pub fn parse_symbolic_ref(out: &[u8]) -> Result<String, GitError> {
+    let name = std::str::from_utf8(strip_single_trailing_newline(out))
+        .map_err(|_| GitError::MalformedOutput("non-UTF-8 symbolic ref"))?;
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GitError::MalformedOutput("invalid symbolic ref"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Parses `git rev-parse --path-format=absolute` output for a single existing directory
+/// (`--git-common-dir`, `--git-dir` or `--show-toplevel`).
+pub fn parse_absolute_dir(out: &[u8]) -> Result<PathBuf, GitError> {
     if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in git-common-dir"));
+        return Err(GitError::MalformedOutput("NUL byte in directory path"));
     }
     let line = strip_single_trailing_newline(out);
     if line.is_empty() {
-        return Err(GitError::MalformedOutput("empty git-common-dir output"));
+        return Err(GitError::MalformedOutput("empty directory path"));
     }
     if line.contains(&b'\n') || line.contains(&b'\r') {
-        return Err(GitError::MalformedOutput(
-            "multi-line git-common-dir output",
-        ));
+        return Err(GitError::MalformedOutput("multi-line directory path"));
     }
     let path = bytes_to_pathbuf(line)?;
     if !path.is_absolute() {
-        return Err(GitError::MalformedOutput(
-            "non-absolute git-common-dir output",
-        ));
+        return Err(GitError::MalformedOutput("non-absolute directory path"));
     }
     if !path.is_dir() {
         return Err(GitError::MalformedOutput(
-            "git-common-dir path is not an existing directory",
+            "path is not an existing directory",
         ));
     }
     Ok(canonical_path(&path))
@@ -839,24 +998,64 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn parse_git_common_dir_valid_and_malformed() {
+    fn parse_absolute_dir_valid_and_malformed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let valid_dir = tmp.path().join("repo.git");
         std::fs::create_dir(&valid_dir).unwrap();
 
         let with_nl = format!("{}\n", valid_dir.display());
-        let parsed = parse_git_common_dir(with_nl.as_bytes()).unwrap();
+        let parsed = parse_absolute_dir(with_nl.as_bytes()).unwrap();
         assert_eq!(parsed, canonical_path(&valid_dir));
 
         // Empty, whitespace, multi-line, relative, non-existent, and NUL outputs must fail.
-        assert!(parse_git_common_dir(b"").is_err());
-        assert!(parse_git_common_dir(b"\n").is_err());
-        assert!(parse_git_common_dir(b"relative/path/.git\n").is_err());
-        assert!(parse_git_common_dir(b"/nonexistent/path/for/straytree/test\n").is_err());
+        assert!(parse_absolute_dir(b"").is_err());
+        assert!(parse_absolute_dir(b"\n").is_err());
+        assert!(parse_absolute_dir(b"relative/path/.git\n").is_err());
+        assert!(parse_absolute_dir(b"/nonexistent/path/for/straytree/test\n").is_err());
         let multi = format!("{}\nextra\n", valid_dir.display());
-        assert!(parse_git_common_dir(multi.as_bytes()).is_err());
+        assert!(parse_absolute_dir(multi.as_bytes()).is_err());
         let with_nul = format!("{}\0\n", valid_dir.display());
-        assert!(parse_git_common_dir(with_nul.as_bytes()).is_err());
+        assert!(parse_absolute_dir(with_nul.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn parse_gitlink_paths_returns_only_submodules() {
+        let oid = "a".repeat(40);
+        let listing =
+            format!("100644 {oid} 0\tREADME\0160000 {oid} 0\tlibs/a b\0100755 {oid} 0\t160000 x\0");
+        assert_eq!(
+            parse_gitlink_paths(listing.as_bytes()).unwrap(),
+            vec![PathBuf::from("libs/a b")]
+        );
+        assert!(parse_gitlink_paths(b"").unwrap().is_empty());
+        assert!(parse_gitlink_paths(b"160000 abc 0\tsub").is_err());
+        assert!(parse_gitlink_paths(b"160000 abc 0 sub\0").is_err());
+        assert!(parse_gitlink_paths(b"160000 abc 0\t\0").is_err());
+    }
+
+    #[test]
+    fn parse_config_path_accepts_empty_and_rejects_malformed() {
+        assert_eq!(
+            parse_config_path(b"/home/me/my ignore\0").unwrap(),
+            "/home/me/my ignore"
+        );
+        assert_eq!(parse_config_path(b"\0").unwrap(), "");
+        assert!(parse_config_path(b"").is_err());
+        assert!(parse_config_path(b"/a\n").is_err());
+        assert!(parse_config_path(b"/a\0/b\0").is_err());
+    }
+
+    #[test]
+    fn parse_work_tree_answer_and_symbolic_ref() {
+        assert!(parse_inside_work_tree(b"true\n").unwrap());
+        assert!(!parse_inside_work_tree(b"false\n").unwrap());
+        assert!(parse_inside_work_tree(b"").is_err());
+        assert_eq!(
+            parse_symbolic_ref(b"refs/heads/feat/x\n").unwrap(),
+            "refs/heads/feat/x"
+        );
+        assert!(parse_symbolic_ref(b"\n").is_err());
+        assert!(parse_symbolic_ref(b"a\nb\n").is_err());
     }
 
     #[test]

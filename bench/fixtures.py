@@ -15,6 +15,9 @@ PLANTED_SECRETS = [
     "user:tok@example.invalid",
 ]
 
+# The scanner honours the user's own ignore file. Keep the developer's out of the results.
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+
 RUST_BIN = Path(__file__).resolve().parents[1] / "target" / "release" / "straytree"
 
 
@@ -32,7 +35,8 @@ def git_setup(cwd: Path, *args: str, check: bool = True) -> subprocess.Completed
         }
     )
     return subprocess.run(
-        ["git", *args],
+        # Background maintenance would show up as a write between tree snapshots.
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
         cwd=str(cwd),
         env=env,
         text=True,

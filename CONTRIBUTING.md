@@ -1,6 +1,6 @@
 # Working on Straytree
 
-Use stable Rust with edition 2024 support, Git and Python 3.10 or newer.
+Use Rust 1.88 or newer, Git and Python 3.10 or newer. CI also checks that the code builds with 1.88, the `rust-version` in `Cargo.toml`.
 On Linux, the acceptance suite also needs strace and a process namespace where the test user can inspect its own processes.
 
 Run these checks from the repository root.

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,6 +15,7 @@ const HELP_EXIT_CODES_LINE: &str = "Exit codes: 0 ok, 1 review, 2 incomplete (re
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -26,6 +27,7 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
     joined.push(":");
     joined.push(orig);
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .env("PATH", joined)
         .output()
@@ -34,12 +36,16 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
 
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .expect("git setup");
@@ -518,5 +524,82 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
     assert!(
         !canary.exists(),
         "hostile config canary executed during usage/config error path"
+    );
+}
+
+#[test]
+fn unknown_config_keys_are_config_errors() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let ws = root.join("ws");
+    init_origin_and_clone(root, &ws, "app");
+    let config = root.join("config.json");
+    fs::write(&config, r#"{"exclude_dir": ["app"]}"#).unwrap();
+    let (config, ws) = (config.to_str().unwrap(), ws.to_str().unwrap());
+
+    let out = run_cli(&["--config", config, ws]);
+    assert_eq!(out.status.code(), Some(78));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown field `exclude_dir`"), "{stderr}");
+    assert!(stderr.contains("`exclude_dirs`"), "{stderr}");
+    assert!(stderr.trim_end().ends_with(CONFIG_FINAL_LINE), "{stderr}");
+
+    let out = run_cli(&["--redact", "--config", config, ws]);
+    assert_eq!(out.status.code(), Some(78));
+    assert!(
+        !String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("exclude_dir")
+    );
+}
+
+#[test]
+fn closed_output_pipe_keeps_the_scan_exit_code() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let (_, repo) = init_origin_and_clone(tmp.path(), &ws, "app");
+    for expected in [0, 1] {
+        for args in [&["--json"][..], &["--verbose"][..], &[][..]] {
+            let mut child = Command::new(BIN)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .arg(&ws)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stdout.take());
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(expected), "{args:?}: {stderr}");
+            assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        }
+        fs::write(repo.join("draft.md"), "work\n").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_report_exits_2_with_a_reason() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    init_origin_and_clone(tmp.path(), &ws, "app");
+    let out = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg(&ws)
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("could not write the report")
     );
 }

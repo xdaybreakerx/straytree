@@ -18,6 +18,7 @@ const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (e
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -735,6 +736,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     // 1. Single root (--verbose) with fake HOME: in-root paths relative, outside under HOME -> ~/...,
     //    outside not under HOME -> absolute canonical path.
     let single = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["--verbose", "--color=never", root_a.to_str().unwrap()])
         .env("HOME", &fake_home)
         .output()
@@ -773,6 +775,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
 
     // 2. Single root passed as the repo itself (--verbose): store is `.git`, main wt is `.`, sibling is outside (absolute).
     let repo_root = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["--verbose", "--color=never", app.to_str().unwrap()])
         .env("HOME", &fake_home)
         .output()
@@ -789,6 +792,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
 
     // 3. Multiple roots (--verbose): numbered Root [1] / Root [2] headers and [1]/ / [2]/ prefixes.
     let multi = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
             "--verbose",
             "--color=never",
@@ -827,6 +831,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
 
     // 4. Redacted --verbose human output omits Root lines and paths completely.
     let red = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
             "--verbose",
             "--redact",
@@ -847,6 +852,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
 
     // 5. Unredacted JSON output still preserves full absolute canonical paths (never relative or ~).
     let json_out = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["--json", root_a.to_str().unwrap(), root_b.to_str().unwrap()])
         .env("HOME", &fake_home)
         .output()

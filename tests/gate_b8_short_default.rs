@@ -47,6 +47,7 @@ fn assert_no_forbidden_words(text: &str, label: &str) {
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -55,6 +56,8 @@ fn run_cli(args: &[&str]) -> Output {
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Gate B8 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
@@ -682,6 +685,7 @@ fn outside_root_home_abbreviation_multi_root_and_optional_collectors_in_short_de
 
     let listener = LoopbackListener::spawn_in(&app);
     let out = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
             "--weight",
             "--processes",

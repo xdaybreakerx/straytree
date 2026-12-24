@@ -47,6 +47,8 @@ fn find_real_bin(name: &str) -> PathBuf {
 fn git_setup(dir: &Path, args: &[&str]) {
     let out = Command::new(find_real_bin("git"))
         .current_dir(dir)
+        // Keep background Git maintenance out of the zero-write inventory.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Handoff Fixture")
         .env("GIT_AUTHOR_EMAIL", "handoff@example.invalid")
@@ -104,6 +106,7 @@ fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
 
 fn run_cli(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.args(args);
     #[cfg(target_os = "macos")]
     if let Some(dir) = extra_path {

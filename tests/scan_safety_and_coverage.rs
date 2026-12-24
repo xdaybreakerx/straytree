@@ -708,3 +708,33 @@ fn skipped_file_advice_covers_submodules_and_names_what_was_skipped() {
 
 const FILTER_ADVICE: &str = "Git filters are programs, so Straytree doesn't run them. \
      If you trust a skipped repository and its submodules, run git status there.\n";
+
+#[test]
+fn cached_refs_note_is_kept_if_the_refs_cannot_be_listed() {
+    let fx = Fixture::new();
+    let repo = fx.ws.join("solo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    commit_file(&repo, "a.txt", "a\n");
+
+    let note = "Compared with your last fetch only.";
+    let text = render_human_report(&scan(&fx.ws), false, false);
+    assert!(!text.contains(note), "{text}");
+
+    let wrapper = fx.root.join("git-without-remote-refs");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nfor a; do [ \"$a\" = refs/remotes ] && exit 1; done\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let report = scan_with(
+        &fx.ws,
+        AuditOptions {
+            git_bin: Some(wrapper),
+            ..AuditOptions::default()
+        },
+    );
+    let text = render_human_report(&report, false, false);
+    assert!(text.contains(note), "{text}");
+}

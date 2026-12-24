@@ -439,6 +439,8 @@ pub struct StoreReport {
     pub branch_list_failed: bool,
     pub worktree_list_failed: bool,
     pub base_status: BaseStoreStatus,
+    /// Whether comparisons may have used cached remote refs. Refs can outlive their remote.
+    pub may_have_cached_remote_refs: bool,
     pub main_worktree_path: Option<std::path::PathBuf>,
 }
 

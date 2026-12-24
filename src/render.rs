@@ -45,7 +45,7 @@ pub const ALL_FAILURE_CONTEXTS: [FailureContext; 12] = [
 ];
 
 /// Canonical plain-English base phrase for every `EvidenceCode`.
-/// Kept identical to `EVIDENCE_PHRASES` in `tools/snapshot_diff.py` (verified by `bench/gate_b8.py`).
+/// Tests hold this table to `evidence_base_phrase`.
 pub const EVIDENCE_PHRASES: &[(&str, &str)] = &[
     ("dirty_worktree", "uncommitted changes"),
     (
@@ -87,7 +87,7 @@ pub const EVIDENCE_PHRASES: &[(&str, &str)] = &[
 ];
 
 /// Canonical plain-English base phrase for every `FailureContext` of `git_command_failed`.
-/// Kept identical to `FAILURE_CONTEXT_PHRASES` in `tools/snapshot_diff.py` (verified by `bench/gate_b8.py`).
+/// Tests hold this table to `failure_context_base_phrase`.
 pub const FAILURE_CONTEXT_PHRASES: &[(&str, &str)] = &[
     ("common_dir_check", "could not resolve git directory"),
     ("remote_list_check", "could not list remotes"),

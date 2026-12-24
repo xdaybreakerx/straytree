@@ -75,7 +75,7 @@ Scans block the hooks, filters, signature verifiers and similar programs that re
 
 ## Project status
 
-Private and unreleased, under the [MIT licence](LICENSE). The scanner has been tested on macOS and Linux ARM64.
+Private and unreleased, under the [MIT licence](LICENSE). CI tests it on macOS and x86-64 Linux.
 Read the [JSON contract](skill/straytree-handoff/references/json-contract.md) and
 [handoff skill](skill/straytree-handoff/SKILL.md) for integration guidance.
 See [contributing](CONTRIBUTING.md) for local checks and [security](SECURITY.md) for reporting issues.

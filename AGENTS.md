@@ -26,12 +26,6 @@ Use synthetic repositories only. Follow the [local checks](CONTRIBUTING.md) in o
 
 The human developer trial remains **on hold**, confirmed by the owner on 24 December 2026. If the owner resumes it, use the B.8 packet in the archive and follow its neutral instructions. A native snapshot diff remains deferred.
 
-The owner chose the MIT licence and delegated the release gate on 24 December 2026. **The gate is closed.** Open it only when CI passes on the release revision for macOS and Linux, and these known defects are fixed with regression tests:
-
-- the global `core.excludesFile` is ignored, so globally ignored files are reported as untracked
-- a `.bare` directory with a `.git` pointer file always fails the stash check and exits 2
-- a closed output pipe panics with undocumented exit 101
-- unknown keys in the config file are accepted silently
-- the documented Rust requirement is too low; the code needs 1.88
+The owner chose the MIT licence and delegated the release gate on 24 December 2026. **The gate is closed.** The defects that held it are fixed with regression tests. Open it only when CI passes on the release revision on `main` for macOS and Linux.
 
 Making the repository public or publishing a package is a separate step. Ask the owner first.

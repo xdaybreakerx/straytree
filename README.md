@@ -178,7 +178,7 @@ A scan does not look for repositories in:
 
 - dependency and cache folders such as `node_modules` and `.venv`, or `build`, `dist` and `target` inside a checkout
 - folders named by `exclude_dirs` in your [config file](#config-file)
-- bare repositories stored inside a checkout, because their config can arrive with a clone. A scan that starts below the checkout's top folder still skips the ones with tracked files, but can open untracked ones
+- bare repositories stored inside a checkout, because their config can arrive with a clone. A scan that starts below the checkout's top folder still skips the ones with tracked files, but can open untracked ones. A worktree that you made from such a repository is still followed
 - worktrees outside the directories you name, beyond the worktree itself
 
 A folder that cannot be read gives exit 2.

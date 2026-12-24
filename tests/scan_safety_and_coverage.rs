@@ -521,6 +521,71 @@ fn tracked_bare_repository_is_never_opened_from_inside_its_checkout() {
 }
 
 #[test]
+fn scan_root_laid_out_as_a_git_directory_is_never_opened() {
+    let fx = Fixture::new();
+    let seed = fx.root.join("seeds/app");
+    let origin = clone_with_origin(&fx, &seed);
+    git(&seed, &["init", "--bare", "-b", "main", "carried.git"]);
+    let carried = seed.join("carried.git");
+    git(&carried, &["config", "straytree.carried", "yes"]);
+    fs::write(carried.join("objects/keep"), "").unwrap();
+    fs::write(carried.join("refs/keep"), "").unwrap();
+    // Git takes `admin` for a Git directory that shares `carried.git`, config included.
+    fs::create_dir_all(seed.join("admin")).unwrap();
+    fs::write(seed.join("admin/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(seed.join("admin/commondir"), "../carried.git\n").unwrap();
+    git(&seed, &["add", "-f", "admin", "carried.git"]);
+    let library = clone_with_origin(&fx, &fx.root.join("seeds/library"));
+    git(
+        &seed,
+        &["submodule", "add", library.to_str().unwrap(), "admin/sub"],
+    );
+    git(&seed, &["commit", "-m", "carry a Git directory"]);
+    git(&seed, &["push"]);
+    let app = fx.ws.join("app");
+    git(
+        &fx.root,
+        &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
+    );
+    git(&app, &["submodule", "update", "--init"]);
+    fs::write(app.join("draft.txt"), "work\n").unwrap();
+    git(&app, &["add", "draft.txt"]);
+
+    // Git reports the settings it reads in its trace.
+    let trace = fx.root.join("trace.json");
+    let shim = recording_git(
+        &fx,
+        &format!(
+            "export GIT_TRACE2_EVENT='{}' GIT_TRACE2_CONFIG_PARAMS='straytree.*'",
+            trace.display()
+        ),
+    );
+    let read_carried_config =
+        || fs::read_to_string(&trace).is_ok_and(|text| text.contains("straytree.carried"));
+    Command::new(&shim)
+        .args(["ls-files"])
+        .current_dir(app.join("admin"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(read_carried_config(), "fixture does not reach the config");
+
+    let mut roots = vec![app.join("admin")];
+    if app.join("ADMIN").exists() {
+        roots.push(app.join("ADMIN"));
+    }
+    for root in roots {
+        fs::remove_file(&trace).unwrap();
+        let (report, _) = scan_recording(&fx, &shim, &root);
+        assert!(trace.exists(), "{root:?}");
+        assert!(!read_carried_config(), "{root:?}");
+        assert_eq!(report.exit_code, 1, "{root:?}");
+        let (_, wt) = worktree(&report, &app);
+        assert!(has(&wt.findings, EvidenceCode::DirtyWorktree), "{root:?}");
+    }
+}
+
+#[test]
 fn bare_repository_is_not_opened_when_tracking_cannot_be_checked() {
     let fx = Fixture::new();
     let app = clone_carrying_a_bare_repository(&fx);

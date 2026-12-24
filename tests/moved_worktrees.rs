@@ -14,6 +14,8 @@ use straytree::model::{Report, WorktreeReport};
 use straytree::render::render_human_report;
 use tempfile::TempDir;
 
+mod common;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
@@ -616,8 +618,10 @@ fn unresolved_folder_that_cannot_claim_the_registration_keeps_the_link() {
 /// Runs the CLI with a deadline, so that a blocked read fails the test instead of hanging it.
 fn scan_within(fx: &Fixture, limit: Duration) -> (i32, serde_json::Value) {
     let report = fx.root.join("report.json");
+    // Git itself blocks on some of these files, so every call needs a limit.
+    let per_call = common::HUNG_CALL_LIMIT.as_secs().to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_straytree"))
-        .args(["--json", "--timeout", "1"])
+        .args(["--json", "--timeout", &per_call])
         .arg(&fx.ws)
         .stdout(fs::File::create(&report).unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -636,7 +640,9 @@ fn scan_within(fx: &Fixture, limit: Duration) -> (i32, serde_json::Value) {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let json = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    // Without the repository the callers' checks would pass without testing anything.
+    assert_eq!(json["stores"].as_array().unwrap().len(), 1, "{json}");
     (status.code().unwrap(), json)
 }
 

@@ -14,6 +14,8 @@ use straytree::render::render_human_report;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 
 const FORBIDDEN_PHRASES: &[&str] = &[
@@ -202,6 +204,7 @@ exec "{real_git}" "$@"
     );
     fs::write(&shim_path, script).unwrap();
     fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::warm_up(&shim_path);
     shim_path
 }
 
@@ -530,25 +533,23 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         ("exit1_with_stderr", "echo 'corrupt object' >&2\nexit 1"),
         ("exit128", "echo 'fatal: broken' >&2\nexit 128"),
         ("malformed_oid", "printf 'not-a-valid-sha\\n'\nexit 0"),
-        ("timeout", "exec sleep 30"),
+        ("timeout", common::HANG),
     ] {
         let shim_dir = root.join(format!("shim-revparse-{name}"));
         let shim = create_git_fault_shim(&shim_dir, "rev-parse", Some("--verify"), action);
-        let timeout = if name == "timeout" {
-            Duration::from_millis(600)
-        } else {
-            Duration::from_secs(5)
+        let roots = std::slice::from_ref(&ws);
+        let opts = AuditOptions {
+            base_ref: Some("origin/main".to_owned()),
+            now_unix: Some(1_710_000_000),
+            timeout: Some(Duration::from_secs(5)),
+            git_bin: Some(shim),
+            ..AuditOptions::default()
         };
-        let rep = audit_roots(
-            std::slice::from_ref(&ws),
-            &AuditOptions {
-                base_ref: Some("origin/main".to_owned()),
-                now_unix: Some(1_710_000_000),
-                timeout: Some(timeout),
-                git_bin: Some(shim),
-                ..AuditOptions::default()
-            },
-        );
+        let rep = if name == "timeout" {
+            common::audit_hung(roots, opts)
+        } else {
+            audit_roots(roots, &opts)
+        };
         assert_eq!(
             rep.exit_code, 2,
             "rev-parse fault `{name}` must yield exit 2"

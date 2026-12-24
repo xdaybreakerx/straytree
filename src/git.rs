@@ -791,6 +791,12 @@ pub struct PorcelainWorktree {
     /// Never set by Git: the folder no longer holds this registration's checkout, and these
     /// fields are what the registration still records.
     pub replaced: Option<Replacement>,
+    /// Never set by Git: this replaced registration's folder is also listed by the entry
+    /// with this path, which stands for the checkout there.
+    pub shares_folder_with: Option<PathBuf>,
+    /// Never set by the parser: the path a linked registration is listed at, on the entry
+    /// that stands for that registration.
+    pub registered: Option<PathBuf>,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -841,6 +847,8 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 head_oid: None,
                 branch: None,
                 replaced: None,
+                shares_folder_with: None,
+                registered: None,
             });
             continue;
         }

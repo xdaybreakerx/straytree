@@ -437,9 +437,18 @@ pub struct WorktreeReport {
     pub replaced: Option<Replacement>,
     /// `worktree_id` in the same store of the checkout now in this registration's folder.
     pub replaced_by: Option<String>,
+    /// The path the linked registration this entry stands for records, before any link in it
+    /// is followed. Never serialised.
+    pub registered: Option<std::path::PathBuf>,
+    /// `path` is the registered one, which leads to a folder at some other path. Never
+    /// serialised.
+    pub linked: bool,
     /// The commit Git lists for this entry. Human output names it in commands where the
     /// folder is not confirmed, so `HEAD` there cannot be used. Never serialised.
     pub recorded_oid: Option<String>,
+    /// The full name of the branch Git lists for this entry, where it is known. Never
+    /// serialised.
+    pub recorded_branch: Option<String>,
 }
 
 impl WorktreeReport {

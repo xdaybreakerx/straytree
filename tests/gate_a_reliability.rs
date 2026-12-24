@@ -628,9 +628,16 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
         ));
     }
 
-    // H. Detached HEAD `rev-list --count HEAD --not --remotes`: exit, timeout, malformed ->
+    // H. Detached HEAD `rev-list --count <commit> --not --remotes`: exit, timeout, malformed ->
     //    worktree git_command_failed (exit 2), never false clean, retains dirty_worktree.
     git_setup(&repo, &["checkout", "--detach", "HEAD"]);
+    let head = Command::new(find_real_bin("git"))
+        .current_dir(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git spawn");
+    let detached_at = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+    assert!(!detached_at.is_empty());
     for (label, mode) in [
         ("exit", FaultMode::Exit(128)),
         ("timeout", FaultMode::Timeout),
@@ -638,7 +645,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
         ("empty", FaultMode::Malformed("")),
     ] {
         let shim_dir = root.join(format!("shim-detached-revlist-{label}"));
-        let git_bin = create_git_fault_shim(&shim_dir, "rev-list", Some("HEAD"), mode);
+        let git_bin = create_git_fault_shim(&shim_dir, "rev-list", Some(&detached_at), mode);
         let rep = audit_fault(&ws, git_bin, mode);
         assert_eq!(rep.exit_code, 2, "detached rev-list {label} must exit 2");
         assert!(has_finding(

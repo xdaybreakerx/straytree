@@ -991,6 +991,7 @@ fn audit_store(
         .map(|d| d.as_secs() / 86_400);
 
     // 1. Remotes and fetch refspecs
+    let mut may_have_cached_remote_refs = true;
     match runner
         .run_bytes(entry_dir, &["remote"])
         .and_then(|bytes| parse_remotes(&bytes))
@@ -1004,6 +1005,18 @@ fn audit_store(
             .with_failure(FailureContext::RemoteListCheck),
         ),
         Ok(remotes) if remotes.is_empty() => {
+            // If this cannot be read, keep the caveat.
+            may_have_cached_remote_refs = runner
+                .run_bytes(
+                    entry_dir,
+                    &[
+                        "for-each-ref",
+                        "--count=1",
+                        "--format=%(refname)",
+                        "refs/remotes",
+                    ],
+                )
+                .map_or(true, |refs| !refs.is_empty());
             findings.push(Finding::simple(
                 EvidenceCode::MissingRemote,
                 Severity::Unknown,
@@ -1521,6 +1534,7 @@ fn audit_store(
         branch_list_failed,
         worktree_list_failed,
         base_status,
+        may_have_cached_remote_refs,
         main_worktree_path,
     };
     store.status = compute_store_status(&store);

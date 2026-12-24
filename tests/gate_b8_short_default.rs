@@ -814,6 +814,47 @@ fn cached_refs_note_follows_what_was_compared_with_remote_refs() {
         &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
     );
 
+    // Cached remote refs without any remote: an ordinary repository and a bare hub.
+    let orphaned = root.join("orphaned");
+    let local = orphaned.join("app");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    commit(&local, "a.txt");
+    git_setup(&local, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    commit(&local, "b.txt");
+    let text = short_view(&["--color=never", orphaned.to_str().unwrap()]);
+    assert!(text.contains("1 commit not on any remote"), "{text}");
+    assert!(
+        text.contains("Nothing was fetched, and unpushed commits may already be squash-merged"),
+        "{text}"
+    );
+
+    let removed = root.join("removed");
+    fs::create_dir_all(&removed).unwrap();
+    git_setup(
+        &removed,
+        &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
+    );
+    let hub = removed.join("hub.git");
+    git_setup(
+        &hub,
+        &[
+            "fetch",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    git_setup(&hub, &["remote", "remove", "origin"]);
+    let text = short_view(&[
+        "--color=never",
+        "--base",
+        "origin/main",
+        removed.to_str().unwrap(),
+    ]);
+    assert!(text.contains("no remote configured"), "{text}");
+    assert!(text.contains("behind origin/main"), "{text}");
+    assert!(text.contains(CLEAN_NOTE), "{text}");
+
     // Leftover remote-tracking refs and no refspec: ahead/behind counts still use them.
     let leftover = root.join("leftover");
     fs::create_dir_all(&leftover).unwrap();
@@ -853,7 +894,7 @@ fn cached_refs_note_follows_what_was_compared_with_remote_refs() {
             let text = short_view(&args);
             let claims = text.contains("on any remote");
             assert_eq!(claims, ws != &clean, "{text}");
-            // With no remote, "not on any remote" is simply true.
+            // With no cached remote refs, "not on any remote" is simply true.
             assert_eq!(
                 text.contains("Compared with your last fetch only."),
                 noted,

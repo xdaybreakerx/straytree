@@ -1368,11 +1368,11 @@ fn format_short_missing_upstream(
 }
 
 /// Whether anything reported for this store was compared with cached remote refs.
-/// A repository with no remote has none, so what it says about remotes is simply true.
+/// Without such refs, what it says about remotes is simply true.
 fn used_cached_refs(st: &StoreReport) -> bool {
     let counted = |c: OutsideCachedCount| matches!(c, OutsideCachedCount::Count(_));
     let compared = |b: BaseComparison| matches!(b, BaseComparison::Compared(_));
-    has_remote(st)
+    st.may_have_cached_remote_refs
         && (st
             .branches
             .iter()
@@ -1381,12 +1381,6 @@ fn used_cached_refs(st: &StoreReport) -> bool {
                 .worktrees
                 .iter()
                 .any(|w| counted(w.outside_cached) || compared(w.vs_base)))
-}
-
-fn has_remote(st: &StoreReport) -> bool {
-    !st.findings
-        .iter()
-        .any(|f| f.code == EvidenceCode::MissingRemote)
 }
 
 /// The footer explains these rows once.
@@ -1641,7 +1635,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     continue;
                 }
                 if f.code == EvidenceCode::DetachedTipOutsideCachedRefs {
-                    has_unpushed_finding |= has_remote(st);
+                    has_unpushed_finding |= st.may_have_cached_remote_refs;
                     wt_has_detached_phrase[idx] = true;
                 }
                 if f.code == EvidenceCode::InaccessiblePath {
@@ -1690,7 +1684,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                 continue;
             }
             if f.code == EvidenceCode::BranchOutsideCachedRefs {
-                has_unpushed_finding |= has_remote(st);
+                has_unpushed_finding |= st.may_have_cached_remote_refs;
                 // The missing-upstream phrase for this branch already gives the count.
                 let id = f.branch.as_ref().map(|b| &b.branch_id);
                 if st.findings.iter().any(|other| {
@@ -2473,6 +2467,7 @@ mod tests {
             branch_list_failed: false,
             worktree_list_failed: false,
             base_status: BaseStoreStatus::NotRequested,
+            may_have_cached_remote_refs: true,
             main_worktree_path: Some(PathBuf::from(dirty_root)),
         };
         let wt = WorktreeReport {
@@ -2645,6 +2640,7 @@ mod tests {
             branch_list_failed: false,
             worktree_list_failed: false,
             base_status: BaseStoreStatus::NotRequested,
+            may_have_cached_remote_refs: true,
             main_worktree_path: None,
         };
         let phrase = |st: &StoreReport| format_short_missing_upstream(st, &meta, true, false);

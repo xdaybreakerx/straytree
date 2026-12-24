@@ -26,6 +26,6 @@ Use synthetic repositories only. Follow the [local checks](CONTRIBUTING.md) in o
 
 The human developer trial remains **on hold**, confirmed by the owner on 24 December 2026. If the owner resumes it, use the B.8 packet in the archive and follow its neutral instructions. A native snapshot diff remains deferred.
 
-The owner chose the MIT licence and delegated the release gate on 24 December 2026. **The gate is closed.** The defects that held it are fixed with regression tests. Open it only when CI passes on the release revision on `main` for macOS and Linux.
+The owner chose the MIT licence and delegated the release gate on 24 December 2026. **The gate is open** as of `a822011`, where CI passed on `main` for macOS and Linux. The defects that held it are fixed with regression tests. Before releasing a later revision, confirm that CI passes on it. Close the gate again if a release-blocking defect turns up.
 
 Making the repository public or publishing a package is a separate step. Ask the owner first.

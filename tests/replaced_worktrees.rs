@@ -1448,3 +1448,47 @@ fn redacted_old_registration_row_is_aligned_and_names_the_checkout_there_now() {
     let named = format!("a different checkout ({})", id(&old["replaced_by"]));
     assert!(unwrapped(&verbose).contains(&named), "{verbose}");
 }
+
+#[test]
+fn folding_a_moved_folder_keeps_the_commit_only_its_old_registration_reports() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("probe", true);
+    let oid = commit(&old, "probe.txt");
+    let new = fx.ws.join("moved");
+    fs::rename(&old, &new).unwrap();
+
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(fx.failing_git("*/moved\\ *rev-list*HEAD\\ --not*")),
+        base_ref: Some("main".to_owned()),
+        ..AuditOptions::default()
+    });
+    assert_eq!(report.exit_code, 2);
+    assert_eq!(codes(&entries_at(&report, &old)[0]), [STALE, UNPUSHED]);
+    let [short, verbose] = both_views(&report);
+    let carried = "old registration: 1 commit not on any remote";
+    for out in [&short, &verbose] {
+        assert!(unwrapped(out).contains(carried), "{out}");
+        assert!(out.contains(", 1 old registration\n"), "{out}");
+    }
+    // Its unchecked items put it under both headings; this is the first.
+    let summary = short.lines().find(|l| l.starts_with("  moved ")).unwrap();
+    assert!(
+        summary.find("behind main").expect(&short) < summary.find(carried).expect(&short),
+        "{short}"
+    );
+    let moved = common::row(&verbose, "moved");
+    assert_shows_only(&run_commands(&verbose, &moved, &[&old]), &oid);
+}
+
+#[test]
+fn an_emptied_folder_is_not_labelled_as_an_old_registration() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    fs::remove_dir_all(&b).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(b.join("notes.txt"), "notes\n").unwrap();
+
+    let [_, verbose] = both_views(&fx.scan());
+    assert!(verbose.contains("b (stale registration)"), "{verbose}");
+    assert!(!verbose.contains("old registration"), "{verbose}");
+}

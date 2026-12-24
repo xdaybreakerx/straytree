@@ -415,22 +415,39 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     assert!(!human.contains("git -C"), "{human}");
     assert!(
         human.contains(
-            "IDs (store-NN, wt-NN, br-NN) are positional for this scan only and renumber when repositories, worktrees or branches are added or removed."
+            "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: straytree --json <same paths>"
         ),
-        "missing redacted positional ID guidance:\n{human}"
+        "missing redacted ID mapping guidance:\n{human}"
     );
-    assert!(
-        human.contains(
-            "To map them, run the same command locally without --redact: straytree --verbose <same paths>"
-        ),
-        "missing redacted local command guidance:\n{human}"
-    );
+
+    // The command it names maps the same positional IDs to real local paths and branches.
+    let mapping = run_cli(&["--json", ws_s]);
+    let mapping: Value = serde_json::from_slice(&mapping.stdout).unwrap();
+    let path_of = |id: &str| {
+        let worktrees = mapping["stores"][0]["worktrees"].as_array().unwrap();
+        let wt = worktrees.iter().find(|w| w["worktree_id"] == id).unwrap();
+        wt["path"].as_str().unwrap().to_owned()
+    };
+    for (id, folder) in [
+        (ext_id, &external),
+        (clean_id, &ws.join("fictional-SECRET_REPO_77")),
+        (sib_id, &sibling),
+    ] {
+        assert_eq!(
+            path_of(id),
+            fs::canonicalize(folder).unwrap().to_str().unwrap()
+        );
+    }
+    let branch = &mapping["stores"][0]["branches"][0];
+    assert_eq!(branch["branch_id"], "br-01");
+    assert_eq!(branch["label"], "main");
+    assert_eq!(branch["worktree_id"], clean_id);
 
     // Unredacted rerun maps the exact same positional IDs to real local paths and branch labels.
     let unredacted = String::from_utf8_lossy(&unredacted_out.stdout);
     assert_no_forbidden_claims(&unredacted, "unredacted human");
     assert!(
-        !unredacted.contains("To map them, run the same command locally without --redact"),
+        !unredacted.contains("Map locally:"),
         "unredacted output should not include redacted guidance:\n{unredacted}"
     );
     let ws_canon = fs::canonicalize(&ws).unwrap();
@@ -448,14 +465,14 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     let ext = common::row(&unredacted, &ext_canon.display().to_string());
     assert!(
         ext.contains(&format!(
-            "git -C {} log --oneline HEAD --not --remotes",
+            "git -C {} log --oneline HEAD --not --remotes --",
             ext_canon.display()
         )),
         "{unredacted}"
     );
     let sib = common::row(&unredacted, "sibling-wt-77");
     assert!(
-        sib.contains("sibling-wt-77 --no-optional-locks status --short"),
+        sib.contains("sibling-wt-77 --no-optional-locks status --short --untracked-files=normal"),
         "{unredacted}"
     );
     assert!(main.contains(" stash list"), "{unredacted}");

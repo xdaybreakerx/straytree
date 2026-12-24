@@ -12,8 +12,7 @@ use walkdir::WalkDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 
-const REDACTED_LINE_1: &str = "IDs (store-NN, wt-NN, br-NN) are positional for this scan only and renumber when repositories, worktrees or branches are added or removed.";
-const REDACTED_LINE_2_PREFIX: &str = "To map them, run the same command locally without --redact: ";
+const REDACTED_GUIDE: &str = "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: ";
 const VS_BASE_CAVEAT: &str =
     "Commits shown as ahead of the base may already be squash-merged or rebased.";
 const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
@@ -438,7 +437,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 "--color=never",
                 ws_s,
             ],
-            "straytree --weight --processes --verbose --base <ref> <same paths>",
+            "straytree --weight --processes --json --base <ref> <same paths>",
             true,
         ),
         (
@@ -451,7 +450,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 "--color=never",
                 ws_s,
             ],
-            "straytree --weight --verbose --config <file> <same paths>",
+            "straytree --weight --json --config <file> <same paths>",
             true,
         ),
         (
@@ -468,7 +467,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
         ),
     ];
 
-    for (args, expected_cmd, is_verbose) in cases {
+    for (args, expected_cmd, _) in cases {
         let out = run_cli(&args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -486,32 +485,18 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
             );
         }
 
-        if is_verbose {
-            assert!(
-                stdout.contains(REDACTED_LINE_1),
-                "args {args:?}: missing first redacted guidance line:\n{stdout}"
-            );
-            let expected_line_2 = format!("{REDACTED_LINE_2_PREFIX}{expected_cmd}");
-            assert!(
-                stdout.contains(&expected_line_2),
-                "args {args:?}: expected `{expected_line_2}` in:\n{stdout}"
-            );
-        } else {
-            let expected_short = format!(
-                "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: {expected_cmd}"
-            );
-            assert!(
-                stdout.contains(&expected_short),
-                "args {args:?}: expected short guidance `{expected_short}` in:\n{stdout}"
-            );
-        }
+        let expected = format!("{REDACTED_GUIDE}{expected_cmd}");
+        assert!(
+            stdout.contains(&expected),
+            "args {args:?}: expected `{expected}` in:\n{stdout}"
+        );
     }
 
     // Unredacted output omits redacted guidance lines.
     let unred = run_cli(&["--color=never", ws_s]);
     let unred_txt = String::from_utf8_lossy(&unred.stdout);
     assert!(!unred_txt.contains("IDs (store-NN, wt-NN, br-NN)"));
-    assert!(!unred_txt.contains(REDACTED_LINE_2_PREFIX));
+    assert!(!unred_txt.contains(REDACTED_GUIDE));
 }
 
 #[test]

@@ -887,6 +887,9 @@ struct Fact {
     /// The `--verbose` words: the same, without what its columns already show.
     full: String,
     inspect: Option<Inspect>,
+    /// Said about an old registration folded into this row, not about the checkout in it.
+    /// Both views read it after what describes the checkout.
+    from_old: bool,
 }
 
 impl Fact {
@@ -897,6 +900,7 @@ impl Fact {
             short: phrase.clone(),
             full: phrase,
             inspect,
+            from_old: false,
         }
     }
 }
@@ -931,6 +935,17 @@ impl<'a> Row<'a> {
             .filter(|f| f.severity == severity)
             .map(|f| f.short.clone())
             .collect()
+    }
+
+    /// The phrases about the checkout, then the ones carried from an old registration.
+    fn split_phrases(&self, severity: Severity) -> (Vec<String>, Vec<String>) {
+        let (old, own): (Vec<&Fact>, Vec<&Fact>) = self
+            .facts
+            .iter()
+            .filter(|f| f.severity == severity)
+            .partition(|f| f.from_old);
+        let words = |facts: Vec<&Fact>| facts.iter().map(|f| f.short.clone()).collect();
+        (words(own), words(old))
     }
 }
 
@@ -1057,6 +1072,7 @@ fn finding_fact(
         short,
         full,
         inspect,
+        from_old: false,
     }
 }
 
@@ -1127,6 +1143,7 @@ fn worktree_row<'a>(
                 short: replaced_registration_phrase(wt, report.redacted, false, None),
                 full: replaced_registration_phrase(wt, report.redacted, true, now_id.as_deref()),
                 inspect: Some(inspect),
+                from_old: false,
             },
         );
     }
@@ -1315,31 +1332,34 @@ fn repo_overview<'a>(
     for (old, wt) in st.worktrees.iter().enumerate() {
         if let Some(&new) = wt.moved_to.as_deref().and_then(|id| index_of.get(id)) {
             let from = short_worktree_name(st, wt, path_ctx, report.redacted);
-            worktrees[old]
-                .facts
-                .retain(|f| f.severity != Severity::Review);
-            // With nothing left to say, the old entry is folded and counted as an old
-            // registration; otherwise it keeps its row and counts as a worktree.
-            let registration = if worktrees[old].facts.is_empty() {
-                "old registration"
-            } else {
-                "stale registration"
-            };
+            let carried = std::mem::take(&mut worktrees[old].facts);
             worktrees[new].facts.insert(
                 0,
                 Fact::new(
                     Severity::Review,
-                    format!("folder moved here from {from} ({registration})"),
+                    format!("folder moved here from {from} (old registration)"),
                     Some(Inspect::Worktrees),
                 ),
             );
+            // Whatever the moved row doesn't already report goes with it.
+            let stale = evidence_base_phrase(EvidenceCode::StaleWorktreeRegistration);
+            for mut fact in carried {
+                let reported = worktrees[new].facts.iter().any(|f| f.full == fact.full);
+                if fact.short == stale || reported {
+                    continue;
+                }
+                fact.short = format!("old registration: {}", fact.short);
+                fact.full = format!("old registration: {}", fact.full);
+                fact.from_old = true;
+                worktrees[new].facts.push(fact);
+            }
             moved_away.insert(old);
         }
     }
     let worktrees = worktrees
         .into_iter()
         .enumerate()
-        .filter(|(i, row)| !moved_away.contains(i) || !row.facts.is_empty())
+        .filter(|(i, _)| !moved_away.contains(i))
         .map(|(_, row)| row)
         .collect();
 
@@ -1418,46 +1438,42 @@ fn overview<'a>(report: &'a Report, path_ctx: &PathDisplayContext) -> Overview<'
     }
 }
 
+/// The row that a replaced registration's row is folded into, where one holds its folder.
+/// Such a registration is counted, and labelled, as an old one.
+fn folded_into(rows: &[Row], row: &Row) -> Option<usize> {
+    let now = row
+        .worktree
+        .filter(|wt| is_replaced(wt))?
+        .replaced_by
+        .as_deref()?;
+    rows.iter()
+        .position(|r| r.worktree.is_some_and(|wt| wt.worktree_id == now))
+}
+
 fn group_rows(overview: &Overview) -> Groups {
     let mut groups = Groups::default();
     for repo in &overview.repos {
         // A moved folder's old entry has no row left at all.
         groups.old_registrations += repo.store.worktrees.len() - repo.worktrees.len();
-        let replaced_into = |row: &Row| {
-            let now = row
-                .worktree
-                .filter(|wt| is_replaced(wt))?
-                .replaced_by
-                .as_deref()?;
-            repo.worktrees
-                .iter()
-                .position(|r| r.worktree.is_some_and(|wt| wt.worktree_id == now))
-        };
+        let replaced_into = |row: &Row| folded_into(&repo.worktrees, row);
         for (idx, row) in repo.worktrees.iter().enumerate() {
             if replaced_into(row).is_some() {
                 groups.old_registrations += 1;
                 continue;
             }
-            let mut review = row.phrases(Severity::Review);
-            let mut unknown = row.phrases(Severity::Unknown);
+            let (mut review, mut old_review) = row.split_phrases(Severity::Review);
+            let (mut unknown, mut old_unknown) = row.split_phrases(Severity::Unknown);
             let mut tags = row.tags.clone();
             let replaced = repo
                 .worktrees
                 .iter()
                 .filter(|old| replaced_into(old) == Some(idx));
             let own = row.worktree.is_some_and(is_replaced).then_some(row);
-            if let Some(wt) = own.and_then(|r| r.worktree) {
-                let which = if wt.replaced == Some(Replacement::OtherRepository) {
-                    "stale"
-                } else {
-                    "old"
-                };
+            if own.is_some() {
                 for phrase in &mut unknown {
-                    *phrase = format!("{which} registration: {phrase}");
+                    *phrase = format!("stale registration: {phrase}");
                 }
             }
-            let mut old_review = Vec::new();
-            let mut old_unknown = Vec::new();
             for old in replaced {
                 old_review.extend(old.phrases(Severity::Review));
                 old_unknown.extend(
@@ -1592,7 +1608,14 @@ fn write_footer(
     groups: &Groups,
     verbose: bool,
 ) {
+    let printed_git = out.lines().any(|l| l.trim_start().starts_with("git -C "));
     let _ = writeln!(out);
+    if printed_git {
+        let _ = writeln!(
+            out,
+            "Commands follow each repository's own Git settings, which can start other programs. Run them only in repositories you trust."
+        );
+    }
     if report.stores.iter().any(used_cached_refs) {
         let squash = if overview.has_unpushed_finding {
             ", and unpushed commits may already be squash-merged or rebased"
@@ -1639,23 +1662,11 @@ fn write_footer(
         );
     }
     if report.redacted && !report.stores.is_empty() {
-        if verbose {
-            let _ = writeln!(
-                out,
-                "IDs (store-NN, wt-NN, br-NN) are positional for this scan only and renumber when repositories, worktrees or branches are added or removed."
-            );
-            let _ = writeln!(
-                out,
-                "To map them, run the same command locally without --redact: {}",
-                reconstruct_unredacted_command(report, Some("--verbose"))
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: {}",
-                reconstruct_unredacted_command(report, Some("--json"))
-            );
-        }
+        let _ = writeln!(
+            out,
+            "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: {}",
+            reconstruct_unredacted_command(report, Some("--json"))
+        );
     }
     let _ = writeln!(
         out,
@@ -1813,9 +1824,16 @@ struct Target {
     /// A Git filter kept files from being checked somewhere in this repository, so no
     /// command here may run one.
     filtered: bool,
+    /// No commits yet, which `status` says only with `--branch`.
+    unborn: bool,
+    redacted: bool,
 }
 
 fn inspection_commands(target: &Target, facts: &[&Fact]) -> Vec<String> {
+    // Redacted output has no commands of any kind.
+    if target.redacted {
+        return Vec::new();
+    }
     // Same order as the words: work to look at first.
     let mut facts = facts.to_vec();
     facts.sort_by_key(|f| f.severity != Severity::Review);
@@ -1833,21 +1851,26 @@ fn inspection_commands(target: &Target, facts: &[&Fact]) -> Vec<String> {
         let args = match inspect {
             // `--no-optional-locks` keeps status from rewriting the index.
             Inspect::Status | Inspect::Ignored if !target.filtered && !target.bare => {
+                // As the scan counts, whatever the person's own settings are.
+                let mut status =
+                    "--no-optional-locks status --short --untracked-files=normal".to_owned();
                 if wanted(&Inspect::Ignored) {
-                    "--no-optional-locks status --short --ignored".to_owned()
-                } else {
-                    "--no-optional-locks status --short".to_owned()
+                    status.push_str(" --ignored=matching");
                 }
+                if target.unborn {
+                    status.push_str(" --branch");
+                }
+                status
             }
             Inspect::Status if target.bare => "for-each-ref refs/heads".to_owned(),
             Inspect::Status | Inspect::Ignored => continue,
             Inspect::Unpushed(rev) => {
-                format!("log --oneline {} --not --remotes", shell_quote(rev))
+                format!("log --oneline {} --not --remotes --", shell_quote(rev))
             }
-            Inspect::DetachedCommits => "log --oneline HEAD --not --remotes".to_owned(),
+            Inspect::DetachedCommits => "log --oneline HEAD --not --remotes --".to_owned(),
             // `git stash list` needs a working tree.
             Inspect::Stashes if target.bare => {
-                "rev-list --walk-reflogs --count refs/stash".to_owned()
+                "rev-list --walk-reflogs --count refs/stash --".to_owned()
             }
             Inspect::Stashes => "stash list".to_owned(),
             Inspect::Branches => "branch -vv".to_owned(),
@@ -1918,7 +1941,11 @@ fn head_name(wt: &WorktreeReport, redacted: bool) -> String {
 fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for severity in [Severity::Review, Severity::Unknown] {
-        for fact in row.facts.iter().filter(|f| f.severity == severity) {
+        for fact in row
+            .facts
+            .iter()
+            .filter(|f| f.severity == severity && !f.from_old)
+        {
             if !parts.contains(&fact.full) {
                 parts.push(fact.full.clone());
             }
@@ -1998,6 +2025,13 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
         }
         _ => {}
     }
+    // Last, so that nothing about the checkout reads as part of the old registration.
+    parts.extend(
+        row.facts
+            .iter()
+            .filter(|f| f.from_old)
+            .map(|f| f.full.clone()),
+    );
     parts
 }
 
@@ -2064,16 +2098,16 @@ fn write_repo(
             .iter()
             .any(|f| f.failure_context == Some(FailureContext::StatusSkippedRepoFilter))
     });
-    let target = |dir: Option<&str>, bare: bool| Target {
-        dir: dir
-            .filter(|_| !report.redacted)
-            .and_then(|d| shell_path(d, &path_ctx.home_dirs)),
-        bare,
+    let target = |dir: Option<&str>, wt: Option<&WorktreeReport>| Target {
+        dir: dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
+        bare: wt.is_none_or(|wt| wt.bare),
         filtered,
+        unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
+        redacted: report.redacted,
     };
     let repo_target = || match anchor {
-        Some(wt) => target(wt.path.as_deref(), wt.bare),
-        None => target(st.path.as_deref(), true),
+        Some(wt) => target(wt.path.as_deref(), Some(wt)),
+        None => target(st.path.as_deref(), None),
     };
 
     let mut title = if use_color {
@@ -2127,12 +2161,14 @@ fn write_repo(
     let labels: Vec<String> = repo
         .worktrees
         .iter()
-        .map(|row| match row.worktree.filter(|wt| is_replaced(wt)) {
-            Some(wt) if wt.replaced == Some(Replacement::OtherRepository) => {
+        .map(|row| {
+            if folded_into(&repo.worktrees, row).is_some() {
+                format!("{} (old registration)", row.label)
+            } else if row.worktree.is_some_and(is_replaced) {
                 format!("{} (stale registration)", row.label)
+            } else {
+                row.label.clone()
             }
-            Some(_) => format!("{} (old registration)", row.label),
-            None => row.label.clone(),
         })
         .collect();
     // The suffix must not push a short name out of the column.
@@ -2151,7 +2187,7 @@ fn write_repo(
         let own = match row.worktree {
             // Missing, or Git there may answer for a different repository.
             Some(wt) if !wt.folder_confirmed() => repo_target(),
-            Some(wt) => target(wt.path.as_deref(), wt.bare),
+            Some(wt) => target(wt.path.as_deref(), Some(wt)),
             None => repo_target(),
         };
         // Ignored files are not work to look at, but the row counts them.

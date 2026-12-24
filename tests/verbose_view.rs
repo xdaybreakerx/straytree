@@ -260,7 +260,9 @@ fn printed_commands_reach_awkward_folders_from_anywhere() {
         let commands: Vec<&str> = text
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("git -C ") && l.ends_with("status --short"))
+            .filter(|l| {
+                l.starts_with("git -C ") && l.ends_with("status --short --untracked-files=normal")
+            })
             .collect();
         assert_eq!(commands.len(), names.len(), "{text}");
         assert_eq!(
@@ -363,7 +365,10 @@ fn nothing_found_is_never_said_of_a_checkout_with_something_to_report() {
         "{text}"
     );
     assert!(!ignored.contains("other ignored"), "{text}");
-    assert!(ignored.contains("status --short --ignored"), "{text}");
+    assert!(
+        ignored.contains("status --short --untracked-files=normal --ignored=matching"),
+        "{text}"
+    );
     assert!(
         common::row(&text, "quiet").contains("nothing found"),
         "{text}"
@@ -440,11 +445,139 @@ fn verbose_stays_within_100_columns_apart_from_commands_and_footers() {
     git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
 
     let text = fx.verbose();
-    let body = text.split("\nCompared with").next().unwrap();
+    let body = text.split("\nCommands follow").next().unwrap();
     for line in body.lines().skip(1) {
         let fixed = line.trim_start().starts_with("git -C");
         assert!(fixed || line.chars().count() <= 100, "{line}\n{text}");
     }
     // All the names, not only the first three.
     assert!(text.contains(".env.environment-7"), "{text}");
+}
+
+const SETTINGS_WARNING: &str = "Commands follow each repository's own Git settings";
+
+/// Runs each printed `git` command containing `part` through `sh`, with `config` as the
+/// person's own Git settings.
+fn run_printed(fx: &Fixture, text: &str, part: &str, config: &Path) -> Vec<String> {
+    let commands: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("git -C ") && l.contains(part))
+        .collect();
+    assert!(!commands.is_empty(), "no `{part}` command:\n{text}");
+    commands
+        .into_iter()
+        .map(|command| {
+            let out = Command::new("sh")
+                .args(["-c", command])
+                .current_dir(&fx.root)
+                .env("HOME", &fx.home)
+                .env("GIT_CONFIG_GLOBAL", config)
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn log_commands_are_not_confused_by_files_named_like_the_revision() {
+    let fx = Fixture::new();
+    let app = fx.pushed_repo("app");
+    let detached = fx.workspace.join("detached");
+    let gone = fx.workspace.join("gone");
+    for path in [&detached, &gone] {
+        git(
+            &app,
+            &["worktree", "add", "--detach", path.to_str().unwrap()],
+        );
+    }
+    git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
+    git(&detached, &["commit", "--allow-empty", "-m", "unpushed"]);
+    git(&gone, &["commit", "--allow-empty", "-m", "unpushed"]);
+    git(&app, &["branch", "spike"]);
+    let recorded = Command::new("git")
+        .current_dir(&gone)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let recorded = String::from_utf8(recorded.stdout).unwrap();
+    fs::remove_dir_all(&gone).unwrap();
+    fs::create_dir_all(app.join("refs/heads")).unwrap();
+    for file in ["HEAD", "refs/heads/spike", recorded.trim()] {
+        fs::write(app.join(file), "x\n").unwrap();
+    }
+    fs::write(detached.join("HEAD"), "x\n").unwrap();
+
+    let text = fx.verbose();
+    let shown = run_printed(&fx, &text, " log --oneline ", Path::new("/dev/null"));
+    assert_eq!(shown.len(), 4, "{text}");
+    assert!(
+        shown.iter().all(|log| log.contains("unpushed")),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn status_commands_show_what_was_counted_whatever_the_settings() {
+    let fx = Fixture::new();
+    let app = fx.pushed_repo("app");
+    fs::write(app.join(".git/info/exclude"), "*.log\n").unwrap();
+    fs::create_dir(app.join("logs")).unwrap();
+    for name in ["logs/a.log", "logs/b.log", "draft.txt"] {
+        fs::write(app.join(name), "x\n").unwrap();
+    }
+    let empty = fx.workspace.join("empty");
+    fs::create_dir(&empty).unwrap();
+    git(&empty, &["init", "-b", "main"]);
+    let config = fx.root.join("person.gitconfig");
+    fs::write(&config, "[status]\n\tshowUntrackedFiles = no\n").unwrap();
+
+    let text = fx.verbose();
+    assert!(text.contains("2 ignored files or folders"), "{text}");
+    let app_status = run_printed(&fx, &text, "/app --no-optional-locks status", &config);
+    for line in ["?? draft.txt", "!! logs/a.log", "!! logs/b.log"] {
+        assert!(app_status[0].contains(line), "{app_status:?}");
+    }
+    let unborn = run_printed(&fx, &text, "/empty --no-optional-locks status", &config);
+    assert!(unborn[0].contains("No commits yet on main"), "{unborn:?}");
+}
+
+#[test]
+fn the_settings_warning_follows_printed_commands_only() {
+    let fx = Fixture::new();
+    let app = fx.pushed_repo("app");
+    assert!(!fx.verbose().contains(SETTINGS_WARNING));
+
+    fs::write(app.join("draft.txt"), "x\n").unwrap();
+    assert!(fx.verbose().contains(SETTINGS_WARNING));
+    assert!(
+        !fx.run(&fx.home, &["--verbose", "--redact"])
+            .contains(SETTINGS_WARNING)
+    );
+    assert!(!fx.run(&fx.home, &[]).contains(SETTINGS_WARNING));
+}
+
+#[test]
+fn redacted_output_has_no_process_command() {
+    let fx = Fixture::new();
+    let app = fx.pushed_repo("app");
+    let mut sleeper = Command::new("sleep")
+        .arg("60")
+        .current_dir(&app)
+        .spawn()
+        .unwrap();
+    let text = fx.run(&fx.home, &["--verbose", "--redact", "--processes"]);
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+
+    assert!(text.contains("running:"), "{text}");
+    assert!(!text.contains("lsof"), "{text}");
+    assert!(!text.contains("git -C"), "{text}");
 }

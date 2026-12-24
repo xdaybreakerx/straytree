@@ -63,17 +63,17 @@ The three totals count worktrees and add up to the number in the first line. A l
 app · last fetch 3 days ago
   app          main      looks like local config: .env (ignored file) · 1 commit not on any remote
                          upstream set · last commit 2 days ago
-                         git -C ~/repos/app --no-optional-locks status --short --ignored
-                         git -C ~/repos/app log --oneline HEAD --not --remotes
+                         git -C ~/repos/app --no-optional-locks status --short --untracked-files=normal --ignored=matching
+                         git -C ~/repos/app log --oneline HEAD --not --remotes --
   app-feature  feature   nothing found · upstream set · last commit 9 days ago
   app-hotfix   detached  2 commits not on any remote · last commit 6 days ago
-                         git -C ~/repos/app-hotfix log --oneline HEAD --not --remotes
+                         git -C ~/repos/app-hotfix log --oneline HEAD --not --remotes --
   Branches not checked out
     spike  1 commit not on any remote, no upstream set · last commit 2 days ago
-           git -C ~/repos/app log --oneline refs/heads/spike --not --remotes
+           git -C ~/repos/app log --oneline refs/heads/spike --not --remotes --
 ```
 
-The commands only read, and work from any folder. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. Where a folder is missing, replaced or not confirmed as that worktree, no command runs in it: the recorded commit is listed from the repository by its ID. A replaced registration gets its own row, marked `(old registration)` or `(stale registration)`. With `--redact`, IDs replace paths and names and there are no commands.
+The commands are Git's and the system's reading commands, and work from any folder. They do follow each repository's own Git settings, which can start other programs such as a pager, fsmonitor or signature checker, so run them only in repositories you trust. Straytree leaves one out when it cannot print the path exactly, and prints no `git status` command for a repository where a Git filter kept files from being checked. Where a folder is missing, replaced or not confirmed as that worktree, no command runs in it: the recorded commit is listed from the repository by its ID. A replaced registration gets its own row, marked `(old registration)` or `(stale registration)`. With `--redact`, IDs replace paths and names and there are no commands.
 
 Add options before or after the directories.
 

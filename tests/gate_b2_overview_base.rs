@@ -843,9 +843,7 @@ fn redaction_leaks_zero_secrets_under_overview_and_base() {
     );
     assert!(!stdout.contains("git -C"), "{stdout}");
     assert!(
-        stdout.contains(
-            "To map them, run the same command locally without --redact: straytree --verbose --base <ref> <same paths>"
-        ),
+        stdout.contains("Map locally: straytree --json --base <ref> <same paths>"),
         "redacted --verbose --base must include reconstructed command with <ref> placeholder:\n{stdout}"
     );
     assert_epistemic_wording(&stdout, "redacted overview base");

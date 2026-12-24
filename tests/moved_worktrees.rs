@@ -528,6 +528,58 @@ fn second_claimant_through_a_symlinked_git_directory_is_counted() {
     assert_eq!(entry(&fx.scan(), &old).moved_to, None);
 }
 
+/// Git passes over a `.git` folder that is not a Git directory, so running it there answers
+/// for the copy around it.
+#[test]
+fn second_claimant_behind_a_git_folder_git_passes_over_is_counted() {
+    for head in [None, Some("ref: main\n")] {
+        let fx = Fixture::new();
+        let old = fx.add_worktree("alpha", false);
+        let new = fx.mv(&old, "workspace/moved");
+        let copy = fx.root.join("copy");
+        let inner = copy.join("inner");
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        if let Some(head) = head {
+            fs::create_dir(inner.join(".git/objects")).unwrap();
+            fs::create_dir(inner.join(".git/refs")).unwrap();
+            fs::write(inner.join(".git/HEAD"), head).unwrap();
+        }
+        fs::copy(new.join(".git"), copy.join(".git")).unwrap();
+        assert_eq!(git_dir_of(&inner), git_dir_of(&new), "{head:?}");
+
+        let report = audit_roots(&[fx.ws.clone(), inner], &AuditOptions::default());
+        for wt in report.stores.iter().flat_map(|st| &st.worktrees) {
+            assert_eq!(wt.moved_to, None, "{head:?}: {wt:?}");
+        }
+    }
+}
+
+#[test]
+fn a_move_is_linked_with_other_repositories_inside_and_around_it() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("alpha", false);
+    let new = fx.mv(&old, "workspace/moved");
+    let nested = new.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-b", "main"]);
+    // The workspace is inside another repository, which tracks a file there.
+    git(&fx.root, &["init", "-b", "main"]);
+    fs::write(fx.ws.join("notes.txt"), "notes\n").unwrap();
+    git(&fx.root, &["add", "workspace/notes.txt"]);
+
+    let report = fx.scan();
+    let entries: Vec<&WorktreeReport> = report.stores.iter().flat_map(|st| &st.worktrees).collect();
+    let at = |path: &Path| {
+        let found = entries
+            .iter()
+            .find(|wt| wt.path.as_deref() == path.to_str());
+        found.unwrap_or_else(|| panic!("{path:?}: {entries:?}"))
+    };
+    at(&nested);
+    at(&fx.root);
+    assert_eq!(at(&old).moved_to.as_ref(), Some(&at(&new).worktree_id));
+}
+
 #[test]
 fn second_claimant_spelled_in_another_case_is_counted() {
     let fx = Fixture::new();

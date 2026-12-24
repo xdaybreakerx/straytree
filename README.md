@@ -10,7 +10,7 @@ Straytree is a local, read-only Git workspace auditor. Start with a project dire
 
 ## Try the Rust prototype
 
-With Git and a Rust toolchain supporting edition 2024, build from the repository root.
+With Git and Rust 1.88 or newer, build from the repository root.
 
 ```sh
 cargo build --release --locked

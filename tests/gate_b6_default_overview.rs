@@ -457,7 +457,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
     let cases: Vec<(Vec<&str>, &str, bool)> = vec![
         (
             vec!["--redact", "--color=never", ws_s],
-            "straytree <same paths>",
+            "straytree --json <same paths>",
             false,
         ),
         (
@@ -468,7 +468,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 "--color=never",
                 ws_s,
             ],
-            "straytree --base <ref> <same paths>",
+            "straytree --json --base <ref> <same paths>",
             false,
         ),
         (
@@ -507,7 +507,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 "--color=never",
                 ws_s,
             ],
-            "straytree --weight --config <file> <same paths>",
+            "straytree --weight --json --config <file> <same paths>",
             false,
         ),
     ];

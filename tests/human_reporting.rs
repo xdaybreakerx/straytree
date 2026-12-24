@@ -562,7 +562,8 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
         "bare entry must be marked bare in short default:\n{text}"
     );
     assert!(
-        text.contains("store-01/wt-02") && text.contains("no upstream set (br-02)"),
+        text.contains("store-01/wt-02")
+            && text.contains("1 commit not on any remote, no upstream set (br-02)"),
         "linked worktree must appear with its checked-out branch findings:\n{text}"
     );
     assert!(
@@ -756,7 +757,7 @@ fn clean_ok_stores_are_discoverable_with_cached_ref_caveats_and_bare_distinction
     );
     assert!(text.contains("0 need a look · 0 couldn't check · 3 nothing found (exit 0)"));
     assert!(text.contains(
-        "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: straytree <same paths>"
+        "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: straytree --json <same paths>"
     ));
 
     let out_v = run_cli(&[

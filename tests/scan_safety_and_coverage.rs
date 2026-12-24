@@ -13,6 +13,7 @@ use straytree::config::UserConfig;
 use straytree::model::{
     EvidenceCode, FailureContext, Finding, Report, StoreReport, WorktreeHead, WorktreeReport,
 };
+use straytree::render::render_human_report;
 use tempfile::TempDir;
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {
@@ -257,6 +258,23 @@ fn submodule_filters_never_run_and_parent_findings_survive() {
         let parent = &worktree(&report, &app).1.findings;
         assert!(has(parent, EvidenceCode::DirtyWorktree));
         assert!(has_failure(parent, FailureContext::StatusSkippedRepoFilter));
+        let text = render_human_report(&report, false, false);
+        assert!(
+            text.contains(
+                "submodule files not checked: a submodule may name a program for Git to run, \
+                 and Straytree won't run it; other checks ran; \
+                 if you trust the repo and its submodules, run git status there"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "files not checked: the repo names a program for Git to run, \
+                 and Straytree won't run it; other checks ran; \
+                 if you trust the repo, run git status there"
+            ),
+            "{text}"
+        );
         assert!(has_failure(
             &worktree(&report, &submodule).1.findings,
             FailureContext::StatusSkippedRepoFilter
@@ -663,4 +681,22 @@ fn bare_hub_with_a_git_pointer_file_reads_stashes() {
     let report = scan(&fx.ws);
     assert_eq!(report.exit_code, 1);
     assert_eq!(report.stores[0].stashes, Some(1));
+}
+
+#[test]
+fn skipped_file_check_claims_other_checks_ran_only_if_they_did() {
+    let fx = Fixture::new();
+    let repo = fx.ws.join("solo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    commit_file(&repo, "a.txt", "a\n");
+    git(&repo, &["config", "filter.fixture.clean", "cat"]);
+
+    // With no remote, commits could not be compared.
+    let text = render_human_report(&scan(&fx.ws), false, false);
+    assert!(
+        text.contains("and Straytree won't run it; if you trust the repo, run git status there"),
+        "{text}"
+    );
+    assert!(!text.contains("other checks ran"), "{text}");
 }

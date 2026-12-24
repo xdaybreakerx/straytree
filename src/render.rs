@@ -101,7 +101,7 @@ pub const FAILURE_CONTEXT_PHRASES: &[(&str, &str)] = &[
     ),
     (
         "status_skipped_repo_filter",
-        "git status skipped (repo has configured git filter)",
+        "files not checked: the repo names a program for Git to run, and Straytree won't run it",
     ),
     ("status_check", "git status failed"),
     (
@@ -147,7 +147,7 @@ pub fn failure_context_base_phrase(ctx: FailureContext) -> &'static str {
         FailureContext::BranchListCheck => "could not list branches",
         FailureContext::BranchCommitCheck => "could not check branch commits against remotes",
         FailureContext::StatusSkippedRepoFilter => {
-            "git status skipped (repo has configured git filter)"
+            "files not checked: the repo names a program for Git to run, and Straytree won't run it"
         }
         FailureContext::StatusCheck => "git status failed",
         FailureContext::DetachedCommitCheck => "could not check detached commits against remotes",
@@ -1113,7 +1113,8 @@ fn render_store_overview(
     let _ = writeln!(out);
 }
 
-fn reconstruct_unredacted_command(report: &Report, verbose: bool) -> String {
+/// `view` is the output option that prints IDs next to their paths and labels.
+fn reconstruct_unredacted_command(report: &Report, view: Option<&'static str>) -> String {
     let mut parts: Vec<&str> = vec!["straytree"];
     if report.collectors.weight != CollectorStatus::NotRequested {
         parts.push("--weight");
@@ -1121,9 +1122,7 @@ fn reconstruct_unredacted_command(report: &Report, verbose: bool) -> String {
     if report.collectors.processes != CollectorStatus::NotRequested {
         parts.push("--processes");
     }
-    if verbose {
-        parts.push("--verbose");
-    }
+    parts.extend(view);
     if report.base_label.is_some() {
         parts.push("--base <ref>");
     }
@@ -1318,6 +1317,78 @@ pub fn format_finding_plain(
     } else {
         body
     }
+}
+
+/// Whether commits in this store were counted against cached remote-tracking refs.
+fn remote_compared(st: &StoreReport) -> bool {
+    let no_comparison = st.findings.iter().any(|f| {
+        matches!(
+            f.code,
+            EvidenceCode::MissingRemote | EvidenceCode::MissingFetchRefspec
+        ) || matches!(
+            f.failure_context,
+            Some(FailureContext::RemoteListCheck | FailureContext::FetchRefspecCheck)
+        )
+    });
+    let counted = |c: OutsideCachedCount| matches!(c, OutsideCachedCount::Count(_));
+    !no_comparison
+        && (st.branches.iter().any(|b| counted(b.outside_cached))
+            || st.worktrees.iter().any(|w| counted(w.outside_cached)))
+}
+
+/// One phrase for a branch without an upstream, including what is known about its commits.
+fn format_short_missing_upstream(
+    st: &StoreReport,
+    br: &BranchMeta,
+    redacted: bool,
+    include_branch: bool,
+) -> String {
+    let count = st
+        .branches
+        .iter()
+        .find(|b| b.meta.branch_id == br.branch_id)
+        .map(|b| b.outside_cached);
+    let body = match count {
+        Some(OutsideCachedCount::Count(n)) if n > 0 => format!(
+            "{n} {} not on any remote, no upstream set",
+            plural(n, "commit", "commits")
+        ),
+        // Zero means nothing if there was no usable remote to compare with.
+        Some(OutsideCachedCount::Count(0)) if remote_compared(st) => {
+            "no upstream set, 0 commits not on any remote".to_owned()
+        }
+        _ => "no upstream set, unpushed commits unknown".to_owned(),
+    };
+    if include_branch {
+        format!("{body} ({})", branch_display_name(br, redacted))
+    } else {
+        body
+    }
+}
+
+/// Explains a skipped file check, and what the person can do about it.
+fn format_short_skipped_files(st: &StoreReport, wt: &WorktreeReport) -> String {
+    let submodules_only = wt.inspection == WorktreeInspection::Inspected;
+    let other_checks_ran = !st.findings.iter().chain(&wt.findings).any(|f| {
+        f.severity == Severity::Unknown
+            && f.failure_context != Some(FailureContext::StatusSkippedRepoFilter)
+    });
+    let why = if submodules_only {
+        "submodule files not checked: a submodule may name a program for Git to run, and Straytree won't run it"
+    } else {
+        failure_context_base_phrase(FailureContext::StatusSkippedRepoFilter)
+    };
+    let ran = if other_checks_ran {
+        "; other checks ran"
+    } else {
+        ""
+    };
+    let trusted = if submodules_only {
+        "the repo and its submodules"
+    } else {
+        "the repo"
+    };
+    format!("{why}{ran}; if you trust {trusted}, run git status there")
 }
 
 fn format_short_processes(procs: &[ProcessInfo], proc_status: CollectorStatus) -> String {
@@ -1526,6 +1597,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
     let mut nothing_found: Vec<(String, String)> = Vec::new();
     let mut nothing_found_has_collector_facts = false;
 
+    let compared_with_remotes = report.stores.iter().any(remote_compared);
     let mut has_unpushed_finding = false;
     let mut has_process_unavailable = false;
 
@@ -1567,7 +1639,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     continue;
                 }
                 if f.code == EvidenceCode::DetachedTipOutsideCachedRefs {
-                    has_unpushed_finding = true;
+                    has_unpushed_finding |= remote_compared(st);
                     wt_has_detached_phrase[idx] = true;
                 }
                 if f.code == EvidenceCode::InaccessiblePath {
@@ -1580,6 +1652,8 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                     && !wt.live_processes.is_empty()
                 {
                     format_short_processes(&wt.live_processes, report.collectors.processes)
+                } else if f.failure_context == Some(FailureContext::StatusSkippedRepoFilter) {
+                    format_short_skipped_files(st, wt)
                 } else {
                     format_finding_plain(f, report.redacted, true, false)
                 };
@@ -1608,7 +1682,15 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                 continue;
             }
             if f.code == EvidenceCode::BranchOutsideCachedRefs {
-                has_unpushed_finding = true;
+                has_unpushed_finding |= remote_compared(st);
+                // The missing-upstream phrase for this branch already gives the count.
+                let id = f.branch.as_ref().map(|b| &b.branch_id);
+                if st.findings.iter().any(|other| {
+                    other.code == EvidenceCode::BranchMissingUpstream
+                        && other.branch.as_ref().map(|b| &b.branch_id) == id
+                }) {
+                    continue;
+                }
             }
             if f.code == EvidenceCode::ProcessInspectionUnavailable {
                 has_process_unavailable = true;
@@ -1618,7 +1700,11 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                 if let Some(wt_id) = br.worktree_id.as_deref()
                     && let Some(&idx) = wt_id_to_idx.get(wt_id)
                 {
-                    let phrase = format_finding_plain(f, report.redacted, true, false);
+                    let phrase = if f.code == EvidenceCode::BranchMissingUpstream {
+                        format_short_missing_upstream(st, br, report.redacted, true)
+                    } else {
+                        format_finding_plain(f, report.redacted, true, false)
+                    };
                     match f.severity {
                         Severity::Review => wt_review[idx].push(phrase),
                         Severity::Unknown => wt_unknown[idx].push(phrase),
@@ -1637,7 +1723,11 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
                                 .copied()
                                 .unwrap_or(BaseComparison::NotRequested),
                         });
-                    let phrase = format_finding_plain(f, report.redacted, false, false);
+                    let phrase = if f.code == EvidenceCode::BranchMissingUpstream {
+                        format_short_missing_upstream(st, br, report.redacted, false)
+                    } else {
+                        format_finding_plain(f, report.redacted, false, false)
+                    };
                     match f.severity {
                         Severity::Review => entry.review.push(phrase),
                         Severity::Unknown => entry.unknown.push(phrase),
@@ -1853,10 +1943,15 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
 
     // Footer: relevant caveats once, sessions caveat always, summary line, More hint
     let _ = writeln!(out);
-    if has_unpushed_finding || report.base_label.is_some() {
+    if compared_with_remotes {
+        let squash = if has_unpushed_finding {
+            ", and unpushed commits may already be squash-merged or rebased"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "Compared with your last fetch only. Nothing was fetched, and unpushed commits may already be squash-merged or rebased."
+            "Compared with your last fetch only. Nothing was fetched{squash}."
         );
     }
     if report.collectors.weight != CollectorStatus::NotRequested {
@@ -1875,7 +1970,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
         let _ = writeln!(
             out,
             "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: {}",
-            reconstruct_unredacted_command(report, false)
+            reconstruct_unredacted_command(report, Some("--json"))
         );
     }
     let _ = writeln!(
@@ -1893,7 +1988,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
     );
     let _ = writeln!(
         out,
-        "More: --verbose for details and commands, --json for tools."
+        "More: --verbose for details and commands, --json for tools, --help for other options."
     );
 
     out
@@ -2235,7 +2330,7 @@ fn render_detailed_human_report(report: &Report, verbose: bool, use_color: bool)
         let _ = writeln!(
             out,
             "To map them, run the same command locally without --redact: {}",
-            reconstruct_unredacted_command(report, verbose)
+            reconstruct_unredacted_command(report, verbose.then_some("--verbose"))
         );
     }
 

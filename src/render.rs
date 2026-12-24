@@ -1993,7 +1993,7 @@ fn render_short_human_report(report: &Report, use_color: bool) -> String {
     if has_skipped_files {
         let _ = writeln!(
             out,
-            "Straytree doesn't run programs a repository names for Git. If you trust a skipped repository and its submodules, run git status there."
+            "Git filters are programs, so Straytree doesn't run them. If you trust a skipped repository and its submodules, run git status there."
         );
     }
     if report.redacted && !report.stores.is_empty() {

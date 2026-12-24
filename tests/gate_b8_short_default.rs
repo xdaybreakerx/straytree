@@ -1004,3 +1004,36 @@ fn redacted_hint_command_maps_every_id_in_the_redacted_report() {
     }
     assert!(mapped >= 4, "expected worktree and branch IDs:\n{red}");
 }
+
+#[test]
+fn filter_advice_appears_only_when_files_were_skipped() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    let (_, app) = init_origin_and_clone(tmp.path(), &ws, "app");
+    fs::write(app.join("draft.txt"), "x\n").unwrap();
+    let text = short_view(&[ws.to_str().unwrap()]);
+    assert!(!text.contains("Git filters are programs"), "{text}");
+    assert!(!text.contains("run git status"), "{text}");
+
+    git_setup(&app, &["config", "filter.demo.clean", "cat"]);
+    let text = short_view(&[ws.to_str().unwrap()]);
+    assert!(text.contains("Git filters are programs"), "{text}");
+}
+
+#[test]
+fn squash_wording_needs_unpushed_commits_where_there_is_a_remote() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    // Compared with a remote, with nothing unpushed.
+    init_origin_and_clone(tmp.path(), &ws, "pushed");
+    // Unpushed, with no remote to have been squash-merged into.
+    let local = ws.join("local");
+    fs::create_dir_all(&local).unwrap();
+    git_setup(&local, &["init", "-b", "main"]);
+    commit(&local, "one.txt");
+
+    let text = short_view(&[ws.to_str().unwrap()]);
+    assert!(text.contains("1 commit not on any remote"), "{text}");
+    assert!(text.contains(CLEAN_NOTE), "{text}");
+    assert!(!text.contains("squash-merged"), "{text}");
+}

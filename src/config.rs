@@ -24,8 +24,9 @@ pub enum ConfigError {
 
 /// User-owned declarative JSON configuration.
 /// Never loaded automatically from inside a scanned repository.
+/// Unknown keys are errors, because a misspelled exclusion would otherwise do nothing.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UserConfig {
     pub extra_rebuildable_dirs: Vec<String>,
     pub extra_local_config_patterns: Vec<String>,

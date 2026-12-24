@@ -50,7 +50,7 @@ More: --verbose for details and commands, --json for tools.
 | 1 | Inspect the reported work. |
 | 2 | Evidence is incomplete. Keep any confirmed findings. A report is always written. |
 | 64 | Usage error. No scan was performed and stdout is empty. |
-| 78 | Configuration or key-file error. No scan was performed and stdout is empty. |
+| 78 | Configuration or key-file error, including an unknown key in the config file. No scan was performed and stdout is empty. |
 
 Remote comparisons use cached refs. A squash merge or rebase can leave a commit outside those refs. A clean scan cannot establish backup coverage or deletion safety. A process match shows location, not which agent started it.
 

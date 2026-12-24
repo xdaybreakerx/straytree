@@ -526,3 +526,30 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
         "hostile config canary executed during usage/config error path"
     );
 }
+
+#[test]
+fn unknown_config_keys_are_config_errors() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let ws = root.join("ws");
+    init_origin_and_clone(root, &ws, "app");
+    let config = root.join("config.json");
+    fs::write(&config, r#"{"exclude_dir": ["app"]}"#).unwrap();
+    let (config, ws) = (config.to_str().unwrap(), ws.to_str().unwrap());
+
+    let out = run_cli(&["--config", config, ws]);
+    assert_eq!(out.status.code(), Some(78));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown field `exclude_dir`"), "{stderr}");
+    assert!(stderr.contains("`exclude_dirs`"), "{stderr}");
+    assert!(stderr.trim_end().ends_with(CONFIG_FINAL_LINE), "{stderr}");
+
+    let out = run_cli(&["--redact", "--config", config, ws]);
+    assert_eq!(out.status.code(), Some(78));
+    assert!(
+        !String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("exclude_dir")
+    );
+}

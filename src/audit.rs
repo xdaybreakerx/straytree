@@ -358,12 +358,19 @@ fn gitdir_line(bytes: &[u8]) -> Option<PathBuf> {
     pointer_path(bytes.strip_prefix(b"gitdir: ")?, b"\r\n")
 }
 
-/// The checkout folder named by the registration of this store that `dir/.git` leads to.
-///
+/// The registration of this store that `dir/.git` leads to, as the checkout folder it
+/// records.
+struct Claim {
+    /// The path Git lists the registration at, before any link in it is followed.
+    listed_as: PathBuf,
+    /// The folder that path leads to on disk.
+    folder: PathBuf,
+}
+
 /// This follows how Git itself reads `.git`, so that a folder Git treats as a checkout of
 /// a registration is never missed. `Ok(None)` means `dir` is certainly not one, and an
 /// error means that cannot be told.
-fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
+fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Claim>> {
     let dot_git = dir.join(".git");
     let Some(meta) = if_present(fs::metadata(&dot_git))? else {
         return Ok(None);
@@ -406,19 +413,28 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Path
     // Drop the `.git` before resolving: it may be a symlink, and the question is which
     // folder it is in, not where it points.
     let folder = match recorded.parent() {
-        Some(parent) if recorded.ends_with(".git") => parent,
-        _ => &recorded,
+        Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
+        _ => recorded,
     };
-    let folder = resolve_forgiving(&git_dir, folder);
-    Ok(Some(canonical_or_ancestor_path(&folder)))
+    let resolved = resolve_forgiving(&git_dir, &folder);
+    Ok(Some(Claim {
+        // Git lists an absolute path as written, and resolves a relative one.
+        listed_as: if folder.is_absolute() {
+            folder
+        } else {
+            resolved.clone()
+        },
+        folder: canonical_or_ancestor_path(&resolved),
+    }))
 }
 
-/// The registered folder `dir` is a checkout of, when that is some other folder.
-fn foreign_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<PathBuf>> {
-    Ok(claimed_registration(dir, common_dir)?.filter(|registered| !is_same_dir(registered, dir)))
+/// The registration `dir` is a checkout of, when its folder is some other one.
+fn foreign_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Claim>> {
+    Ok(claimed_registration(dir, common_dir)?.filter(|claim| !is_same_dir(&claim.folder, dir)))
 }
 
 /// What the folder of a linked registration holds.
+#[derive(Clone, Copy)]
 enum Occupant {
     /// The registration's own checkout.
     Own,
@@ -460,8 +476,8 @@ fn git_opens(runner: &GitRunner, dir: &Path) -> bool {
 /// Anything unreadable or odd is an error. A checkout reported here still has to be one
 /// that Git opens.
 fn folder_occupant(dir: &Path, common_dir: &Path) -> io::Result<Occupant> {
-    if let Some(registered) = claimed_registration(dir, common_dir)? {
-        return Ok(if is_same_dir(&registered, dir) {
+    if let Some(claim) = claimed_registration(dir, common_dir)? {
+        return Ok(if is_same_dir(&claim.folder, dir) {
             Occupant::Own
         } else {
             Occupant::SameStore
@@ -485,6 +501,146 @@ fn folder_occupant(dir: &Path, common_dir: &Path) -> io::Result<Occupant> {
     Ok(Occupant::OtherStore)
 }
 
+/// Identifies a folder however its path is spelled or linked to.
+fn folder_id(dir: &Path) -> Option<impl Ord> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(dir).ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(dir).ok()
+    }
+}
+
+/// Which of several registrations that all resolve to `dir` is the one `dir/.git` leads to.
+/// `own` are their indexes in `wts`. `None` when that cannot be told.
+fn holding_registration(
+    runner: &GitRunner,
+    common_dir: &Path,
+    wts: &[PorcelainWorktree],
+    own: &[usize],
+) -> Option<usize> {
+    if let &[only] = own {
+        return Some(only);
+    }
+    let dir = &wts[*own.first()?].path;
+    let claim = claimed_registration(dir, common_dir).ok().flatten()?;
+    let mut matching: Vec<usize> = own
+        .iter()
+        .copied()
+        .filter(|&i| wts[i].path == claim.listed_as)
+        .collect();
+    if let &[only] = matching.as_slice() {
+        return Some(only);
+    }
+    // Relative registrations are all listed at the folder they resolve to, so compare what
+    // each records with the `HEAD` that the folder's own registration has.
+    if matching.is_empty() {
+        matching = own.to_vec();
+    }
+    let found = inspect_unlisted_checkout(runner, dir, common_dir)
+        .ok()
+        .flatten()?
+        .worktree;
+    matching
+        .into_iter()
+        .find(|&i| wts[i].branch == found.branch && wts[i].head_oid == found.head_oid)
+}
+
+/// Finds listed registrations that lead to one folder, through a symlink for instance. Only
+/// one of them can stand for the checkout there; each of the others is mapped to its index.
+/// Registrations of a folder where the choice cannot be made become unconfirmed.
+fn shared_folders(
+    runner: &GitRunner,
+    common_dir: &Path,
+    wts: &[PorcelainWorktree],
+    occupants: &mut [Option<io::Result<Occupant>>],
+) -> BTreeMap<usize, usize> {
+    let mut folders = BTreeMap::new();
+    for (index, wt) in wts.iter().enumerate() {
+        if occupants[index].is_some()
+            && let Some(id) = folder_id(&wt.path)
+        {
+            folders.entry(id).or_insert_with(Vec::new).push(index);
+        }
+    }
+    let mut behind = BTreeMap::new();
+    for listed in folders.into_values().filter(|listed| listed.len() > 1) {
+        let with = |wanted: fn(&Occupant) -> bool| -> Vec<usize> {
+            listed
+                .iter()
+                .copied()
+                .filter(|&i| matches!(&occupants[i], Some(Ok(found)) if wanted(found)))
+                .collect()
+        };
+        let own = with(|found| matches!(found, Occupant::Own));
+        let same = with(|found| matches!(found, Occupant::SameStore));
+        let holder = if own.is_empty() {
+            same.first().copied()
+        } else {
+            holding_registration(runner, common_dir, wts, &own)
+        };
+        match holder {
+            Some(holder) => behind.extend(
+                own.into_iter()
+                    .chain(same)
+                    .filter(|&i| i != holder)
+                    .map(|i| (i, holder)),
+            ),
+            None => {
+                for i in own {
+                    occupants[i] = Some(Err(ErrorKind::InvalidData.into()));
+                }
+            }
+        }
+    }
+    behind
+}
+
+/// The registered path of a folder that is itself a symlink, without following it.
+fn unfollowed_link(path: &Path) -> Option<PathBuf> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+    let (parent, name) = path.parent().zip(path.file_name())?;
+    is_link.then(|| canonical_or_ancestor_path(parent).join(name))
+}
+
+/// Whether Git's search for a repository ends at `dir/.git`. It passes over a directory that
+/// is not a Git directory, such as an empty one.
+fn git_stops_at(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let Ok(meta) = fs::metadata(&dot_git) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return true;
+    }
+    let head = dot_git.join("HEAD");
+    let valid_head = match fs::read_link(&head) {
+        Ok(target) => target.starts_with("refs"),
+        Err(_) => matches!(read_pointer_file(&head), Ok(Some(bytes))
+            if bytes.starts_with(b"ref:")
+                || bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)),
+    };
+    valid_head
+        && (dot_git.join("commondir").is_file()
+            || dot_git.join("objects").is_dir() && dot_git.join("refs").is_dir())
+}
+
+/// Every folder around `dir` that Git may take for the checkout when run there: the nearest
+/// with a `.git`, and further ones for as long as Git would look past it.
+fn checkouts_around(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for around in dir.ancestors().filter(|a| has_git_entry(a)) {
+        found.push(canonical_path(around));
+        if git_stops_at(around) {
+            break;
+        }
+    }
+    found
+}
+
 /// Sets `moved_to` where a missing registration has certainly moved to another entry.
 ///
 /// Runs once every store is audited, because a folder that any store led the scan into may
@@ -498,11 +654,7 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
     let folders: BTreeSet<PathBuf> = inspected
         .into_iter()
         .chain(listed)
-        .filter_map(|dir| {
-            dir.ancestors()
-                .find(|a| has_git_entry(a))
-                .map(canonical_path)
-        })
+        .flat_map(|dir| checkouts_around(&dir))
         .collect();
 
     for (common_dir, st) in stores {
@@ -514,8 +666,8 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
         for dir in &folders {
             match foreign_registration(dir, common_dir) {
                 Ok(None) => {}
-                Ok(Some(registered)) => {
-                    let claimants = claims.entry(registered).or_default();
+                Ok(Some(claim)) => {
+                    let claimants = claims.entry(claim.listed_as).or_default();
                     if !claimants.iter().any(|other| is_same_dir(other, dir)) {
                         claimants.push(dir);
                     }
@@ -528,25 +680,15 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
             continue;
         }
 
-        for (registered, claimants) in claims {
+        for (listed_as, claimants) in claims {
             let [claimant] = claimants.as_slice() else {
                 continue;
             };
-            let mut entries: Vec<usize> = (0..st.worktrees.len())
-                .filter(|&i| {
-                    st.worktrees[i]
-                        .canon_path
-                        .as_deref()
-                        .is_some_and(|path| canonical_or_ancestor_path(path) == registered)
-                })
+            // Where links lead plays no part: only the registration that records this path
+            // is the one claimed, and two that record it cannot be told apart.
+            let entries: Vec<usize> = (0..st.worktrees.len())
+                .filter(|&i| st.worktrees[i].registered.as_ref() == Some(&listed_as))
                 .collect();
-            // A replaced folder is listed twice, and the registration is the replaced entry.
-            if entries
-                .iter()
-                .any(|&i| st.worktrees[i].replaced_by.is_some())
-            {
-                entries.retain(|&i| st.worktrees[i].replaced_by.is_some());
-            }
             let &[old] = entries.as_slice() else {
                 continue;
             };
@@ -1553,6 +1695,8 @@ fn audit_store(
                     moved_to: None,
                     replaced: None,
                     replaced_by: None,
+                    registered: None,
+                    linked: false,
                     recorded_oid: None,
                     vs_base: match base_status {
                         BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
@@ -1590,6 +1734,10 @@ fn audit_store(
         }
         Ok(mut wts) => {
             let listed = wts.len();
+            // The main checkout has no registration.
+            for wt in wts.iter_mut().skip(1) {
+                wt.registered = Some(wt.path.clone());
+            }
             for dir in store_dirs {
                 if !has_git_entry(dir) || wts.iter().any(|wt| is_same_dir(&wt.path, dir)) {
                     continue;
@@ -1631,9 +1779,11 @@ fn audit_store(
                 )
                 .with_failure(FailureContext::CommonDirCheck)
             };
-            for (index, wt) in wts[..listed].iter_mut().enumerate() {
+            let mut occupants: Vec<Option<io::Result<Occupant>>> = Vec::with_capacity(listed);
+            for (index, wt) in wts[..listed].iter().enumerate() {
                 // A missing folder is stale in any case.
                 if wt.bare || !wt.path.exists() {
+                    occupants.push(None);
                     continue;
                 }
                 // The main checkout has no registration to replace, and Git may list the
@@ -1663,6 +1813,22 @@ fn audit_store(
                         Ok(found)
                     }
                 });
+                occupants.push(Some(occupant));
+            }
+            let behind = shared_folders(runner, common_dir, &wts[..listed], &mut occupants);
+            let holders: BTreeMap<usize, PathBuf> = behind
+                .into_iter()
+                .map(|(index, holder)| (index, wts[holder].path.clone()))
+                .collect();
+            for (index, (wt, occupant)) in wts.iter_mut().zip(occupants).enumerate() {
+                let Some(occupant) = occupant else {
+                    continue;
+                };
+                if let Some(holder) = holders.get(&index) {
+                    wt.replaced = Some(Replacement::SameRepository);
+                    wt.shares_folder_with = Some(holder.clone());
+                    continue;
+                }
                 match occupant {
                     Ok(Occupant::Own) => continue,
                     Ok(Occupant::OtherStore) => {
@@ -1696,6 +1862,8 @@ fn audit_store(
                 let found = found.ok().flatten().map(|found| found.worktree);
                 let found = found.unwrap_or_default();
                 wt.prunable = false;
+                // This entry is now the checkout; its registration is the replaced one.
+                wt.registered = None;
                 wt.detached = found.detached;
                 wt.head_unborn = found.head_unborn;
                 wt.head_oid = found.head_oid;
@@ -1707,7 +1875,10 @@ fn audit_store(
                 .map(|wt| canonical_path(&wt.path));
             wts.extend(replaced);
             // A replaced registration follows the checkout now in its folder.
-            wts.sort_by_key(|wt| (wt.path.clone(), wt.replaced.is_some()));
+            wts.sort_by_key(|wt| {
+                let folder = wt.shares_folder_with.as_ref().unwrap_or(&wt.path);
+                (folder.clone(), wt.replaced.is_some())
+            });
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
             let kept = wts
                 .iter()
@@ -1745,13 +1916,27 @@ fn audit_store(
             };
 
             for (wt_idx, (wt, wt_canon)) in wts.into_iter().zip(wt_canons).enumerate() {
-                let wt_key_path = canonical_or_ancestor_path(&wt.path);
-                let outside = !is_within_any_root(&wt_canon, canon_roots);
-                // The checkout of this store now in a replaced folder sorts just before it.
-                let replaced_by = worktrees
-                    .last()
-                    .filter(|now: &&WorktreeReport| {
-                        wt.replaced.is_some() && now.canon_path.as_ref() == Some(&wt_canon)
+                // A replaced registration whose folder is a link, or leads where another
+                // entry is, keeps the path it records, which is what tells the two apart.
+                let registered = wt
+                    .replaced
+                    .and_then(|_| unfollowed_link(&wt.path))
+                    .or_else(|| wt.shares_folder_with.as_ref().map(|_| wt.path.clone()));
+                let shown = registered.as_ref().unwrap_or(&wt_canon);
+                let linked = *shown != wt_canon;
+                let wt_key_path = if linked {
+                    shown.clone()
+                } else {
+                    canonical_or_ancestor_path(&wt.path)
+                };
+                let outside = !is_within_any_root(shown, canon_roots);
+                // The checkout of this store now in a replaced folder sorts before it.
+                let replaced_by = wt
+                    .replaced
+                    .and_then(|_| {
+                        worktrees.iter().rev().find(|now: &&WorktreeReport| {
+                            now.replaced.is_none() && now.canon_path.as_ref() == Some(&wt_canon)
+                        })
                     })
                     .map(|now| now.worktree_id.clone());
                 let mut wtr = WorktreeReport {
@@ -1763,7 +1948,7 @@ fn audit_store(
                             k.worktree_key(common_dir, &wt_key_path)
                         }
                     }),
-                    path: (!opts.redact).then(|| wt_canon.to_string_lossy().into_owned()),
+                    path: (!opts.redact).then(|| shown.to_string_lossy().into_owned()),
                     outside_scan_root: outside,
                     bare: wt.bare,
                     detached: wt.detached,
@@ -1789,6 +1974,8 @@ fn audit_store(
                     moved_to: None,
                     replaced: wt.replaced,
                     replaced_by,
+                    registered: wt.registered.clone(),
+                    linked,
                     recorded_oid: wt.head_oid.clone(),
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable

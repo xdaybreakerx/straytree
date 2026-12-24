@@ -528,6 +528,24 @@ fn second_claimant_through_a_symlinked_git_directory_is_counted() {
     assert_eq!(entry(&fx.scan(), &old).moved_to, None);
 }
 
+/// Git passes over an empty `.git` folder, so running it there answers for the copy around it.
+#[test]
+fn second_claimant_behind_an_empty_git_folder_is_counted() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("alpha", false);
+    let new = fx.mv(&old, "workspace/moved");
+    let copy = fx.root.join("copy");
+    let inner = copy.join("inner");
+    fs::create_dir_all(inner.join(".git")).unwrap();
+    fs::copy(new.join(".git"), copy.join(".git")).unwrap();
+    assert_eq!(git_dir_of(&inner), git_dir_of(&new));
+
+    let report = audit_roots(&[fx.ws.clone(), inner], &AuditOptions::default());
+    for wt in report.stores.iter().flat_map(|st| &st.worktrees) {
+        assert_eq!(wt.moved_to, None, "{wt:?}");
+    }
+}
+
 #[test]
 fn second_claimant_spelled_in_another_case_is_counted() {
     let fx = Fixture::new();

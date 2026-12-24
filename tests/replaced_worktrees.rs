@@ -1492,3 +1492,368 @@ fn an_emptied_folder_is_not_labelled_as_an_old_registration() {
     assert!(verbose.contains("b (stale registration)"), "{verbose}");
     assert!(!verbose.contains("old registration"), "{verbose}");
 }
+
+/// Deletes `folder` and leaves a symlink to `target` in its place.
+fn link_over(target: &Path, folder: &Path) {
+    fs::remove_dir_all(folder).unwrap();
+    std::os::unix::fs::symlink(target, folder).unwrap();
+}
+
+/// The non-stale entry at `now` and the registration at `linked`, whose folder is a link there.
+fn linked_pair(report: &Report, linked: &Path, now: &Path) -> (Value, Value) {
+    let (holder, old) = (only_entry(report, now), only_entry(report, linked));
+    assert!(holder.get("stale").is_none(), "{holder}");
+    assert!(holder.get("replaced_by").is_none(), "{holder}");
+    assert_eq!(old["stale"], true, "{old}");
+    assert_eq!(old["replaced_by"], holder["worktree_id"], "{old}");
+    (holder, old)
+}
+
+#[test]
+fn a_link_to_another_worktree_does_not_hide_the_replaced_detached_commit() {
+    // Both directions, so that the replaced registration sorts before and after the holder.
+    for (kept, gone) in [("a", "b"), ("b", "a")] {
+        let fx = Fixture::new();
+        let kept = fx.add_worktree(kept, true);
+        let gone = fx.add_worktree(gone, true);
+        let oid = commit(&gone, "only-here.txt");
+        link_over(&kept, &gone);
+
+        let report = fx.scan();
+        assert_eq!(report.exit_code, 1);
+        assert_eq!(worktrees(&report).len(), 3, "{:?}", worktrees(&report));
+        let (holder, old) = linked_pair(&report, &gone, &kept);
+        assert_holds_unpushed_commit(&old);
+        assert_eq!(codes(&holder), ["detached_head_clean_on_cached_ref"]);
+        assert_eq!(unpushed_findings(&report), 1);
+
+        let [short, verbose] = both_views(&report);
+        let (kept_name, gone_name) = (
+            kept.file_name().unwrap().to_str().unwrap(),
+            gone.file_name().unwrap().to_str().unwrap(),
+        );
+        let phrase = format!(
+            "old registration for {gone_name}, which now leads here, still records 1 commit not on any remote (detached)"
+        );
+        assert!(row(&short, kept_name).contains(&phrase), "{short}");
+        assert!(!short.contains(LEAD), "{short}");
+        assert_eq!(counts(&short), (2, 1, 2), "{short}");
+        assert_eq!(counts(&verbose), (2, 1, 2), "{verbose}");
+        let own = common::row(&verbose, &format!("{gone_name} (old registration)"));
+        assert!(
+            own.contains("the folder now links to a different checkout"),
+            "{verbose}"
+        );
+        assert_shows_only(&run_commands(&verbose, &own, &[&gone, &kept]), &oid);
+    }
+}
+
+#[test]
+fn links_to_one_worktree_keep_each_replaced_branch_and_its_commits() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(false);
+    let c = fx.add_worktree("c", false);
+    commit(&c, "only-in-c.txt");
+    link_over(&a, &b);
+    link_over(&a, &c);
+
+    let report = fx.scan_with(AuditOptions {
+        identity_key: Some(IdentityKey::from_bytes(vec![7; 32]).unwrap()),
+        ..AuditOptions::default()
+    });
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(worktrees(&report).len(), 4, "{:?}", worktrees(&report));
+    let holder = linked_pair(&report, &b, &a).0;
+    let store = serde_json::to_value(&report).unwrap()["stores"][0].clone();
+    let mut keys = BTreeSet::new();
+    for (path, name) in [(&b, "b"), (&c, "c")] {
+        let old = linked_pair(&report, path, &a).1;
+        assert_eq!(old["head"]["kind"], "branch", "{old}");
+        assert!(old["tip_committed_unix"].is_i64(), "{old}");
+        assert_eq!(codes(&old), [STALE], "{old}");
+        keys.insert(old["worktree_key"].as_str().unwrap().to_owned());
+        let branch = store["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|br| br["label"] == name)
+            .unwrap();
+        assert_eq!(branch["outside_cached_count"], 1, "{branch}");
+    }
+    keys.insert(holder["worktree_key"].as_str().unwrap().to_owned());
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    let [short, _] = both_views(&report);
+    for name in ["b", "c"] {
+        let phrase = format!("old registration for {name}, which now leads here, ");
+        assert!(row(&short, "a").contains(&phrase), "{short}");
+    }
+}
+
+/// Git lists relative registrations at the folder they resolve to, so both read as `a`.
+#[test]
+fn a_link_between_relative_registrations_does_not_hide_the_commit() {
+    let fx = Fixture::new();
+    git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+    let (a, b) = fx.pair(true);
+    link_over(&a, &b);
+
+    let report = fx.scan();
+    let stale: Vec<Value> = worktrees(&report)
+        .into_iter()
+        .filter(|wt| wt["stale"] == true)
+        .collect();
+    let [old] = stale.as_slice() else {
+        panic!("{stale:?}");
+    };
+    assert_holds_unpushed_commit(old);
+    assert_eq!(old["replaced_by"], only_live(&report, &a)["worktree_id"]);
+    assert_eq!(unpushed_findings(&report), 1);
+}
+
+/// The one entry at `path` that is not stale.
+fn only_live(report: &Report, path: &Path) -> Value {
+    let live: Vec<Value> = entries_at(report, path)
+        .into_iter()
+        .filter(|wt| wt.get("stale").is_none())
+        .collect();
+    let [wt] = live.as_slice() else {
+        panic!("one live entry at {path:?}: {live:?}");
+    };
+    wt.clone()
+}
+
+#[test]
+fn a_link_to_the_main_checkout_lists_it_once() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    link_over(&fx.app, &b);
+
+    let report = fx.scan();
+    assert_eq!(worktrees(&report).len(), 2, "{:?}", worktrees(&report));
+    assert_holds_unpushed_commit(&linked_pair(&report, &b, &fx.app).1);
+}
+
+#[test]
+fn a_link_to_another_repositorys_checkout_reports_the_commit_at_the_link() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    let other = fx.ws.join("other");
+    init_with_work(&other);
+    link_over(&other, &b);
+
+    let report = fx.scan();
+    assert_replaced_alone(&report, &b, ELSEWHERE);
+    assert_eq!(
+        store_of(&report, "other")["worktrees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_link_to_a_plain_folder_reports_the_commit_at_the_link() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    let plain = fx.ws.join("plain");
+    fs::create_dir(&plain).unwrap();
+    link_over(&plain, &b);
+
+    assert_replaced_alone(&fx.scan(), &b, EMPTIED);
+}
+
+#[test]
+fn a_copy_of_the_linked_worktree_is_not_taken_for_the_registration_behind_the_link() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    link_over(&a, &b);
+    let copy = fx.ws.join("copy");
+    let status = Command::new("cp")
+        .arg("-R")
+        .args([&a, &copy])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let report = fx.scan();
+    for wt in worktrees(&report) {
+        assert!(wt.get("moved_to").is_none(), "{wt}");
+    }
+    assert_eq!(unpushed_findings(&report), 1);
+}
+
+#[test]
+fn a_carried_unpushed_commit_says_detached_once() {
+    let fx = Fixture::new();
+    let old = fx.add_worktree("probe", true);
+    commit(&old, "probe.txt");
+    fs::rename(&old, fx.ws.join("moved")).unwrap();
+
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(fx.failing_git("*/moved\\ *rev-list*HEAD\\ --not*")),
+        ..AuditOptions::default()
+    });
+    let [short, _] = both_views(&report);
+    let rows: Vec<&str> = short
+        .lines()
+        .filter(|line| line.starts_with("  moved "))
+        .collect();
+    assert!(
+        rows[0].contains("old registration: 1 commit not on any remote (detached)"),
+        "{short}"
+    );
+    for row in rows {
+        assert!(row.matches("detached").count() <= 1, "{short}");
+    }
+}
+
+/// Every commit on no remote that Git lists as reachable from a registration.
+fn unpushed_by_git(fx: &Fixture) -> BTreeSet<String> {
+    let listed = git(&fx.app, &["worktree", "list", "--porcelain"]);
+    let mut args = vec!["rev-list"];
+    args.extend(listed.lines().filter_map(|line| line.strip_prefix("HEAD ")));
+    args.extend(["--not", "--remotes"]);
+    git(&fx.app, &args).lines().map(str::to_owned).collect()
+}
+
+/// Checks that the report leaves out none of [`unpushed_by_git`], and returns how many
+/// commits it counts, so that one counted twice shows.
+fn assert_none_missing(fx: &Fixture, report: &Report) -> usize {
+    let json = serde_json::to_value(report).unwrap();
+    let mut reported = BTreeSet::new();
+    let mut counted = 0;
+    for (store, found) in json["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&report.stores)
+    {
+        let entries = store["worktrees"].as_array().unwrap();
+        for (wt, entry) in entries.iter().zip(&found.worktrees) {
+            let findings = wt["findings"].as_array().unwrap();
+            let Some(finding) = findings.iter().find(|f| f["code"] == UNPUSHED) else {
+                continue;
+            };
+            let oid = entry.recorded_oid.as_deref().unwrap();
+            let commits = git(&fx.app, &["rev-list", oid, "--not", "--remotes"]);
+            assert_eq!(finding["commit_count"], commits.lines().count(), "{wt}");
+            counted += commits.lines().count();
+            reported.extend(commits.lines().map(str::to_owned));
+        }
+    }
+    assert_eq!(reported, unpushed_by_git(fx), "{json}");
+    counted
+}
+
+/// Git lists relative registrations at the folder they resolve to, which can make it
+/// impossible to tell them apart. A commit may then be counted twice, but never left out.
+#[test]
+fn a_moved_worktree_with_a_link_to_another_one_left_behind_counts_its_commit() {
+    for relative in [false, true] {
+        let fx = Fixture::new();
+        git(
+            &fx.app,
+            &["config", "worktree.useRelativePaths", &relative.to_string()],
+        );
+        let (a, b) = fx.pair(true);
+        let moved = fx.ws.join("moved");
+        fs::rename(&b, &moved).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+
+        let report = fx.scan();
+        let counted = assert_none_missing(&fx, &report);
+        if !relative {
+            assert_eq!(counted, 1);
+            let old = only_entry(&report, &b);
+            assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
+        }
+    }
+}
+
+#[test]
+fn a_move_is_matched_to_the_registration_that_records_it_not_where_its_link_leads() {
+    for relative in [false, true] {
+        let fx = Fixture::new();
+        git(
+            &fx.app,
+            &["config", "worktree.useRelativePaths", &relative.to_string()],
+        );
+        let [a, b, c] = [("a", 3), ("b", 1), ("c", 2)].map(|(name, commits)| {
+            let path = fx.add_worktree(name, true);
+            for n in 0..commits {
+                commit(&path, &format!("{name}-{n}.txt"));
+            }
+            path
+        });
+        let moved = fx.ws.join("moved");
+        fs::rename(&b, &moved).unwrap();
+        move_over(&c, &a);
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+
+        let report = fx.scan();
+        let counted = assert_none_missing(&fx, &report);
+        let replaced_a: Vec<Value> = entries_at(&report, &a)
+            .into_iter()
+            .filter(|wt| wt["stale"] == true && wt.to_string().contains("\"commit_count\":3"))
+            .collect();
+        let [replaced_a] = replaced_a.as_slice() else {
+            panic!("{:?}", worktrees(&report));
+        };
+        assert!(replaced_a.get("moved_to").is_none(), "{replaced_a}");
+        if !relative {
+            assert_eq!(counted, 6);
+            let old = only_entry(&report, &b);
+            assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
+        }
+    }
+}
+
+#[test]
+fn a_link_left_to_where_a_worktree_moved_reads_as_that_one_worktree() {
+    let fx = Fixture::new();
+    let b = fx.add_worktree("b", true);
+    commit(&b, "only-in-b.txt");
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &b).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(assert_none_missing(&fx, &report), 1);
+    assert_eq!(worktrees(&report).len(), 2, "{:?}", worktrees(&report));
+    let entry = only_entry(&report, &moved);
+    assert!(entry.get("stale").is_none(), "{entry}");
+}
+
+#[test]
+fn a_link_left_elsewhere_by_a_moved_worktree_keeps_the_move() {
+    for other_repository in [true, false] {
+        let fx = Fixture::new();
+        let b = fx.add_worktree("b", true);
+        commit(&b, "only-in-b.txt");
+        let moved = fx.ws.join("moved");
+        fs::rename(&b, &moved).unwrap();
+        let target = fx.ws.join("target");
+        if other_repository {
+            init_with_work(&target);
+        } else {
+            fs::create_dir(&target).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, &b).unwrap();
+
+        let report = fx.scan();
+        assert_eq!(assert_none_missing(&fx, &report), 1);
+        let store = store_of(&report, "app");
+        let entries = store["worktrees"].as_array().unwrap();
+        let at = |path: &Path| {
+            entries
+                .iter()
+                .find(|wt| wt["path"].as_str() == path.to_str())
+                .unwrap_or_else(|| panic!("{path:?}: {store}"))
+        };
+        assert_eq!(at(&b)["moved_to"], at(&moved)["worktree_id"], "{store}");
+    }
+}

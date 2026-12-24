@@ -582,12 +582,14 @@ fn is_replaced(wt: &WorktreeReport) -> bool {
 /// summary says it on the row of whatever is in the folder; `--verbose` on a row of its own,
 /// whose head already names a branch or a detached commit. A branch's commits are counted
 /// where the branch is listed. `now` is the ID of the checkout in the folder, for a redacted
-/// row of its own, which has no path to pair it with.
+/// row of its own, which has no path to pair it with. `name` is what the registration's own
+/// row is called, for a summary that folds it into the row of a folder at another path.
 fn replaced_registration_phrase(
     wt: &WorktreeReport,
     redacted: bool,
     own_row: bool,
     now_id: Option<&str>,
+    name: &str,
 ) -> String {
     let unpushed = wt
         .findings
@@ -615,6 +617,7 @@ fn replaced_registration_phrase(
             };
         }
         Some(Replacement::NotACheckout) => "is no longer a checkout",
+        _ if wt.linked => "now links to a different checkout",
         _ => "now holds a different checkout",
     };
     if own_row {
@@ -632,6 +635,8 @@ fn replaced_registration_phrase(
     };
     if wt.replaced == Some(Replacement::NotACheckout) {
         format!("this folder is no longer a checkout; its registration {records}")
+    } else if wt.linked && wt.replaced_by.is_some() {
+        format!("old registration for {name}, which now leads here, {records}")
     } else {
         format!("old registration for this folder {records}")
     }
@@ -1140,8 +1145,14 @@ fn worktree_row<'a>(
             0,
             Fact {
                 severity: Severity::Review,
-                short: replaced_registration_phrase(wt, report.redacted, false, None),
-                full: replaced_registration_phrase(wt, report.redacted, true, now_id.as_deref()),
+                short: replaced_registration_phrase(wt, report.redacted, false, None, &row.label),
+                full: replaced_registration_phrase(
+                    wt,
+                    report.redacted,
+                    true,
+                    now_id.as_deref(),
+                    &row.label,
+                ),
                 inspect: Some(inspect),
                 from_old: false,
             },
@@ -1464,6 +1475,11 @@ fn group_rows(overview: &Overview) -> Groups {
             let (mut review, mut old_review) = row.split_phrases(Severity::Review);
             let (mut unknown, mut old_unknown) = row.split_phrases(Severity::Unknown);
             let mut tags = row.tags.clone();
+            // The phrase already says `detached` where it reports commits.
+            let says_detached = |f: &Fact| f.short.contains("(detached");
+            if row.facts.iter().any(|f| f.from_old && says_detached(f)) {
+                tags.retain(|t| t != "detached");
+            }
             let replaced = repo
                 .worktrees
                 .iter()
@@ -1481,8 +1497,7 @@ fn group_rows(overview: &Overview) -> Groups {
                         .into_iter()
                         .map(|phrase| format!("old registration: {phrase}")),
                 );
-                // The phrase already says `detached` where it reports commits.
-                if old.facts.iter().any(|f| f.short.contains("(detached")) {
+                if old.facts.iter().any(says_detached) {
                     tags.retain(|t| t != "detached");
                 }
             }
@@ -2422,6 +2437,8 @@ mod tests {
             moved_to: None,
             replaced: None,
             replaced_by: None,
+            registered: None,
+            linked: false,
             recorded_oid: None,
         };
 

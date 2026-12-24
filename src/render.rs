@@ -581,8 +581,14 @@ fn is_replaced(wt: &WorktreeReport) -> bool {
 /// What a view says about a registration whose folder no longer holds its checkout. The
 /// summary says it on the row of whatever is in the folder; `--verbose` on a row of its own,
 /// whose head already names a branch or a detached commit. A branch's commits are counted
-/// where the branch is listed.
-fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool, own_row: bool) -> String {
+/// where the branch is listed. `now` is the ID of the checkout in the folder, for a redacted
+/// row of its own, which has no path to pair it with.
+fn replaced_registration_phrase(
+    wt: &WorktreeReport,
+    redacted: bool,
+    own_row: bool,
+    now_id: Option<&str>,
+) -> String {
     let unpushed = wt
         .findings
         .iter()
@@ -616,7 +622,8 @@ fn replaced_registration_phrase(wt: &WorktreeReport, redacted: bool, own_row: bo
             Some(commits) => format!("still records {commits}"),
             None => "is still recorded".to_owned(),
         };
-        return format!("the folder {now}; this registration {holds}");
+        let id = now_id.map(|id| format!(" ({id})")).unwrap_or_default();
+        return format!("the folder {now}{id}; this registration {holds}");
     }
     let records = match (&unpushed, branch) {
         (Some(commits), _) => format!("still records {commits} (detached)"),
@@ -1108,12 +1115,17 @@ fn worktree_row<'a>(
             })
             .unwrap_or(Inspect::Worktrees);
         row.facts.retain(|f| f.severity != Severity::Review);
+        let now_id = wt
+            .replaced_by
+            .as_deref()
+            .filter(|_| report.redacted)
+            .map(|id| format!("{}/{id}", st.store_id));
         row.facts.insert(
             0,
             Fact {
                 severity: Severity::Review,
-                short: replaced_registration_phrase(wt, report.redacted, false),
-                full: replaced_registration_phrase(wt, report.redacted, true),
+                short: replaced_registration_phrase(wt, report.redacted, false, None),
+                full: replaced_registration_phrase(wt, report.redacted, true, now_id.as_deref()),
                 inspect: Some(inspect),
             },
         );
@@ -1306,11 +1318,18 @@ fn repo_overview<'a>(
             worktrees[old]
                 .facts
                 .retain(|f| f.severity != Severity::Review);
+            // With nothing left to say, the old entry is folded and counted as an old
+            // registration; otherwise it keeps its row and counts as a worktree.
+            let registration = if worktrees[old].facts.is_empty() {
+                "old registration"
+            } else {
+                "stale registration"
+            };
             worktrees[new].facts.insert(
                 0,
                 Fact::new(
                     Severity::Review,
-                    format!("folder moved here from {from} (stale registration)"),
+                    format!("folder moved here from {from} ({registration})"),
                     Some(Inspect::Worktrees),
                 ),
             );
@@ -1437,9 +1456,11 @@ fn group_rows(overview: &Overview) -> Groups {
                     *phrase = format!("{which} registration: {phrase}");
                 }
             }
+            let mut old_review = Vec::new();
+            let mut old_unknown = Vec::new();
             for old in replaced {
-                review.extend(old.phrases(Severity::Review));
-                unknown.extend(
+                old_review.extend(old.phrases(Severity::Review));
+                old_unknown.extend(
                     old.phrases(Severity::Unknown)
                         .into_iter()
                         .map(|phrase| format!("old registration: {phrase}")),
@@ -1450,7 +1471,11 @@ fn group_rows(overview: &Overview) -> Groups {
                 }
             }
             let extras: Vec<String> = tags.iter().chain(&row.collected).cloned().collect();
-            if review.is_empty() && unknown.is_empty() {
+            if review.is_empty()
+                && unknown.is_empty()
+                && old_review.is_empty()
+                && old_unknown.is_empty()
+            {
                 groups.nothing_found_has_collector_facts |= !row.collected.is_empty();
                 groups.worktrees_nothing_found += 1;
                 groups
@@ -1458,13 +1483,18 @@ fn group_rows(overview: &Overview) -> Groups {
                     .push((row.label.clone(), extras.join(" · ")));
                 continue;
             }
-            if review.is_empty() {
+            // Tags and the base comparison describe the checkout that is there now, so they
+            // come before anything said about an old registration.
+            if review.is_empty() && old_review.is_empty() {
                 groups.worktrees_unchecked += 1;
                 unknown.extend(extras);
+                unknown.extend(old_unknown);
             } else {
+                unknown.extend(old_unknown);
                 groups.worktrees_need_look += 1;
                 groups.listed_twice += usize::from(!unknown.is_empty());
                 review.extend(extras);
+                review.extend(old_review);
                 groups
                     .needs_look
                     .push((row.label.clone(), review.join(" · ")));
@@ -2105,7 +2135,17 @@ fn write_repo(
             None => row.label.clone(),
         })
         .collect();
-    let label_width = column_width(labels.iter().map(String::as_str), 32);
+    // The suffix must not push a short name out of the column.
+    let label_width = labels
+        .iter()
+        .zip(&repo.worktrees)
+        .filter(|(label, row)| {
+            let max = if **label == row.label { 32 } else { 40 };
+            label.chars().count() <= max
+        })
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
     let head_width = column_width(heads.iter().map(String::as_str), 24);
     for ((row, label), head) in repo.worktrees.iter().zip(&labels).zip(&heads) {
         let own = match row.worktree {

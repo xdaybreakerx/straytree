@@ -166,7 +166,7 @@ fn moved_worktree_on_a_branch_is_linked_and_shown_once() {
         "{short}"
     );
     assert!(
-        rows[0].contains("folder moved here from feature (stale registration)"),
+        rows[0].contains("folder moved here from feature (old registration)"),
         "{short}"
     );
     assert!(rows[0].contains("1 untracked file"), "{short}");
@@ -175,7 +175,7 @@ fn moved_worktree_on_a_branch_is_linked_and_shown_once() {
     let verbose = render_human_report(&report, true, false);
     let moved = common::row(&verbose, "elsewhere/feature");
     assert!(
-        moved.contains("folder moved here from feature (stale registration)"),
+        moved.contains("folder moved here from feature (old registration)"),
         "{verbose}"
     );
     assert!(moved.contains(" worktree list --verbose"), "{verbose}");

@@ -428,11 +428,11 @@ fn swapped_branch_folders_suggest_no_missing_work() {
     assert_eq!(report.exit_code, 1);
     let [short, verbose] = both_views(&report);
     assert!(
-        row(&short, "a").ends_with("folder moved here from b (stale registration)"),
+        row(&short, "a").ends_with("folder moved here from b (old registration)"),
         "{short}"
     );
     assert!(
-        row(&short, "b").ends_with("folder moved here from a (stale registration)"),
+        row(&short, "b").ends_with("folder moved here from a (old registration)"),
         "{short}"
     );
     for out in [&short, &verbose] {
@@ -1389,4 +1389,62 @@ fn ignored_files_read_as_nothing_found_and_other_only_beside_local_config() {
         "{verbose}"
     );
     assert!(!config.contains("nothing found"), "{verbose}");
+}
+
+#[test]
+fn base_comparison_is_read_with_the_checkout_that_is_there_now() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    copy_over(&a, &b);
+
+    let [short, verbose] = both_views(&fx.scan_with(AuditOptions {
+        base_ref: Some("main".to_owned()),
+        ..AuditOptions::default()
+    }));
+    let summary = row(&short, "b");
+    let compared = summary.find("0 ahead / 0 behind main").expect(&short);
+    assert!(compared < summary.find(LEAD).expect(&short), "{short}");
+    assert!(summary.ends_with("(detached)"), "{short}");
+    assert!(
+        common::row(&verbose, "b").contains("behind main"),
+        "{verbose}"
+    );
+    let old = common::row(&verbose, "b (old registration)");
+    assert!(!old.contains("behind main"), "{verbose}");
+}
+
+#[test]
+fn redacted_old_registration_row_is_aligned_and_names_the_checkout_there_now() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    copy_over(&a, &b);
+
+    let report = fx.scan_with(AuditOptions {
+        redact: true,
+        ..AuditOptions::default()
+    });
+    let store = &serde_json::to_value(&report).unwrap()["stores"][0];
+    let old = store["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|wt| wt.get("replaced_by").is_some())
+        .unwrap();
+    let id = |value: &Value| format!("store-01/{}", value.as_str().unwrap());
+    let [_, verbose] = both_views(&report);
+    let line = |label: &str| {
+        verbose
+            .lines()
+            .find(|l| l.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("no row {label}: {verbose}"))
+    };
+    let old_line = line(&format!("{} (old registration)", id(&old["worktree_id"])));
+    let now_line = line(&format!("{}  ", id(&old["replaced_by"])));
+    assert_eq!(
+        old_line.find("detached"),
+        now_line.find("detached"),
+        "{verbose}"
+    );
+    let named = format!("a different checkout ({})", id(&old["replaced_by"]));
+    assert!(unwrapped(&verbose).contains(&named), "{verbose}");
 }

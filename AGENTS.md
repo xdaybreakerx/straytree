@@ -12,7 +12,7 @@ Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. Open t
 
 ## Scanner and handoff contract
 
-Keep scans local, read-only and unprivileged. Never fetch, push, prune or remove work as part of a scan. Cached refs cannot establish remote presence or deletion safety. A process location cannot establish agent ownership. Straytree reads no agent sessions. Never run a program named in repository config; `GitRunner` blocks filters, hooks and signature verifiers, including those of submodules. The [companion skill](skill/straytree-handoff/SKILL.md) uses context supplied by the caller.
+Keep scans local, read-only and unprivileged. Never fetch, push, prune or remove work as part of a scan. Cached refs cannot establish remote presence or deletion safety. A process location cannot establish agent ownership. Straytree reads no agent sessions. Never run a program named in repository config; `GitRunner` blocks filters, hooks and signature verifiers, including those of submodules. The only setting it reads from the user's own Git config is `core.excludesFile`. The [companion skill](skill/straytree-handoff/SKILL.md) uses context supplied by the caller.
 
 Preserve the grouped human summary, detailed `--verbose` output and [JSON schema 0.3](skill/straytree-handoff/references/json-contract.md). Cache sizes, processes and base comparisons are opt-in. Positional IDs apply to one scan. Stable keyed comparisons require the same caller-held `--identity-key` across scans. Review redacted output for process metadata before sharing.
 

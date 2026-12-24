@@ -16,6 +16,7 @@ const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (e
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -27,6 +28,7 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
     joined.push(":");
     joined.push(orig);
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .env("PATH", joined)
         .output()

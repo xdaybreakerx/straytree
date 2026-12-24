@@ -190,6 +190,7 @@ fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
 
 fn run_cli(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.args(args);
     if let Some(dir) = extra_path {
         cmd.env("PATH", prepend_path(dir));
@@ -870,8 +871,7 @@ fn gate_a_local_only_git_hardening_and_env_sanitization() {
     let shim_path = shim_dir.join("git");
     let script = format!(
         r#"#!/bin/sh
-echo "ENV:LOCKS=${{GIT_OPTIONAL_LOCKS}}|PROMPT=${{GIT_TERMINAL_PROMPT}}|NOSYS=${{GIT_CONFIG_NOSYSTEM}}|GLOBAL=${{GIT_CONFIG_GLOBAL}}|SSH=${{GIT_SSH_COMMAND}}|DIR=${{GIT_DIR:-UNSET}}|WT=${{GIT_WORK_TREE:-UNSET}}|CFGPARAMS=${{GIT_CONFIG_PARAMETERS:-UNSET}}" >> "{log}"
-echo "ARGS:$*" >> "{log}"
+echo "ENV:LOCKS=${{GIT_OPTIONAL_LOCKS}}|PROMPT=${{GIT_TERMINAL_PROMPT}}|NOSYS=${{GIT_CONFIG_NOSYSTEM}}|GLOBAL=${{GIT_CONFIG_GLOBAL}}|SSH=${{GIT_SSH_COMMAND}}|DIR=${{GIT_DIR:-UNSET}}|WT=${{GIT_WORK_TREE:-UNSET}}|CFGPARAMS=${{GIT_CONFIG_PARAMETERS:-UNSET}}|ARGS:$*" >> "{log}"
 exec "{real_git}" "$@"
 "#,
         log = log_file.display(),
@@ -880,9 +880,10 @@ exec "{real_git}" "$@"
     fs::write(&shim_path, script).unwrap();
     fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Run CLI with poisoned inherited GIT_DIR / GIT_WORK_TREE / GIT_CONFIG_PARAMETERS to verify
-    // `GitRunner` strips them before spawning `git`.
+    // Run CLI with poisoned inherited GIT_DIR / GIT_WORK_TREE / GIT_CONFIG_PARAMETERS /
+    // GIT_CONFIG_GLOBAL to verify `GitRunner` strips them before spawning `git`.
     let out = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/nonexistent/poison-global")
         .args(["--json", ws.to_str().unwrap()])
         .env("PATH", prepend_path(&shim_dir))
         .env("GIT_DIR", "/nonexistent/poison-git-dir")
@@ -895,18 +896,21 @@ exec "{real_git}" "$@"
     assert!(!canary.exists(), "hostile config canary executed!");
 
     let log = fs::read_to_string(&log_file).unwrap();
-    let env_lines: Vec<&str> = log.lines().filter(|l| l.starts_with("ENV:")).collect();
-    let arg_lines: Vec<&str> = log.lines().filter(|l| l.starts_with("ARGS:")).collect();
-    assert!(!env_lines.is_empty(), "expected recorded git invocations");
-    assert_eq!(env_lines.len(), arg_lines.len());
+    // One lookup reads a single setting from the user's own config, away from any repository.
+    let (user_lookups, repo_calls): (Vec<&str>, Vec<&str>) = log
+        .lines()
+        .partition(|l| l.ends_with(" config -z --type=path --get core.excludesFile"));
+    assert_eq!(user_lookups.len(), 1);
+    assert!(user_lookups[0].contains("|DIR=/dev/null|WT=UNSET|CFGPARAMS=UNSET|"));
+    assert!(!repo_calls.is_empty(), "expected recorded git invocations");
 
-    for env_line in env_lines {
+    for env_line in &repo_calls {
         assert!(
             env_line.contains("LOCKS=0|PROMPT=0|NOSYS=1|GLOBAL=/dev/null|SSH=false|DIR=UNSET|WT=UNSET|CFGPARAMS=UNSET"),
             "missing hardened env on git invocation: {env_line}"
         );
     }
-    for arg_line in arg_lines {
+    for arg_line in log.lines() {
         for required_flag in [
             "--no-optional-locks",
             "core.fsmonitor=false",

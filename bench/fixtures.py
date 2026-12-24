@@ -15,6 +15,9 @@ PLANTED_SECRETS = [
     "user:tok@example.invalid",
 ]
 
+# The scanner honours the user's own ignore file. Keep the developer's out of the results.
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+
 RUST_BIN = Path(__file__).resolve().parents[1] / "target" / "release" / "straytree"
 
 

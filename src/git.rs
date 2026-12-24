@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -130,6 +131,15 @@ pub fn run_output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Ou
 pub struct GitRunner {
     pub timeout: Duration,
     pub git_bin: PathBuf,
+    /// The user's own `core.excludesFile`, applied to `git status`.
+    user_excludes_file: Option<OsString>,
+}
+
+/// Settings in one repository's config that change how `git status` may be run.
+#[derive(Debug, Default)]
+struct StatusConfig {
+    has_filter: bool,
+    sets_excludes_file: bool,
 }
 
 impl GitRunner {
@@ -137,11 +147,36 @@ impl GitRunner {
         Self {
             timeout,
             git_bin: PathBuf::from("git"),
+            user_excludes_file: None,
         }
     }
 
     pub fn with_git_bin(timeout: Duration, git_bin: PathBuf) -> Self {
-        Self { timeout, git_bin }
+        Self {
+            timeout,
+            git_bin,
+            user_excludes_file: None,
+        }
+    }
+
+    /// Reads `core.excludesFile` from the user's own Git config, the one setting taken from
+    /// there, so files they ignore everywhere are not reported as untracked. If it cannot be
+    /// read, those files are reported rather than hidden.
+    pub fn with_user_excludes(mut self) -> Self {
+        let mut cmd = self.command(Path::new("."), true);
+        // No repository takes part in this lookup.
+        cmd.env("GIT_DIR", "/dev/null").args([
+            "config",
+            "-z",
+            "--type=path",
+            "--get",
+            "core.excludesFile",
+        ]);
+        self.user_excludes_file = run_output_with_timeout(cmd, self.timeout)
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| parse_config_path(&out.stdout).ok());
+        self
     }
 
     /// Runs `git` with hardened read-only, local-only flags, sanitized env, and a timeout,
@@ -151,24 +186,40 @@ impl GitRunner {
         // Status can invoke clean/process drivers even with hooks and fsmonitor disabled.
         // It also runs a second `git status` in each submodule, which reads that
         // submodule's own config.
+        let mut excludes_file = None;
         if args.first() == Some(&"status") {
-            if self.has_configured_filter(dir)? {
+            let config = self.status_config(dir)?;
+            if config.has_filter {
                 return Err(GitError::UnsafeFilter);
             }
             if !args.contains(&IGNORE_SUBMODULE_CONTENTS) && self.submodule_filter_possible(dir)? {
                 return Err(GitError::UnsafeSubmoduleFilter);
             }
+            // Command-line config would override the repository's own choice.
+            if !config.sets_excludes_file {
+                excludes_file = self.user_excludes_file.as_ref();
+            }
         }
+        let mut cmd = self.command(dir, false);
+        if let Some(path) = excludes_file {
+            let mut setting = OsString::from("core.excludesFile=");
+            setting.push(path);
+            cmd.arg("-c").arg(setting);
+        }
+        cmd.args(args);
+        run_output_with_timeout(cmd, self.timeout)
+    }
+
+    /// `git` with hardened flags and a sanitized environment. System and user config stay
+    /// out unless `with_user_config` is set.
+    fn command(&self, dir: &Path, with_user_config: bool) -> Command {
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(dir)
             .args(HARDENED_GIT_ARGS)
-            .args(args)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_PAGER", "cat")
             .env("GIT_ASKPASS", "")
@@ -186,12 +237,15 @@ impl GitRunner {
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_SSH");
-
-        run_output_with_timeout(cmd, self.timeout)
+        if !with_user_config {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
+        cmd
     }
 
     /// Inspects only key names, including worktree config and conditional includes.
-    fn has_configured_filter(&self, dir: &Path) -> Result<bool, GitError> {
+    fn status_config(&self, dir: &Path) -> Result<StatusConfig, GitError> {
         match self.run_bytes(
             dir,
             &[
@@ -199,11 +253,18 @@ impl GitRunner {
                 "--includes",
                 "--name-only",
                 "--get-regexp",
-                r"^filter\..*\.(clean|process|smudge)$",
+                r"^(filter\..*\.(clean|process|smudge)|core\.excludesfile)$",
             ],
         ) {
-            Ok(_) => Ok(true),
-            Err(GitError::NonZero(Some(1))) => Ok(false), // no matching keys
+            Ok(names) => {
+                let is_excludes = |name: &[u8]| name == b"core.excludesfile";
+                let mut names = names.split(|&b| b == b'\n').filter(|name| !name.is_empty());
+                Ok(StatusConfig {
+                    has_filter: names.clone().any(|name| !is_excludes(name)),
+                    sets_excludes_file: names.any(is_excludes),
+                })
+            }
+            Err(GitError::NonZero(Some(1))) => Ok(StatusConfig::default()), // no matching keys
             Err(error) => Err(error),
         }
     }
@@ -224,7 +285,10 @@ impl GitRunner {
         };
         let mut pending = list(dir)?;
         while let Some(submodule) = pending.pop() {
-            if self.has_configured_filter(&submodule).unwrap_or(true) {
+            if self
+                .status_config(&submodule)
+                .map_or(true, |config| config.has_filter)
+            {
                 return Ok(true);
             }
             match list(&submodule) {
@@ -293,6 +357,17 @@ pub fn parse_gitlink_paths(out: &[u8]) -> Result<Vec<PathBuf>, GitError> {
         }
     }
     Ok(paths)
+}
+
+/// Parses `git config -z --type=path --get` output. An empty value is a valid setting.
+pub fn parse_config_path(out: &[u8]) -> Result<OsString, GitError> {
+    let Some(value) = out.strip_suffix(b"\0") else {
+        return Err(GitError::MalformedOutput("config path missing NUL"));
+    };
+    if value.is_empty() {
+        return Ok(OsString::new());
+    }
+    bytes_to_pathbuf(value).map(PathBuf::into_os_string)
 }
 
 /// Parses `git rev-parse --is-inside-work-tree`.
@@ -956,6 +1031,18 @@ mod tests {
         assert!(parse_gitlink_paths(b"160000 abc 0\tsub").is_err());
         assert!(parse_gitlink_paths(b"160000 abc 0 sub\0").is_err());
         assert!(parse_gitlink_paths(b"160000 abc 0\t\0").is_err());
+    }
+
+    #[test]
+    fn parse_config_path_accepts_empty_and_rejects_malformed() {
+        assert_eq!(
+            parse_config_path(b"/home/me/my ignore\0").unwrap(),
+            "/home/me/my ignore"
+        );
+        assert_eq!(parse_config_path(b"\0").unwrap(), "");
+        assert!(parse_config_path(b"").is_err());
+        assert!(parse_config_path(b"/a\n").is_err());
+        assert!(parse_config_path(b"/a\0/b\0").is_err());
     }
 
     #[test]

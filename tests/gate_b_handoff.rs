@@ -106,6 +106,7 @@ fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
 
 fn run_cli(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.args(args);
     #[cfg(target_os = "macos")]
     if let Some(dir) = extra_path {

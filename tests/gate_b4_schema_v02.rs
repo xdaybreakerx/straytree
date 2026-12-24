@@ -34,6 +34,7 @@ fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -41,6 +42,7 @@ fn run_cli(args: &[&str]) -> Output {
 
 fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .env("PATH", prepend_path(extra_path))
         .output()

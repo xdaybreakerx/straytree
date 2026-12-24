@@ -47,6 +47,7 @@ fn assert_no_forbidden_words(text: &str, label: &str) {
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -684,6 +685,7 @@ fn outside_root_home_abbreviation_multi_root_and_optional_collectors_in_short_de
 
     let listener = LoopbackListener::spawn_in(&app);
     let out = Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
             "--weight",
             "--processes",

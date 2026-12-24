@@ -162,6 +162,7 @@ fn main() -> ExitCode {
             jobs: cli.jobs,
             config,
             has_config,
+            user_excludes: true,
             git_bin: None,
             proc_root: None,
             base_ref: cli.base,

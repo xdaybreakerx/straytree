@@ -119,7 +119,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 
 ## Snapshot identity (`--identity-key FILE`)
 
-`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. Positional IDs do not. Compare keyed reports only when their keys and coverage match. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
+`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. Positional IDs do not. Compare keyed reports only when their keys and coverage match. `config_digest` covers the Straytree config file, not the user's global Git ignore file, so a change there can move files between `dirty_worktree` and the `ignored_*` codes. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
 
 ## Redaction
 

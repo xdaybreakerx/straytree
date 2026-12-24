@@ -44,6 +44,8 @@ pub struct AuditOptions {
     pub config: UserConfig,
     /// Whether `--config` was supplied on the CLI (used only for redacted command hints; never stores the path).
     pub has_config: bool,
+    /// Whether to honour `core.excludesFile` from the user's own Git config, as the CLI does.
+    pub user_excludes: bool,
     /// Optional override for the `git` executable path (defaults to `"git"` on `PATH`).
     pub git_bin: Option<PathBuf>,
     /// Optional Linux `/proc` root override for synthetic offline tests.
@@ -397,6 +399,11 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     let runner = match &opts.git_bin {
         Some(bin) => GitRunner::with_git_bin(timeout, bin.clone()),
         None => GitRunner::new(timeout),
+    };
+    let runner = if opts.user_excludes {
+        runner.with_user_excludes()
+    } else {
+        runner
     };
 
     let mut unscoped_errors: Vec<Finding> = Vec::new();

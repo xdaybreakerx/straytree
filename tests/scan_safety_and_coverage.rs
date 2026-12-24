@@ -110,6 +110,33 @@ impl Fixture {
     }
 }
 
+const BIN: &str = env!("CARGO_BIN_EXE_straytree");
+
+/// Runs the CLI as a user whose `~/.gitconfig` holds `config`.
+fn scan_as_user(fx: &Fixture, config: &str) -> serde_json::Value {
+    let home = fx.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".gitconfig"), config).unwrap();
+    let out = Command::new(BIN)
+        .args(["--json", fx.ws.to_str().unwrap()])
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn json_codes(report: &serde_json::Value) -> Vec<&str> {
+    report["stores"][0]["worktrees"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect()
+}
+
 fn scan(root: &Path) -> Report {
     scan_with(root, AuditOptions::default())
 }
@@ -538,4 +565,57 @@ fn nested_checkouts_do_not_share_cache_bytes_or_processes() {
         assert_eq!(sees_child, dir == &nested, "{dir:?}");
     }
     assert_eq!(report.summary.reclaimable_cache_bytes, 1111);
+}
+
+#[test]
+fn files_the_user_ignores_everywhere_are_not_untracked_work() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    clone_with_origin(&fx, &app);
+    fs::write(app.join("editor.swp"), "x").unwrap();
+    fs::create_dir_all(fx.root.join("home")).unwrap();
+    fs::write(fx.root.join("home/my ignore"), "*.swp\n.env.shared\n").unwrap();
+    let user_config = "[core]\n\texcludesFile = ~/my ignore\n";
+
+    let report = scan_as_user(&fx, "");
+    assert_eq!(json_codes(&report), ["dirty_worktree"]);
+    let report = scan_as_user(&fx, user_config);
+    assert_eq!(json_codes(&report), ["ignored_unclassified_present"]);
+    assert_eq!(report["exit_code"], 0);
+
+    // An ignored file that looks like local config is still worth a look.
+    fs::write(app.join(".env.shared"), "x").unwrap();
+    let report = scan_as_user(&fx, user_config);
+    assert!(json_codes(&report).contains(&"ignored_possible_local_config"));
+    fs::remove_file(app.join(".env.shared")).unwrap();
+
+    // A user config Git cannot read hides nothing.
+    let report = scan_as_user(&fx, "[broken");
+    assert_eq!(json_codes(&report), ["dirty_worktree"]);
+
+    // The repository's own setting wins, as it does in Git.
+    git(&app, &["config", "core.excludesFile", "/dev/null"]);
+    let report = scan_as_user(&fx, user_config);
+    assert_eq!(json_codes(&report), ["dirty_worktree"]);
+}
+
+#[test]
+fn only_the_ignore_file_is_taken_from_user_config() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    clone_with_origin(&fx, &app);
+    commit_file(&app, ".gitattributes", "*.txt filter=fixture\n");
+    commit_file(&app, "data.txt", "before\n");
+    git(&app, &["push"]);
+    fs::write(app.join("data.txt"), "after!\n").unwrap();
+    let program = fx.canary_program("program", "cat");
+    let report = scan_as_user(
+        &fx,
+        &format!(
+            "[core]\n\texcludesFile = /dev/null\n\tfsmonitor = {program}\n\
+             [filter \"fixture\"]\n\tclean = {program}\n"
+        ),
+    );
+    assert!(!fx.canary().exists(), "scan ran a program from user config");
+    assert_eq!(json_codes(&report), ["dirty_worktree"]);
 }

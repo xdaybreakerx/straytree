@@ -15,6 +15,7 @@ const HELP_EXIT_CODES_LINE: &str = "Exit codes: 0 ok, 1 review, 2 incomplete (re
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .expect("run straytree CLI")
@@ -26,6 +27,7 @@ fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
     joined.push(":");
     joined.push(orig);
     Command::new(BIN)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .env("PATH", joined)
         .output()
@@ -42,6 +44,8 @@ fn git_setup(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .expect("git setup");

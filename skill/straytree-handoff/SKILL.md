@@ -61,7 +61,7 @@ Always carry certainty caveats into the handoff summary:
 - `heuristic`: filename pattern match without reading file contents (e.g., `ignored_possible_local_config` for `.env*`).
 - `unavailable`: requested check could not establish a conclusion (`unknown`).
 
-A `stale` entry can be a folder that was moved by hand. Look for another worktree on the same branch or commit before describing the work as gone, and hold any pruning: it would delete the Git data the moved folder still needs.
+A `stale` entry can be a folder that was moved by hand. When it has `moved_to`, it and the entry with that `worktree_id` in the same store are one worktree: report them once, at the new path, and hold any pruning, which would delete the Git data the moved folder still needs. Do not match entries by branch or commit to decide that a folder moved. When `moved_to` is absent but a match still looks possible (copies of the folder, a session record naming another path, or parent folders that were not scanned), say it is unconfirmed and hold pruning too.
 
 ## 4. Join with orchestrator session evidence
 

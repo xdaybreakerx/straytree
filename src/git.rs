@@ -319,7 +319,7 @@ fn strip_single_trailing_newline(bytes: &[u8]) -> &[u8] {
     }
 }
 
-fn bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, GitError> {
+pub(crate) fn bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, GitError> {
     if bytes.is_empty() || bytes.contains(&0) {
         return Err(GitError::MalformedOutput("empty or NUL path"));
     }

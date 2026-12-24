@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -18,10 +18,10 @@ use crate::collectors::{
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, PorcelainWorktree, parse_absolute_dir,
-    parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
-    parse_for_each_ref_branches_with_committer, parse_inside_work_tree, parse_remotes,
-    parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
+    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, PorcelainWorktree, bytes_to_pathbuf,
+    parse_absolute_dir, parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps,
+    parse_fetch_refspecs, parse_for_each_ref_branches_with_committer, parse_inside_work_tree,
+    parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
     parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
 };
 use crate::identity::{
@@ -264,8 +264,66 @@ fn has_tracked_files(runner: &GitRunner, dir: &Path) -> bool {
 /// A checkout on disk that `git worktree list` does not report at its real path.
 struct UnlistedCheckout {
     worktree: PorcelainWorktree,
+    /// The folder its linked-worktree registration still names, if it has one.
+    registered_at: Option<PathBuf>,
     /// The checkout uses the store's own Git directory rather than `worktrees/<id>`.
     is_main: bool,
+}
+
+/// The checkout folder recorded in `<common_dir>/worktrees/<name>/gitdir`, when `git_dir`
+/// is such a registration.
+fn registered_checkout(git_dir: &Path, common_dir: &Path) -> Option<PathBuf> {
+    if !is_same_dir(git_dir.parent()?, &common_dir.join("worktrees")) {
+        return None;
+    }
+    let bytes = fs::read(git_dir.join("gitdir")).ok()?;
+    let recorded = bytes_to_pathbuf(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).ok()?;
+    // Git may record the path relative to the registration folder.
+    let mut dot_git = PathBuf::new();
+    for part in git_dir.join(recorded).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                dot_git.pop();
+            }
+            other => dot_git.push(other),
+        }
+    }
+    dot_git.parent().map(canonical_or_ancestor_path)
+}
+
+/// Pairs each missing registration with the folder it moved to, both as indexes into `wts`.
+///
+/// `claims` maps a registered folder to the unlisted checkouts whose `.git` still points at
+/// that registration. Anything short of one missing entry and one claimant stays unlinked.
+fn link_moved_worktrees(
+    wts: &[PorcelainWorktree],
+    wt_canons: &[PathBuf],
+    claims: &BTreeMap<PathBuf, Vec<PathBuf>>,
+) -> BTreeMap<usize, usize> {
+    let mut links = BTreeMap::new();
+    for (registered, claimants) in claims {
+        let [claimant] = claimants.as_slice() else {
+            continue;
+        };
+        let mut entries = wts
+            .iter()
+            .enumerate()
+            .filter(|(_, wt)| canonical_or_ancestor_path(&wt.path) == *registered);
+        let (Some((old, wt)), None) = (entries.next(), entries.next()) else {
+            continue;
+        };
+        // The old folder must be verifiably gone, not merely unreadable.
+        let gone = fs::symlink_metadata(&wt.path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let new = wt_canons
+            .iter()
+            .position(|canon| *canon == canonical_path(claimant));
+        if let (true, Some(new)) = (gone, new) {
+            links.insert(old, new);
+        }
+    }
+    links
 }
 
 /// Describes a discovered directory missing from `git worktree list`: a linked worktree
@@ -297,6 +355,7 @@ fn inspect_unlisted_checkout(
         Err(error) => return Err(error),
     };
     Ok(Some(UnlistedCheckout {
+        registered_at: registered_checkout(&git_dir, common_dir),
         worktree: PorcelainWorktree {
             path: dir.to_path_buf(),
             detached: branch.is_none(),
@@ -1116,6 +1175,7 @@ fn audit_store(
                     head: WorktreeHead::Unknown,
                     outside_cached: OutsideCachedCount::Unknown,
                     tip_committed: TipTimestamp::Unknown,
+                    moved_to: None,
                     vs_base: match base_status {
                         BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
                         BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
@@ -1150,6 +1210,7 @@ fn audit_store(
             }
         }
         Ok(mut wts) => {
+            let mut claims: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
             for dir in store_dirs {
                 if !has_git_entry(dir) || wts.iter().any(|wt| is_same_dir(&wt.path, dir)) {
                     continue;
@@ -1157,6 +1218,9 @@ fn audit_store(
                 match inspect_unlisted_checkout(runner, dir, common_dir) {
                     Ok(None) => {}
                     Ok(Some(found)) => {
+                        if let Some(registered) = found.registered_at {
+                            claims.entry(registered).or_default().push(dir.clone());
+                        }
                         // Git lists the Git directory itself when it cannot tell where the
                         // main checkout is.
                         let listed_as_git_dir =
@@ -1185,14 +1249,17 @@ fn audit_store(
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
             let checkouts: BTreeSet<PathBuf> =
                 discovered.iter().chain(&wt_canons).cloned().collect();
+            let moved = link_moved_worktrees(&wts, &wt_canons, &claims);
             let batch_tips: Option<BTreeMap<String, i64>> = {
                 let unique_oids: BTreeSet<&str> = wts
                     .iter()
                     .zip(&wt_canons)
-                    .filter(|(wt, canon)| {
-                        !wt.bare && !wt.prunable && canon.exists() && !wt.head_unborn
+                    .enumerate()
+                    .filter(|(idx, (wt, canon))| {
+                        let present = !wt.prunable && canon.exists();
+                        !wt.bare && !wt.head_unborn && (present || moved.contains_key(idx))
                     })
-                    .filter_map(|(wt, _)| wt.head_oid.as_deref())
+                    .filter_map(|(_, (wt, _))| wt.head_oid.as_deref())
                     .collect();
                 if unique_oids.is_empty() {
                     None
@@ -1242,6 +1309,7 @@ fn audit_store(
                     },
                     outside_cached: OutsideCachedCount::NotApplicable,
                     tip_committed: TipTimestamp::NotApplicable,
+                    moved_to: moved.get(&wt_idx).map(|new| format!("wt-{:02}", new + 1)),
                     vs_base: if opts.base_ref.is_some() {
                         BaseComparison::NotApplicable
                     } else {
@@ -1264,6 +1332,22 @@ fn audit_store(
                         Severity::Review,
                         Certainty::Confirmed,
                     ));
+                    if wtr.moved_to.is_some() {
+                        // Report what the registration records, so the entry can be matched.
+                        if wt.detached {
+                            wtr.head = WorktreeHead::Detached;
+                        }
+                        if let Some(ts) = wt
+                            .head_oid
+                            .as_deref()
+                            .and_then(|oid| batch_tips.as_ref()?.get(oid))
+                        {
+                            wtr.tip_committed = TipTimestamp::Unix(*ts);
+                        }
+                        worktrees.push(wtr);
+                        wt_branch_refs.push((wt.branch, wt.head_unborn));
+                        continue;
+                    }
                     worktrees.push(wtr);
                     wt_branch_refs.push((None, false));
                     continue;
@@ -1472,7 +1556,7 @@ fn audit_store(
     // Populate branch HEAD metadata and outside-cached count for active non-detached worktrees.
     if !worktree_list_failed {
         for (wtr, (wt_br_ref, head_unborn)) in worktrees.iter_mut().zip(wt_branch_refs) {
-            if wtr.bare || wtr.stale || wtr.detached {
+            if wtr.bare || (wtr.stale && wtr.moved_to.is_none()) || wtr.detached {
                 continue;
             }
             if head_unborn {

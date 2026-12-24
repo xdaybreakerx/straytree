@@ -942,21 +942,18 @@ fn inspect_store_stashes(
     entry_dir: &Path,
     worktrees: &[WorktreeReport],
 ) -> Result<usize, GitError> {
-    let stash_wt: Option<&Path> = if !is_bare_repo_dir(entry_dir) {
-        Some(entry_dir)
-    } else {
-        worktrees
-            .iter()
-            .find(|wt| !wt.bare && !wt.stale)
-            .and_then(|wt| wt.canon_path.as_deref())
-    };
+    // `entry_dir` may be a bare repository, or a folder whose `.git` file only points at one.
+    let stash_wt = worktrees
+        .iter()
+        .find(|wt| !wt.bare && !wt.stale)
+        .and_then(|wt| wt.canon_path.as_deref());
 
     if let Some(dir) = stash_wt {
         let out = runner.run_bytes(dir, &["stash", "list"])?;
         return parse_stash_list(&out);
     }
 
-    // Pure bare repository with no existing worktree: `git stash list` requires a worktree,
+    // No checkout to run in: `git stash list` requires a worktree,
     // so inspect `refs/stash` directly using read-only plumbing commands.
     let ref_out = runner.run_bytes(
         entry_dir,

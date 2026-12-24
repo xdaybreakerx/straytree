@@ -619,3 +619,48 @@ fn only_the_ignore_file_is_taken_from_user_config() {
     assert!(!fx.canary().exists(), "scan ran a program from user config");
     assert_eq!(json_codes(&report), ["dirty_worktree"]);
 }
+
+#[test]
+fn bare_hub_with_a_git_pointer_file_reads_stashes() {
+    let fx = Fixture::new();
+    let origin = clone_with_origin(&fx, &fx.root.join("seeds/app"));
+    let hub = fx.ws.join("app");
+    fs::create_dir_all(&hub).unwrap();
+    git(
+        &hub,
+        &["clone", "--bare", origin.to_str().unwrap(), ".bare"],
+    );
+    fs::write(hub.join(".git"), "gitdir: ./.bare\n").unwrap();
+    git(
+        &hub,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(&hub, &["fetch", "origin"]);
+    git(&hub, &["branch", "--set-upstream-to=origin/main", "main"]);
+
+    // No checkout yet.
+    let report = scan(&fx.ws);
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.stores[0].stashes, Some(0));
+
+    git(&hub, &["worktree", "add", "main", "main"]);
+    let report = scan(&fx.ws);
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.summary.worktrees_scanned, 2);
+
+    fs::write(hub.join("main/README.md"), "stashed\n").unwrap();
+    git(&hub.join("main"), &["stash", "push"]);
+    let report = scan(&fx.ws);
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(report.stores[0].stashes, Some(1));
+
+    // The stash outlives its last checkout.
+    git(&hub, &["worktree", "remove", "main"]);
+    let report = scan(&fx.ws);
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(report.stores[0].stashes, Some(1));
+}

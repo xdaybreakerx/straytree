@@ -437,6 +437,8 @@ pub struct StoreReport {
     pub branch_list_failed: bool,
     pub worktree_list_failed: bool,
     pub base_status: BaseStoreStatus,
+    /// Whether comparisons may have used cached remote refs. Refs can outlive their remote.
+    pub may_have_cached_remote_refs: bool,
     pub main_worktree_path: Option<std::path::PathBuf>,
 }
 
@@ -470,6 +472,8 @@ pub struct Report {
     pub base_ref_key: Option<String>,
     pub scan_now_unix: i64,
     pub has_config: bool,
+    /// `--timeout` as given, for the command that reproduces this scan.
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Serialize)]

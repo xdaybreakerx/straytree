@@ -50,7 +50,7 @@ Nothing found (1)
 Compared with your last fetch only. Nothing was fetched, and unpushed commits may already be squash-merged or rebased.
 Straytree can't tell whether an agent or person is still using a worktree.
 3 need a look · 0 couldn't check · 1 nothing found (exit 1)
-More: --verbose for details and commands, --json for tools.
+More: --verbose for details and commands, --json for tools, --help for other options.
 ```
 
 ## See more detail

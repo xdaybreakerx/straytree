@@ -264,46 +264,55 @@ fn has_tracked_files(runner: &GitRunner, dir: &Path) -> bool {
 /// A checkout on disk that `git worktree list` does not report at its real path.
 struct UnlistedCheckout {
     worktree: PorcelainWorktree,
-    /// The folder its linked-worktree registration still names, if it has one.
-    registered_at: Option<PathBuf>,
     /// The checkout uses the store's own Git directory rather than `worktrees/<id>`.
     is_main: bool,
 }
 
-/// The checkout folder recorded in `<common_dir>/worktrees/<name>/gitdir`, when `git_dir`
-/// is such a registration.
-fn registered_checkout(git_dir: &Path, common_dir: &Path) -> Option<PathBuf> {
-    if !is_same_dir(git_dir.parent()?, &common_dir.join("worktrees")) {
-        return None;
-    }
-    let bytes = fs::read(git_dir.join("gitdir")).ok()?;
-    let recorded = bytes_to_pathbuf(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).ok()?;
-    // Git may record the path relative to the registration folder.
-    let mut dot_git = PathBuf::new();
-    for part in git_dir.join(recorded).components() {
+/// Resolves a path Git recorded in a pointer file, which may be relative to `base`.
+fn recorded_path(base: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let mut path = PathBuf::new();
+    for part in base.join(bytes_to_pathbuf(bytes).ok()?).components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                dot_git.pop();
+                path.pop();
             }
-            other => dot_git.push(other),
+            other => path.push(other),
         }
     }
-    dot_git.parent().map(canonical_or_ancestor_path)
+    Some(path)
+}
+
+/// The folder another registration of this store names, when `dir/.git` points at
+/// `<common_dir>/worktrees/<name>` and that registration was made for a different folder.
+fn foreign_registration(dir: &Path, common_dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if !fs::metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let pointer = fs::read(dot_git).ok()?;
+    let git_dir = recorded_path(&canonical_path(dir), pointer.strip_prefix(b"gitdir: ")?)?;
+    if !is_same_dir(git_dir.parent()?, &common_dir.join("worktrees")) {
+        return None;
+    }
+    let recorded = recorded_path(&git_dir, &fs::read(git_dir.join("gitdir")).ok()?)?;
+    let registered = canonical_or_ancestor_path(recorded.parent()?);
+    (!is_same_dir(&registered, dir)).then_some(registered)
 }
 
 /// Pairs each missing registration with the folder it moved to, both as indexes into `wts`.
 ///
-/// `claims` maps a registered folder to the unlisted checkouts whose `.git` still points at
-/// that registration. Anything short of one missing entry and one claimant stays unlinked.
+/// `claims` maps a registered folder to the other folders whose `.git` points at that
+/// registration. Anything short of one missing entry and one claimant stays unlinked.
 fn link_moved_worktrees(
     wts: &[PorcelainWorktree],
     wt_canons: &[PathBuf],
-    claims: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    claims: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> BTreeMap<usize, usize> {
     let mut links = BTreeMap::new();
     for (registered, claimants) in claims {
-        let [claimant] = claimants.as_slice() else {
+        let (Some(claimant), 1) = (claimants.first(), claimants.len()) else {
             continue;
         };
         let mut entries = wts
@@ -316,9 +325,7 @@ fn link_moved_worktrees(
         // The old folder must be verifiably gone, not merely unreadable.
         let gone = fs::symlink_metadata(&wt.path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let new = wt_canons
-            .iter()
-            .position(|canon| *canon == canonical_path(claimant));
+        let new = wt_canons.iter().position(|canon| canon == claimant);
         if let (true, Some(new)) = (gone, new) {
             links.insert(old, new);
         }
@@ -355,7 +362,6 @@ fn inspect_unlisted_checkout(
         Err(error) => return Err(error),
     };
     Ok(Some(UnlistedCheckout {
-        registered_at: registered_checkout(&git_dir, common_dir),
         worktree: PorcelainWorktree {
             path: dir.to_path_buf(),
             detached: branch.is_none(),
@@ -1028,13 +1034,17 @@ fn inspect_store_stashes(
     parse_rev_list_count(&cnt_out)
 }
 
-/// The committer time of a missing entry's recorded commit, if the store still has it.
-/// Asked one at a time: a missing object would fail the batch for every other entry.
-fn recorded_tip(runner: &GitRunner, dir: &Path, oid: &str) -> Option<i64> {
-    let out = runner
-        .run_bytes(dir, &["log", "--no-walk", "--format=%H%x09%ct", oid, "--"])
-        .ok()?;
-    parse_commit_timestamps(&out).ok()?.get(oid).copied()
+/// The committer time of a missing entry's recorded commit, or `None` when the store no
+/// longer has it. Asked one at a time: a missing object would fail the batch for every entry.
+fn recorded_tip(runner: &GitRunner, dir: &Path, oid: &str) -> Result<Option<i64>, GitError> {
+    if resolve_base_commit(runner, dir, oid)?.is_none() {
+        return Ok(None);
+    }
+    let out = runner.run_bytes(dir, &["log", "--no-walk", "--format=%H%x09%ct", oid, "--"])?;
+    match parse_commit_timestamps(&out)?.get(oid) {
+        Some(ts) => Ok(Some(*ts)),
+        None => Err(GitError::MalformedOutput("commit timestamp missing")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1219,7 +1229,7 @@ fn audit_store(
             }
         }
         Ok(mut wts) => {
-            let mut claims: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+            let listed = wts.len();
             for dir in store_dirs {
                 if !has_git_entry(dir) || wts.iter().any(|wt| is_same_dir(&wt.path, dir)) {
                     continue;
@@ -1227,9 +1237,6 @@ fn audit_store(
                 match inspect_unlisted_checkout(runner, dir, common_dir) {
                     Ok(None) => {}
                     Ok(Some(found)) => {
-                        if let Some(registered) = found.registered_at {
-                            claims.entry(registered).or_default().push(dir.clone());
-                        }
                         // Git lists the Git directory itself when it cannot tell where the
                         // main checkout is.
                         let listed_as_git_dir =
@@ -1239,6 +1246,41 @@ fn audit_store(
                         } else {
                             wts.push(found.worktree);
                         }
+                    }
+                    Err(_) => findings.push(
+                        Finding::simple(
+                            EvidenceCode::GitCommandFailed,
+                            Severity::Unknown,
+                            Certainty::Unavailable,
+                        )
+                        .with_failure(FailureContext::CommonDirCheck),
+                    ),
+                }
+            }
+            // Claims come from the `.git` files alone, so a folder that Git lists or that
+            // cannot be inspected still counts against a certain match.
+            let mut claims: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+            for dir in store_dirs.iter().chain(wts.iter().map(|wt| &wt.path)) {
+                if let Some(registered) = foreign_registration(dir, common_dir) {
+                    claims
+                        .entry(registered)
+                        .or_default()
+                        .insert(canonical_path(dir));
+                }
+            }
+            // A listed folder can hold another registration's checkout, after one worktree
+            // is moved onto another's path. Its HEAD is the one its `.git` file leads to.
+            for wt in &mut wts[..listed] {
+                if wt.bare || wt.prunable || foreign_registration(&wt.path, common_dir).is_none() {
+                    continue;
+                }
+                match inspect_unlisted_checkout(runner, &wt.path, common_dir) {
+                    Ok(None) => {}
+                    Ok(Some(found)) => {
+                        wt.detached = found.worktree.detached;
+                        wt.head_unborn = found.worktree.head_unborn;
+                        wt.head_oid = found.worktree.head_oid;
+                        wt.branch = found.worktree.branch;
                     }
                     Err(_) => findings.push(
                         Finding::simple(
@@ -1340,20 +1382,31 @@ fn audit_store(
                         Certainty::Confirmed,
                     ));
                     // Report what the registration still records, so the entry can be matched.
-                    // A commit or branch that is gone is left out, not reported as a failure.
-                    let tip = wt
-                        .head_oid
-                        .as_deref()
-                        .filter(|_| !wt.head_unborn)
-                        .and_then(|oid| {
-                            let known = batch_tips.as_ref().and_then(|map| map.get(oid));
-                            known
-                                .copied()
-                                .or_else(|| recorded_tip(runner, entry_dir, oid))
-                        });
-                    if let Some(ts) = tip {
-                        wtr.tip_committed = TipTimestamp::Unix(ts);
-                        if wt.detached {
+                    // A commit that is gone is left out; a check that fails is reported.
+                    if wt.head_unborn {
+                        wtr.head = WorktreeHead::Unborn;
+                    } else if let Some(oid) = wt.head_oid.as_deref() {
+                        let known = batch_tips.as_ref().and_then(|map| map.get(oid));
+                        let tip = match known {
+                            Some(ts) => Ok(Some(*ts)),
+                            None => recorded_tip(runner, entry_dir, oid),
+                        };
+                        match tip {
+                            Ok(Some(ts)) => wtr.tip_committed = TipTimestamp::Unix(ts),
+                            Ok(None) => {}
+                            Err(_) => {
+                                wtr.tip_committed = TipTimestamp::Unknown;
+                                wtr.findings.push(
+                                    Finding::simple(
+                                        EvidenceCode::GitCommandFailed,
+                                        Severity::Unknown,
+                                        Certainty::Unavailable,
+                                    )
+                                    .with_failure(FailureContext::TipTimestampCheck),
+                                );
+                            }
+                        }
+                        if wt.detached && wtr.tip_committed != TipTimestamp::NotApplicable {
                             wtr.head = WorktreeHead::Detached;
                         }
                     }
@@ -1570,7 +1623,7 @@ fn audit_store(
             }
             if wtr.stale {
                 // Only the recorded branch name; there are no files or commits to count.
-                if matches!(wtr.tip_committed, TipTimestamp::Unix(_))
+                if wtr.tip_committed != TipTimestamp::NotApplicable
                     && let Some((meta, _)) = wt_br_ref.and_then(|r| branch_lookup.get(&r))
                 {
                     wtr.head = WorktreeHead::Branch(meta.clone());

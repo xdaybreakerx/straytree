@@ -79,7 +79,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | `outside_scan_root` | bool | yes | `true` if the registered worktree sits outside every scanned root |
 | `bare` | bool | when `true` | Omitted when `false` |
 | `detached` | bool | when `true` | Omitted when `false` |
-| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable`. A folder moved by hand has a second entry at its current path when that path was scanned |
+| `stale` | bool | when `true` | Omitted when `false`; path is missing or marked `prunable`. A folder moved by hand has a second entry at its current path when that path was scanned; if it was moved onto another registered path, that path's entry is the moved folder, reported with the `head` its `.git` file leads to |
 | `moved_to` | string | on some `stale` entries | `worktree_id`, in the same store, of the entry this missing folder moved to. Set only when the old folder is gone and exactly one scanned folder's `.git` still points at this registration; branch and commit are not used. Omitted otherwise, which does not show the folder was deleted: it may be outside the scanned paths, or several copies may claim it |
 | `reclaimable_cache_bytes` | int | yes | Rebuildable cache bytes in this worktree, excluding checkouts nested inside it; `0` when `--weight` was not requested |
 | `live_process_count` | int | yes | Matched processes with `cwd` inside this worktree, counted for the innermost checkout only; `0` when `--processes` was not requested |
@@ -133,8 +133,8 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | :--- | :--- | :--- |
 | top level | `base` | Present with `--base`: `{label?, present_in_stores, absent_in_stores}`. `label` is omitted under `--redact` |
 | `stores[]` | `branches[]` | One per local branch in `br-NN` order: `{branch_id, label?, worktree_id?, has_upstream, outside_cached_count, tip_committed_unix, vs_base?}` |
-| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}`. On a `stale` entry, as recorded by the registration; omitted when that branch or commit no longer exists |
-| `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given. A `stale` entry has no `vs_base`; its `tip_committed_unix` is omitted, never `null`, when the recorded commit or branch no longer exists |
+| `worktrees[]` | `head` | `{kind: branch\|detached\|unborn, branch_id?}`. On a `stale` entry, as recorded by the registration. `unborn` when the recorded branch has no commits, including a branch since deleted; omitted when a detached commit no longer exists |
+| `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given. A `stale` entry has no `vs_base`; its `tip_committed_unix` is omitted when the recorded commit or branch no longer exists, and `null` with a `tip_timestamp_check` finding when the check failed |
 | `findings[]` | `branch` | `{branch_id, label?, worktree_id?}` on branch-scoped findings. Join to `store.branches[]` by `branch_id` |
 | `findings[]` | `dirty_breakdown` | `{total, tracked, staged, unstaged, staged_and_unstaged, conflicts, untracked, untracked_dirs}`; `total == count` |
 | `findings[]` | `failure_context` | Stable snake_case reason on every `git_command_failed`, such as `stash_check`, `fetch_refspec_check`, `base_comparison` or `tip_timestamp_check` |

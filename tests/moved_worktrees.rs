@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -241,12 +242,128 @@ fn recorded_values_that_no_longer_exist_are_omitted_without_a_new_failure() {
     for path in [&branch, &commit] {
         let wt = entry(&report, path);
         let json = json_entry(&report, &wt.worktree_id);
-        assert!(json.get("head").is_none(), "{json}");
         assert!(json.get("tip_committed_unix").is_none(), "{json}");
         assert_eq!(json["findings"].as_array().unwrap().len(), 1);
     }
-    let id = &entry(&report, &live).worktree_id;
-    assert!(json_entry(&report, id)["tip_committed_unix"].is_i64());
+    let json = |path| json_entry(&report, &entry(&report, path).worktree_id);
+    // Git records a branch without commits as unborn, whether or not it ever had one.
+    assert_eq!(json(&branch)["head"]["kind"], "unborn");
+    assert!(json(&commit).get("head").is_none());
+    assert!(json(&live)["tip_committed_unix"].is_i64());
+}
+
+#[test]
+fn failed_check_of_a_recorded_commit_is_reported_not_read_as_deleted() {
+    let fx = Fixture::new();
+    let gone = fx.add_worktree("gone", true);
+    fs::write(gone.join("work.txt"), "work\n").unwrap();
+    git(&gone, &["add", "work.txt"]);
+    git(&gone, &["commit", "-m", "only here"]);
+    let oid = git(&gone, &["rev-parse", "HEAD"]);
+    fs::remove_dir_all(&gone).unwrap();
+
+    // Both the existence check and the timestamp read must report their failures.
+    for failing in ["rev-parse", "log"] {
+        let wrapper = fx.root.join(format!("git-failing-{failing}"));
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *{failing}*{oid}*) exit 128;; esac\nexec git \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = fx.scan_with(AuditOptions {
+            git_bin: Some(wrapper),
+            ..AuditOptions::default()
+        });
+        assert_eq!(report.exit_code, 2, "{failing}");
+        let json = json_entry(&report, &entry(&report, &gone).worktree_id);
+        assert_eq!(json["head"]["kind"], "detached");
+        assert!(json["tip_committed_unix"].is_null(), "{json}");
+        assert!(json.as_object().unwrap().contains_key("tip_committed_unix"));
+        assert_eq!(json["findings"][0]["code"], "stale_worktree_registration");
+        assert_eq!(
+            json["findings"][1]["failure_context"],
+            "tip_timestamp_check"
+        );
+    }
+}
+
+#[test]
+fn moved_orphan_worktree_keeps_its_unborn_head() {
+    let fx = Fixture::new();
+    let old = fx.ws.join("orphan");
+    git(
+        &fx.app,
+        &[
+            "worktree",
+            "add",
+            "--orphan",
+            "-b",
+            "orphan",
+            old.to_str().unwrap(),
+        ],
+    );
+    let new = fx.mv(&old, "workspace/orphan-moved");
+
+    let report = fx.scan();
+    let from = entry(&report, &old);
+    assert_eq!(
+        from.moved_to.as_ref(),
+        Some(&entry(&report, &new).worktree_id)
+    );
+    let from = json_entry(&report, &from.worktree_id);
+    assert_eq!(from["head"]["kind"], "unborn");
+    assert!(from.get("tip_committed_unix").is_none());
+}
+
+#[test]
+fn folder_moved_onto_another_registered_path_is_linked_and_read_as_itself() {
+    let fx = Fixture::new();
+    let a = fx.add_worktree("a", false);
+    let b = fx.add_worktree("b", false);
+    fs::remove_dir_all(&b).unwrap();
+    fs::rename(&a, &b).unwrap();
+
+    let report = fx.scan();
+    let (from, to) = (entry(&report, &a), entry(&report, &b));
+    assert_eq!(from.moved_to.as_ref(), Some(&to.worktree_id));
+    let from = json_entry(&report, &from.worktree_id);
+    let to = json_entry(&report, &to.worktree_id);
+    // The folder now at `b` is the checkout of branch `a`.
+    assert_eq!(from["head"], to["head"]);
+    let branch = report.stores[0]
+        .branches
+        .iter()
+        .find(|br| br.meta.label.as_deref() == Some("a"))
+        .unwrap();
+    assert_eq!(to["head"]["branch_id"], branch.meta.branch_id.as_str());
+    assert_eq!(
+        branch.meta.worktree_id.as_deref(),
+        to["worktree_id"].as_str()
+    );
+}
+
+#[test]
+fn copy_and_folder_on_another_registered_path_are_not_linked() {
+    let fx = Fixture::new();
+    let a = fx.add_worktree("a", false);
+    let b = fx.add_worktree("b", false);
+    let c = fx.ws.join("c");
+    fs::create_dir(&c).unwrap();
+    fs::copy(a.join(".git"), c.join(".git")).unwrap();
+    fs::remove_dir_all(&b).unwrap();
+    fs::rename(&a, &b).unwrap();
+
+    let report = fx.scan();
+    assert!(entry(&report, &a).stale);
+    entry(&report, &b);
+    entry(&report, &c);
+    for wt in &report.stores[0].worktrees {
+        assert_eq!(wt.moved_to, None, "{wt:?}");
+    }
 }
 
 #[test]

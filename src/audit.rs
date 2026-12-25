@@ -1029,7 +1029,29 @@ fn inspect_unlisted_checkout(
         return Err(GitError::MalformedOutput(".git entry is not a repository"));
     }
     let git_dir = resolve("--git-dir")?;
-    let head_oid = resolve_base_commit(runner, dir, "HEAD")?;
+    let head_oid = match resolve_base_commit(runner, dir, "HEAD") {
+        Ok(oid) => oid,
+        Err(err) => {
+            if let Some(br_ref) = read_head_branch_ref(&git_dir.join("HEAD"))
+                && !git_resolves_commit(runner, dir, &br_ref)
+            {
+                return Ok(Some(UnlistedCheckout {
+                    worktree: PorcelainWorktree {
+                        path: dir.to_path_buf(),
+                        detached: false,
+                        head_unborn: false,
+                        head_oid: None,
+                        branch: Some(br_ref),
+                        head_damaged: true,
+                        branch_damaged: true,
+                        ..PorcelainWorktree::default()
+                    },
+                    is_main: is_same_dir(&git_dir, common_dir),
+                }));
+            }
+            return Err(err);
+        }
+    };
     let branch = match runner.run_bytes(dir, &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(out) => Some(parse_symbolic_ref(&out)?),
         Err(GitError::NonZero(Some(1))) => None,
@@ -1801,6 +1823,7 @@ fn inspect_active_worktree(
 fn inspect_store_stashes(
     runner: &GitRunner,
     entry_dir: &Path,
+    common_dir: &Path,
     worktrees: &[WorktreeReport],
 ) -> Result<usize, GitError> {
     // `entry_dir` may be a bare repository, or a folder whose `.git` file only points at one.
@@ -1820,25 +1843,389 @@ fn inspect_store_stashes(
         })
         .and_then(|wt| wt.canon_path.as_deref());
 
-    if let Some(dir) = stash_wt {
+    let count = if let Some(dir) = stash_wt {
         let out = runner.run_bytes(dir, &["stash", "list"])?;
-        return parse_stash_list(&out);
+        parse_stash_list(&out)?
+    } else {
+        // No checkout to run in: `git stash list` requires a worktree,
+        // so inspect `refs/stash` directly using read-only plumbing commands.
+        let ref_out = runner.run_bytes(
+            entry_dir,
+            &["for-each-ref", "--format=%(refname)", "refs/stash"],
+        )?;
+        if !parse_bare_stash_ref(&ref_out)? {
+            0
+        } else {
+            let cnt_out = runner.run_bytes(
+                entry_dir,
+                &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
+            )?;
+            parse_rev_list_count(&cnt_out)?
+        }
+    };
+
+    if count == 0 {
+        verify_no_damaged_stash_ref(runner, entry_dir, common_dir)?;
+    }
+    Ok(count)
+}
+
+/// Whether `component` is a valid single `/`-separated component of a Git branch ref name.
+fn is_valid_branch_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.starts_with('.')
+        && !component.ends_with(".lock")
+        && !component.contains("..")
+        && !component.contains("@{")
+        && !component.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+}
+
+/// Whether `short` (relative to `refs/heads/`) obeys `git-check-ref-format(1)`.
+fn is_valid_branch_name(short: &str) -> bool {
+    if short.is_empty()
+        || short.starts_with('/')
+        || short.ends_with('/')
+        || short.ends_with('.')
+        || short.contains("..")
+        || short.contains("@{")
+    {
+        return false;
+    }
+    short.split('/').all(is_valid_branch_component)
+}
+
+/// Parses a single-line Git textual symbolic ref (`ref: <target>`).
+fn parse_symref_target(bytes: &[u8]) -> Option<&str> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    let body = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    if body.contains(&b'\n') || body.contains(&b'\r') {
+        return None;
+    }
+    let rest = body.strip_prefix(b"ref:")?;
+    let trimmed = rest
+        .iter()
+        .position(|b| !b" \t".contains(b))
+        .map_or(&[][..], |start| &rest[start..]);
+    let trimmed = trimmed
+        .iter()
+        .rposition(|b| !b" \t".contains(b))
+        .map_or(&[][..], |end| &trimmed[..=end]);
+    let text = std::str::from_utf8(trimmed).ok()?;
+    if text.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(text)
+}
+
+/// Whether `bytes` is a syntactically valid textual symbolic ref (`ref: refs/...`).
+fn is_valid_symref_contents(bytes: &[u8]) -> bool {
+    parse_symref_target(bytes)
+        .and_then(|target| target.strip_prefix("refs/"))
+        .is_some_and(is_valid_branch_name)
+}
+
+/// Reads a `HEAD` file (or `core.preferSymlinkRefs` symlink) on disk and returns its target
+/// `refs/heads/<name>` branch ref if it is a valid branch symbolic ref.
+fn read_head_branch_ref(head_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(head_path).ok()?;
+    if meta.is_symlink() {
+        let target = fs::read_link(head_path).ok()?;
+        let s = target.to_str()?;
+        return s
+            .strip_prefix("refs/heads/")
+            .filter(|short| is_valid_branch_name(short))
+            .map(|_| s.to_owned());
+    }
+    let bytes = read_pointer_file(head_path).ok()??;
+    let target = parse_symref_target(&bytes)?;
+    target
+        .strip_prefix("refs/heads/")
+        .filter(|short| is_valid_branch_name(short))
+        .map(|_| target.to_owned())
+}
+
+/// Identifies a file on disk without following symlinks, for case/Unicode-insensitive matching.
+fn file_id(path: &Path) -> Option<FolderId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(path).ok()
+    }
+}
+
+fn same_disk_file(a: &Path, b: &Path) -> bool {
+    file_id(a).zip(file_id(b)).is_some_and(|(x, y)| x == y)
+}
+
+/// Whether Git currently resolves `rev` to a valid commit object.
+fn git_resolves_commit(runner: &GitRunner, dir: &Path, rev: &str) -> bool {
+    let spec = format!("{rev}^{{commit}}");
+    runner
+        .run_output(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        )
+        .ok()
+        .is_some_and(|out| out.status.success() && parse_commit_oid(&out.stdout).is_ok())
+}
+
+/// Whether Git currently recognizes `rev` as a valid symbolic ref (including a dangling one).
+fn git_is_symbolic_ref(runner: &GitRunner, dir: &Path, rev: &str) -> bool {
+    runner
+        .run_output(dir, &["symbolic-ref", "--quiet", rev])
+        .ok()
+        .is_some_and(|out| out.status.success() && parse_symbolic_ref(&out.stdout).is_ok())
+}
+
+/// Confirms that `<common_dir>/refs/stash` is not a damaged or unreadable file hidden behind
+/// a zero-stash result from `git stash list` or `git for-each-ref refs/stash`.
+fn verify_no_damaged_stash_ref(
+    runner: &GitRunner,
+    entry_dir: &Path,
+    common_dir: &Path,
+) -> Result<(), GitError> {
+    let stash_path = common_dir.join("refs").join("stash");
+    let meta = match fs::symlink_metadata(&stash_path) {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(());
+        }
+        Err(_) => return Err(GitError::MalformedOutput("unreadable refs/stash")),
+    };
+    if meta.is_symlink() {
+        return Ok(());
+    }
+    match read_pointer_file(&stash_path) {
+        Ok(None) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            if !git_resolves_commit(runner, entry_dir, "refs/stash")
+                && fs::symlink_metadata(&stash_path).is_ok()
+            {
+                Err(GitError::MalformedOutput("unreadable refs/stash"))
+            } else {
+                Ok(())
+            }
+        }
+        Err(_) => {
+            // Non-regular file (FIFO, socket, device, directory) or >1 MiB: never pass to Git.
+            if fs::symlink_metadata(&stash_path).is_ok() {
+                Err(GitError::MalformedOutput("damaged refs/stash"))
+            } else {
+                Ok(())
+            }
+        }
+        Ok(Some(bytes)) => {
+            if is_valid_symref_contents(&bytes) {
+                return Ok(());
+            }
+            if bytes.starts_with(b"ref:") && git_is_symbolic_ref(runner, entry_dir, "refs/stash") {
+                return Ok(());
+            }
+            if git_resolves_commit(runner, entry_dir, "refs/stash") {
+                return Ok(());
+            }
+            if fs::symlink_metadata(&stash_path).is_ok() {
+                Err(GitError::MalformedOutput("damaged refs/stash"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiskBranchScan {
+    /// Confirmed damaged or unreadable loose branch refs (`refs/heads/<name>`), sorted.
+    damaged_refs: Vec<String>,
+    /// Unreadable directories (`refs/heads` or subdirectories below it), sorted.
+    unreadable_dirs: Vec<PathBuf>,
+}
+
+fn walk_heads_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    listed_refs: &BTreeSet<String>,
+    candidates: &mut Vec<(PathBuf, String)>,
+    unreadable_dirs: &mut Vec<PathBuf>,
+) {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return,
+        Err(_) => {
+            unreadable_dirs.push(dir.to_path_buf());
+            return;
+        }
+    };
+
+    let mut entries = Vec::new();
+    for entry_res in rd {
+        match entry_res {
+            Ok(entry) => entries.push((entry.file_name(), entry)),
+            Err(_) => {
+                unreadable_dirs.push(dir.to_path_buf());
+                return;
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, entry) in entries {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_valid_branch_component(name_str) {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                if is_valid_branch_name(&rel) {
+                    candidates.push((path, format!("refs/heads/{rel}")));
+                }
+                continue;
+            }
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            walk_heads_dir(&path, &rel, listed_refs, candidates, unreadable_dirs);
+            continue;
+        }
+        if !is_valid_branch_name(&rel) {
+            continue;
+        }
+        let full_ref = format!("refs/heads/{rel}");
+        if listed_refs.contains(&full_ref) {
+            continue;
+        }
+        candidates.push((path, full_ref));
+    }
+}
+
+/// Finds loose branch files under `<common_dir>/refs/heads` that Git omitted (damaged,
+/// empty, garbled, unreadable, or special files) and unreadable folders under `refs/heads`.
+///
+/// Ordinary healthy repositories hit the fast path (`listed_refs.contains`) and start zero
+/// additional Git processes. Reftable repositories (where `refs/heads` is a plain file),
+/// packed branches, empty folders, symbolic refs, invalid filenames, case/Unicode variants,
+/// and concurrent creates/deletes never trigger false alarms.
+fn scan_branch_files_on_disk(
+    runner: &GitRunner,
+    entry_dir: &Path,
+    common_dir: &Path,
+    listed_refs: &BTreeSet<String>,
+) -> DiskBranchScan {
+    let mut scan = DiskBranchScan::default();
+    let heads_dir = common_dir.join("refs").join("heads");
+    match fs::metadata(&heads_dir) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return scan;
+        }
+        Err(_) => {
+            scan.unreadable_dirs.push(heads_dir);
+            return scan;
+        }
+        Ok(meta) if meta.is_file() => {
+            // Reftable repositories keep a plain marker file at `refs/heads`.
+            return scan;
+        }
+        Ok(meta) if !meta.is_dir() => {
+            scan.unreadable_dirs.push(heads_dir);
+            return scan;
+        }
+        Ok(_) => {}
     }
 
-    // No checkout to run in: `git stash list` requires a worktree,
-    // so inspect `refs/stash` directly using read-only plumbing commands.
-    let ref_out = runner.run_bytes(
-        entry_dir,
-        &["for-each-ref", "--format=%(refname)", "refs/stash"],
-    )?;
-    if !parse_bare_stash_ref(&ref_out)? {
-        return Ok(0);
+    let mut candidates = Vec::new();
+    walk_heads_dir(
+        &heads_dir,
+        "",
+        listed_refs,
+        &mut candidates,
+        &mut scan.unreadable_dirs,
+    );
+
+    for (disk_path, full_ref) in candidates {
+        match read_pointer_file(&disk_path) {
+            Ok(None) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                if !git_resolves_commit(runner, entry_dir, &full_ref)
+                    && fs::symlink_metadata(&disk_path).is_ok()
+                {
+                    scan.damaged_refs.push(full_ref);
+                }
+            }
+            Err(_) => {
+                // Non-regular file (FIFO, device, socket) or >1 MiB: never pass to Git.
+                if fs::symlink_metadata(&disk_path).is_ok() {
+                    scan.damaged_refs.push(full_ref);
+                }
+            }
+            Ok(Some(bytes)) => {
+                if is_valid_symref_contents(&bytes) {
+                    continue;
+                }
+                if bytes.starts_with(b"ref:") && git_is_symbolic_ref(runner, entry_dir, &full_ref) {
+                    continue;
+                }
+                if git_resolves_commit(runner, entry_dir, &full_ref) {
+                    continue;
+                }
+                if fs::symlink_metadata(&disk_path).is_ok() {
+                    scan.damaged_refs.push(full_ref);
+                }
+            }
+        }
     }
-    let cnt_out = runner.run_bytes(
-        entry_dir,
-        &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
-    )?;
-    parse_rev_list_count(&cnt_out)
+
+    scan.damaged_refs.sort();
+    scan.damaged_refs.dedup();
+    scan.unreadable_dirs.sort();
+    scan.unreadable_dirs.dedup();
+    scan
+}
+
+fn is_under_unreadable_dir(common_dir: &Path, full_ref: &str, unreadable_dirs: &[PathBuf]) -> bool {
+    if unreadable_dirs.is_empty() {
+        return false;
+    }
+    let ref_path = common_dir.join(full_ref);
+    unreadable_dirs.iter().any(|dir| {
+        ref_path.starts_with(dir)
+            || ref_path
+                .ancestors()
+                .skip(1)
+                .any(|anc| is_same_dir(anc, dir))
+    })
 }
 
 /// The committer time of a missing entry's recorded commit, or `None` when the store no
@@ -1865,19 +2252,6 @@ fn worktree_record_failure(record_path: Option<&Path>, redact: bool) -> Finding 
         f = f.with_worktree_record(path.to_string_lossy().into_owned());
     }
     f
-}
-
-/// Says what kept a listed worktree's commit from being read: its record, or its branch.
-fn unread_head_failure(wt: &PorcelainWorktree, redact: bool) -> Finding {
-    if wt.branch_damaged {
-        return Finding::simple(
-            EvidenceCode::GitCommandFailed,
-            Severity::Unknown,
-            Certainty::Unavailable,
-        )
-        .with_failure(FailureContext::BranchCommitCheck);
-    }
-    worktree_record_failure(wt.damaged_record_path.as_deref(), redact)
 }
 
 /// Whether `bytes` is a syntactically valid Git `HEAD` file: either a `ref: refs/...`
@@ -2383,7 +2757,7 @@ fn audit_store(
 
     // 2. Enumerate worktrees (needed before stash check in case `entry_dir` is a bare hub).
     let mut worktrees = Vec::new();
-    let mut wt_branch_refs: Vec<(Option<String>, bool)> = Vec::new();
+    let mut wt_branch_refs: Vec<(Option<String>, bool, bool)> = Vec::new();
     let mut active_branch_to_wt: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let mut worktree_list_failed = false;
     let mut listed_paths: Vec<PathBuf> = Vec::new();
@@ -2473,18 +2847,22 @@ fn audit_store(
                     &mut wtr,
                 );
                 worktrees.push(wtr);
-                wt_branch_refs.push((None, false));
+                wt_branch_refs.push((None, false, false));
             }
         }
         Ok(mut wts) => {
             let listed = wts.len();
-            // The main checkout has no registration.
-            for wt in wts.iter_mut().skip(1) {
-                wt.registered = Some(wt.path.clone());
-                listed_paths.push(wt.path.clone());
-                // Git could not read `HEAD` if it prints neither a branch nor `detached`. The ID
-                // is then all zeros, or a half-written one padded with zeros. An all-zero ID
-                // without a `refs/heads/` branch cannot be a real unborn branch either.
+            // The main checkout has no registration, but its `HEAD` can still point to a
+            // damaged branch (Git then emits an all-zero commit ID with no `branch` line).
+            for (idx, wt) in wts.iter_mut().enumerate() {
+                if idx > 0 {
+                    wt.registered = Some(wt.path.clone());
+                    listed_paths.push(wt.path.clone());
+                }
+                // Git could not read `HEAD` (or the branch it names) if it prints neither a
+                // branch nor `detached`. The ID is then all zeros, or a half-written one padded
+                // with zeros. An all-zero ID without a `refs/heads/` branch cannot be a real
+                // unborn branch either.
                 let on_branch = wt
                     .branch
                     .as_deref()
@@ -2496,6 +2874,13 @@ fn audit_store(
                     wt.head_oid = None;
                     wt.detached = false;
                     wt.branch = None;
+                    if idx == 0 {
+                        // Main checkout's `HEAD` is `<common_dir>/HEAD`.
+                        if let Some(br_ref) = read_head_branch_ref(&common_dir.join("HEAD")) {
+                            wt.branch = Some(br_ref);
+                            wt.branch_damaged = true;
+                        }
+                    }
                 }
             }
             match scan_worktree_records_on_disk(common_dir) {
@@ -2636,8 +3021,8 @@ fn audit_store(
                 wt.prunable = false;
                 // This entry is now the checkout; its registration is the replaced one.
                 wt.registered = None;
-                wt.head_damaged = false;
-                wt.branch_damaged = false;
+                wt.head_damaged = found.head_damaged;
+                wt.branch_damaged = found.branch_damaged;
                 wt.damaged_record_path = None;
                 wt.detached = found.detached;
                 wt.head_unborn = found.head_unborn;
@@ -2679,7 +3064,7 @@ fn audit_store(
             });
             if let Some(ref records) = disk_records {
                 for wt in &mut wts {
-                    if !wt.head_damaged {
+                    if !wt.head_damaged || wt.registered.is_none() {
                         continue;
                     }
                     let target = wt.registered.as_deref().unwrap_or(&wt.path);
@@ -2699,9 +3084,12 @@ fn audit_store(
                     }) {
                         matched_disk_records[r] = true;
                         wt.damaged_record_path = Some(records[r].dir.join("HEAD"));
-                    } else {
+                    } else if let Some(rec) = records.iter().find(|rec| listed_here(rec)) {
                         // The record is intact, so it is the branch it names that is not.
-                        wt.branch_damaged = records.iter().any(listed_here);
+                        wt.branch_damaged = true;
+                        if wt.branch.is_none() {
+                            wt.branch = read_head_branch_ref(&rec.dir.join("HEAD"));
+                        }
                     }
                 }
             }
@@ -2818,7 +3206,7 @@ fn audit_store(
                 if wt.bare {
                     wtr.inspection = WorktreeInspection::SkippedBare;
                     worktrees.push(wtr);
-                    wt_branch_refs.push((None, false));
+                    wt_branch_refs.push((None, false, false));
                     continue;
                 }
                 if wt.replaced.is_some() || wt.prunable || !wt_canon.exists() {
@@ -2832,8 +3220,12 @@ fn audit_store(
                     ));
                     // Report what the registration still records, so the entry can be matched.
                     // A commit that is gone is left out; a check that fails is reported.
-                    if wt.head_damaged {
-                        wtr.findings.push(unread_head_failure(&wt, opts.redact));
+                    // Branch damage is attached once in step 4 on the branch entry itself.
+                    if wt.head_damaged && !wt.branch_damaged {
+                        wtr.findings.push(worktree_record_failure(
+                            wt.damaged_record_path.as_deref(),
+                            opts.redact,
+                        ));
                     } else if wt.head_unborn {
                         wtr.head = WorktreeHead::Unborn;
                     } else if let Some(oid) = wt.head_oid.as_deref() {
@@ -2864,7 +3256,7 @@ fn audit_store(
                         }
                     }
                     worktrees.push(wtr);
-                    wt_branch_refs.push((wt.branch, wt.head_unborn));
+                    wt_branch_refs.push((wt.branch, wt.head_unborn, wt.branch_damaged));
                     continue;
                 }
 
@@ -2905,11 +3297,14 @@ fn audit_store(
                     rebuildable,
                     &mut wtr,
                 );
-                if wt.head_damaged {
-                    wtr.findings.push(unread_head_failure(&wt, opts.redact));
+                if wt.head_damaged && !wt.branch_damaged {
+                    wtr.findings.push(worktree_record_failure(
+                        wt.damaged_record_path.as_deref(),
+                        opts.redact,
+                    ));
                 }
                 worktrees.push(wtr);
-                wt_branch_refs.push((wt.branch, wt.head_unborn));
+                wt_branch_refs.push((wt.branch, wt.head_unborn, wt.branch_damaged));
             }
             if let Some(key) = opts.identity_key.as_ref() {
                 resolve_duplicate_worktree_keys(common_dir, &mut worktrees, &wt_key_paths, key);
@@ -2918,7 +3313,7 @@ fn audit_store(
     }
 
     // 3. Shared stashes (counted once per store; never assert 0 on failure)
-    let stashes = match inspect_store_stashes(runner, entry_dir, &worktrees) {
+    let stashes = match inspect_store_stashes(runner, entry_dir, common_dir, &worktrees) {
         Ok(0) => Some(0),
         Ok(n) => {
             findings.push(Finding::with_count(
@@ -2945,6 +3340,7 @@ fn audit_store(
     // 4. Local branch enumeration and reachability against cached remotes
     let mut branches: Vec<BranchOverview> = Vec::new();
     let mut branch_list_failed = false;
+    let mut unreadable_branch_dirs: Vec<PathBuf> = Vec::new();
     let mut branch_lookup: BTreeMap<String, (BranchMeta, OutsideCachedCount)> = BTreeMap::new();
     let branch_rows_res = runner
         .run_bytes(
@@ -2969,95 +3365,111 @@ fn audit_store(
                 .with_failure(FailureContext::BranchListCheck),
             );
         }
-        Ok(rows) if rows.is_empty() => {
-            findings.push(Finding::simple(
-                EvidenceCode::UnbornBranch,
-                Severity::Review,
-                Certainty::Confirmed,
-            ));
-        }
-        Ok(mut rows) => {
-            rows.sort_by(|a, b| a.full_ref.cmp(&b.full_ref));
-            for (br_idx, row) in rows.into_iter().enumerate() {
-                let short_name = row
-                    .full_ref
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(&row.full_ref);
-                let branch_meta = BranchMeta {
-                    branch_id: format!("br-{:02}", br_idx + 1),
-                    branch_key: opts
-                        .identity_key
-                        .as_ref()
-                        .map(|k| k.branch_key(common_dir, &row.full_ref)),
-                    label: (!opts.redact).then(|| safe_branch_label(short_name)),
-                    worktree_id: active_branch_to_wt
-                        .get(&row.full_ref)
-                        .map(|(id, _)| id.clone()),
-                };
-                if row.upstream.is_empty() {
-                    findings.push(
-                        Finding::simple(
-                            EvidenceCode::BranchMissingUpstream,
-                            Severity::Review,
-                            Certainty::Confirmed,
-                        )
-                        .with_branch(branch_meta.clone()),
-                    );
-                }
-                let outside_cached = match runner
-                    .run_bytes(
-                        entry_dir,
-                        &[
-                            "rev-list",
-                            "--count",
-                            &row.full_ref,
-                            "--not",
-                            "--remotes",
-                            "--",
-                        ],
+        Ok(rows) => {
+            let listed_refs: BTreeSet<String> =
+                rows.iter().map(|row| row.full_ref.clone()).collect();
+            let disk_scan = scan_branch_files_on_disk(runner, entry_dir, common_dir, &listed_refs);
+            unreadable_branch_dirs = disk_scan.unreadable_dirs;
+            if !unreadable_branch_dirs.is_empty() {
+                branch_list_failed = true;
+                for dir in &unreadable_branch_dirs {
+                    let mut f = Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
                     )
-                    .and_then(|bytes| parse_rev_list_count(&bytes))
-                {
-                    Err(_) => {
-                        findings.push(
-                            Finding::simple(
-                                EvidenceCode::GitCommandFailed,
-                                Severity::Unknown,
-                                Certainty::Unavailable,
-                            )
-                            .with_failure(FailureContext::BranchCommitCheck)
-                            .with_branch(branch_meta.clone()),
-                        );
-                        OutsideCachedCount::Unknown
+                    .with_failure(FailureContext::BranchListCheck);
+                    if !opts.redact {
+                        f = f.with_unreadable_branch_dir(dir.to_string_lossy().into_owned());
                     }
-                    Ok(n) if n > 0 => {
-                        findings.push(
-                            Finding::with_commits(
-                                EvidenceCode::BranchOutsideCachedRefs,
-                                Severity::Review,
-                                Certainty::UncertainMayBeSquashMergedOrStaleFetch,
-                                n,
-                            )
-                            .with_branch(branch_meta.clone()),
-                        );
-                        OutsideCachedCount::Count(n)
+                    findings.push(f);
+                }
+            }
+
+            if rows.is_empty() && disk_scan.damaged_refs.is_empty() && !branch_list_failed {
+                findings.push(Finding::simple(
+                    EvidenceCode::UnbornBranch,
+                    Severity::Review,
+                    Certainty::Confirmed,
+                ));
+            } else {
+                enum BranchEntry {
+                    Healthy(crate::git::BranchRef),
+                    Damaged(String),
+                }
+                impl BranchEntry {
+                    fn full_ref(&self) -> &str {
+                        match self {
+                            BranchEntry::Healthy(r) => &r.full_ref,
+                            BranchEntry::Damaged(r) => r,
+                        }
                     }
-                    Ok(_) => OutsideCachedCount::Count(0),
-                };
+                }
 
-                let tip_committed = row
-                    .committer_unix
-                    .map(TipTimestamp::Unix)
-                    .unwrap_or(TipTimestamp::Unknown);
+                let mut entries: Vec<BranchEntry> =
+                    rows.into_iter().map(BranchEntry::Healthy).collect();
+                for mut full_ref in disk_scan.damaged_refs {
+                    // On case- or Unicode-insensitive filesystems, align the ref spelling with
+                    // the active checkout's `HEAD` when both point to the same loose file.
+                    if !active_branch_to_wt.contains_key(&full_ref) {
+                        let disk_path = common_dir.join(&full_ref);
+                        if let Some(matched_key) = active_branch_to_wt
+                            .keys()
+                            .find(|k| same_disk_file(&common_dir.join(k), &disk_path))
+                            .cloned()
+                        {
+                            full_ref = matched_key;
+                        }
+                    }
+                    if !entries.iter().any(|e| e.full_ref() == full_ref) {
+                        entries.push(BranchEntry::Damaged(full_ref));
+                    }
+                }
+                entries.sort_by(|a, b| a.full_ref().cmp(b.full_ref()));
 
-                let vs_base = match base_status {
-                    BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
-                    BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
-                    BaseStoreStatus::Failed => BaseComparison::Failed,
-                    BaseStoreStatus::Resolved => {
-                        if let Some(ref oid) = base_oid {
-                            match compare_against_base(runner, entry_dir, oid, &row.full_ref) {
-                                Ok(ab) => BaseComparison::Compared(ab),
+                for (br_idx, entry) in entries.into_iter().enumerate() {
+                    let branch_id = format!("br-{:02}", br_idx + 1);
+                    match entry {
+                        BranchEntry::Healthy(row) => {
+                            let short_name = row
+                                .full_ref
+                                .strip_prefix("refs/heads/")
+                                .unwrap_or(&row.full_ref);
+                            let branch_meta = BranchMeta {
+                                branch_id,
+                                branch_key: opts
+                                    .identity_key
+                                    .as_ref()
+                                    .map(|k| k.branch_key(common_dir, &row.full_ref)),
+                                label: (!opts.redact).then(|| safe_branch_label(short_name)),
+                                worktree_id: active_branch_to_wt
+                                    .get(&row.full_ref)
+                                    .map(|(id, _)| id.clone()),
+                            };
+                            if row.upstream.is_empty() {
+                                findings.push(
+                                    Finding::simple(
+                                        EvidenceCode::BranchMissingUpstream,
+                                        Severity::Review,
+                                        Certainty::Confirmed,
+                                    )
+                                    .with_branch(branch_meta.clone()),
+                                );
+                            }
+                            let outside_cached = match runner
+                                .run_bytes(
+                                    entry_dir,
+                                    &[
+                                        "rev-list",
+                                        "--count",
+                                        &row.full_ref,
+                                        "--not",
+                                        "--remotes",
+                                        "--",
+                                    ],
+                                )
+                                .and_then(|bytes| parse_rev_list_count(&bytes))
+                            {
                                 Err(_) => {
                                     findings.push(
                                         Finding::simple(
@@ -3065,63 +3477,210 @@ fn audit_store(
                                             Severity::Unknown,
                                             Certainty::Unavailable,
                                         )
-                                        .with_failure(FailureContext::BaseComparison)
+                                        .with_failure(FailureContext::BranchCommitCheck)
                                         .with_branch(branch_meta.clone()),
                                     );
+                                    OutsideCachedCount::Unknown
+                                }
+                                Ok(n) if n > 0 => {
+                                    findings.push(
+                                        Finding::with_commits(
+                                            EvidenceCode::BranchOutsideCachedRefs,
+                                            Severity::Review,
+                                            Certainty::UncertainMayBeSquashMergedOrStaleFetch,
+                                            n,
+                                        )
+                                        .with_branch(branch_meta.clone()),
+                                    );
+                                    OutsideCachedCount::Count(n)
+                                }
+                                Ok(_) => OutsideCachedCount::Count(0),
+                            };
+
+                            let tip_committed = row
+                                .committer_unix
+                                .map(TipTimestamp::Unix)
+                                .unwrap_or(TipTimestamp::Unknown);
+
+                            let vs_base = match base_status {
+                                BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+                                BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+                                BaseStoreStatus::Failed => BaseComparison::Failed,
+                                BaseStoreStatus::Resolved => {
+                                    if let Some(ref oid) = base_oid {
+                                        match compare_against_base(
+                                            runner,
+                                            entry_dir,
+                                            oid,
+                                            &row.full_ref,
+                                        ) {
+                                            Ok(ab) => BaseComparison::Compared(ab),
+                                            Err(_) => {
+                                                findings.push(
+                                                    Finding::simple(
+                                                        EvidenceCode::GitCommandFailed,
+                                                        Severity::Unknown,
+                                                        Certainty::Unavailable,
+                                                    )
+                                                    .with_failure(FailureContext::BaseComparison)
+                                                    .with_branch(branch_meta.clone()),
+                                                );
+                                                BaseComparison::Failed
+                                            }
+                                        }
+                                    } else {
+                                        BaseComparison::Failed
+                                    }
+                                }
+                            };
+
+                            branch_lookup.insert(
+                                row.full_ref.clone(),
+                                (branch_meta.clone(), outside_cached),
+                            );
+                            branches.push(BranchOverview {
+                                meta: branch_meta,
+                                has_upstream: !row.upstream.is_empty(),
+                                worktree_list_unknown: worktree_list_failed,
+                                outside_cached,
+                                tip_committed,
+                                vs_base,
+                                ref_unreadable: false,
+                            });
+                        }
+                        BranchEntry::Damaged(full_ref) => {
+                            let short_name =
+                                full_ref.strip_prefix("refs/heads/").unwrap_or(&full_ref);
+                            let branch_meta = BranchMeta {
+                                branch_id,
+                                branch_key: opts
+                                    .identity_key
+                                    .as_ref()
+                                    .map(|k| k.branch_key(common_dir, &full_ref)),
+                                label: (!opts.redact).then(|| safe_branch_label(short_name)),
+                                worktree_id: active_branch_to_wt
+                                    .get(&full_ref)
+                                    .map(|(id, _)| id.clone()),
+                            };
+                            findings.push(
+                                Finding::simple(
+                                    EvidenceCode::GitCommandFailed,
+                                    Severity::Unknown,
+                                    Certainty::Unavailable,
+                                )
+                                .with_failure(FailureContext::BranchCommitCheck)
+                                .with_branch(branch_meta.clone())
+                                .with_ref_unreadable(),
+                            );
+                            let vs_base = match base_status {
+                                BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+                                BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+                                BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
                                     BaseComparison::Failed
                                 }
-                            }
-                        } else {
-                            BaseComparison::Failed
+                            };
+                            branch_lookup.insert(
+                                full_ref,
+                                (branch_meta.clone(), OutsideCachedCount::Unknown),
+                            );
+                            branches.push(BranchOverview {
+                                meta: branch_meta,
+                                has_upstream: false,
+                                worktree_list_unknown: worktree_list_failed,
+                                outside_cached: OutsideCachedCount::Unknown,
+                                tip_committed: TipTimestamp::Unknown,
+                                vs_base,
+                                ref_unreadable: true,
+                            });
                         }
                     }
-                };
-
-                branch_lookup.insert(row.full_ref.clone(), (branch_meta.clone(), outside_cached));
-                branches.push(BranchOverview {
-                    meta: branch_meta,
-                    has_upstream: !row.upstream.is_empty(),
-                    worktree_list_unknown: worktree_list_failed,
-                    outside_cached,
-                    tip_committed,
-                    vs_base,
-                });
+                }
             }
         }
     }
 
     // Populate branch HEAD metadata and outside-cached count for active non-detached worktrees.
     if !worktree_list_failed {
-        for (wtr, (wt_br_ref, head_unborn)) in worktrees.iter_mut().zip(wt_branch_refs) {
+        let lookup_branch = |br_ref: &str| {
+            branch_lookup.get(br_ref).or_else(|| {
+                let target = common_dir.join(br_ref);
+                branch_lookup
+                    .iter()
+                    .find(|(k, _)| same_disk_file(&common_dir.join(k), &target))
+                    .map(|(_, v)| v)
+            })
+        };
+        for (wtr, (wt_br_ref, head_unborn, branch_damaged)) in
+            worktrees.iter_mut().zip(wt_branch_refs)
+        {
             if wtr.bare || wtr.detached {
                 continue;
             }
+            let matched_branch = wt_br_ref.as_deref().and_then(&lookup_branch);
             if wtr.stale {
                 // Only the recorded branch name; there are no files or commits to count.
-                if wtr.tip_committed != TipTimestamp::NotApplicable
-                    && let Some((meta, _)) = wt_br_ref.and_then(|r| branch_lookup.get(&r))
-                {
-                    wtr.head = WorktreeHead::Branch(meta.clone());
+                if let Some((meta, outside)) = matched_branch {
+                    if wtr.tip_committed != TipTimestamp::NotApplicable
+                        || branch_damaged
+                        || *outside == OutsideCachedCount::Unknown
+                    {
+                        wtr.head = WorktreeHead::Branch(meta.clone());
+                    }
+                } else if branch_damaged && !branch_list_failed {
+                    wtr.findings.push(
+                        Finding::simple(
+                            EvidenceCode::GitCommandFailed,
+                            Severity::Unknown,
+                            Certainty::Unavailable,
+                        )
+                        .with_failure(FailureContext::BranchCommitCheck),
+                    );
                 }
                 continue;
             }
-            if head_unborn {
+            if let Some((meta, outside)) = matched_branch {
+                wtr.head = WorktreeHead::Branch(meta.clone());
+                wtr.outside_cached = *outside;
+                if head_unborn && *outside == OutsideCachedCount::Unknown && opts.base_ref.is_some()
+                {
+                    wtr.vs_base = match base_status {
+                        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+                        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+                        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
+                            BaseComparison::Failed
+                        }
+                    };
+                }
+            } else if head_unborn
+                && !branch_damaged
+                && !wt_br_ref.as_deref().is_some_and(|r| {
+                    is_under_unreadable_dir(common_dir, r, &unreadable_branch_dirs)
+                })
+            {
                 wtr.head = WorktreeHead::Unborn;
                 wtr.outside_cached = OutsideCachedCount::NotApplicable;
-            } else if branch_list_failed {
-                wtr.head = WorktreeHead::Unknown;
-                wtr.outside_cached = OutsideCachedCount::Unknown;
-            } else if let Some(ref br_ref) = wt_br_ref {
-                if let Some((meta, outside)) = branch_lookup.get(br_ref) {
-                    wtr.head = WorktreeHead::Branch(meta.clone());
-                    wtr.outside_cached = *outside;
-                } else {
-                    wtr.head = WorktreeHead::Unknown;
-                    wtr.outside_cached = OutsideCachedCount::Unknown;
-                }
             } else {
                 wtr.head = WorktreeHead::Unknown;
                 wtr.outside_cached = OutsideCachedCount::Unknown;
+                if head_unborn && opts.base_ref.is_some() {
+                    wtr.vs_base = match base_status {
+                        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+                        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+                        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
+                            BaseComparison::Failed
+                        }
+                    };
+                }
+                if branch_damaged && !branch_list_failed {
+                    wtr.findings.push(
+                        Finding::simple(
+                            EvidenceCode::GitCommandFailed,
+                            Severity::Unknown,
+                            Certainty::Unavailable,
+                        )
+                        .with_failure(FailureContext::BranchCommitCheck),
+                    );
+                }
             }
         }
     }

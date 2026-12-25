@@ -1081,17 +1081,31 @@ fn unreadable_branch_of_a_missing_worktree_is_not_blamed_on_its_record() {
     let (code, json) = run_json(&fx.ws, &[]);
     assert_eq!(code, 2, "{json}");
     assert_eq!(json["collectors"]["git"], "incomplete");
-    let entry = json["stores"][0]["worktrees"]
+    let store = &json["stores"][0];
+    let feat = store["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["label"] == "feat")
+        .unwrap();
+    let entry = store["worktrees"]
         .as_array()
         .unwrap()
         .iter()
         .find(|w| w["path"].as_str() == wt.to_str())
         .unwrap();
-    assert!(entry.get("head").is_none(), "{entry}");
-    let findings = entry["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 2, "{entry}");
-    assert_eq!(findings[0]["code"], "stale_worktree_registration");
-    assert_eq!(findings[1]["failure_context"], "branch_commit_check");
+    assert_eq!(entry["head"]["kind"], "branch", "{entry}");
+    assert_eq!(entry["head"]["branch_id"], feat["branch_id"], "{entry}");
+    let wt_findings = entry["findings"].as_array().unwrap();
+    assert_eq!(wt_findings.len(), 1, "{entry}");
+    assert_eq!(wt_findings[0]["code"], "stale_worktree_registration");
+    let bcc: Vec<&Value> = all_findings(&json)
+        .into_iter()
+        .filter(|f| f["failure_context"] == "branch_commit_check")
+        .collect();
+    assert_eq!(bcc.len(), 1, "{json}");
+    assert_eq!(bcc[0]["branch"]["branch_id"], feat["branch_id"]);
+    assert_eq!(bcc[0]["branch"]["label"], "feat");
     assert!(
         all_findings(&json)
             .iter()

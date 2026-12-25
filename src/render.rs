@@ -560,6 +560,9 @@ pub fn format_finding_plain(
         EvidenceCode::MissingFetchRefspec => evidence_base_phrase(f.code).to_owned(),
         EvidenceCode::InaccessiblePath => evidence_base_phrase(f.code).to_owned(),
         EvidenceCode::GitCommandFailed => match f.failure_context {
+            Some(FailureContext::BranchCommitCheck) if f.ref_unreadable => {
+                format!("could not read branch; commits could not be checked{branch_suffix}")
+            }
             Some(ctx) => format!("{}{branch_suffix}", failure_context_base_phrase(ctx)),
             None => format!("{}{branch_suffix}", evidence_base_phrase(f.code)),
         },
@@ -1073,6 +1076,22 @@ fn format_worktree_record_phrase(
     }
 }
 
+fn format_unreadable_branch_dir_phrase(
+    dir_path: &str,
+    path_ctx: &PathDisplayContext,
+    repo_wide: bool,
+) -> String {
+    let raw = Path::new(dir_path);
+    let outside = !path_ctx.roots.iter().any(|r| raw.starts_with(r));
+    let shown = path_ctx.format_path(dir_path, outside);
+    let body = format!("could not read branch folder {shown}; branches could not be listed");
+    if repo_wide {
+        format!("repo: {body}")
+    } else {
+        body
+    }
+}
+
 /// Words a finding for both views. `rev` is what a command should list unpushed commits from.
 fn finding_fact(
     report: &Report,
@@ -1096,6 +1115,17 @@ fn finding_fact(
             let phrase = match f.worktree_record.as_deref() {
                 Some(record_path) => {
                     format_worktree_record_phrase(st, record_path, path_ctx, repo_wide)
+                }
+                None => format_finding_plain(f, redacted, false, repo_wide),
+            };
+            (phrase.clone(), phrase)
+        }
+        (_, EvidenceCode::GitCommandFailed)
+            if f.failure_context == Some(FailureContext::BranchListCheck) && !redacted =>
+        {
+            let phrase = match f.unreadable_branch_dir.as_deref() {
+                Some(dir_path) => {
+                    format_unreadable_branch_dir_phrase(dir_path, path_ctx, repo_wide)
                 }
                 None => format_finding_plain(f, redacted, false, repo_wide),
             };
@@ -2205,7 +2235,7 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
             "last commit {}",
             format_relative_age(ts, report.scan_now_unix)
         )),
-        Some(TipTimestamp::Unknown) if row.branch.is_some() => {
+        Some(TipTimestamp::Unknown) if row.branch.is_some_and(|b| !b.ref_unreadable) => {
             parts.push("last commit date unknown".to_owned());
         }
         _ => {}
@@ -2762,6 +2792,7 @@ mod tests {
             outside_cached,
             tip_committed: TipTimestamp::Unknown,
             vs_base: BaseComparison::NotRequested,
+            ref_unreadable: false,
         };
         let store = |outside_cached, findings| StoreReport {
             store_id: "store-01".to_owned(),

@@ -292,6 +292,8 @@ pub struct BranchOverview {
     pub outside_cached: OutsideCachedCount,
     pub tip_committed: TipTimestamp,
     pub vs_base: BaseComparison,
+    /// True when the branch ref file itself could not be read. Never serialised.
+    pub ref_unreadable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +309,10 @@ pub struct Finding {
     pub failure_context: Option<FailureContext>,
     pub worktree_record: Option<String>,
     pub local_config_names: Vec<String>,
+    /// True on `BranchCommitCheck` when the branch ref itself could not be read. Never serialised.
+    pub ref_unreadable: bool,
+    /// Unredacted path of an unreadable branch directory on `BranchListCheck`. Never serialised.
+    pub unreadable_branch_dir: Option<String>,
 }
 
 impl Finding {
@@ -323,6 +329,8 @@ impl Finding {
             failure_context: None,
             worktree_record: None,
             local_config_names: Vec::new(),
+            ref_unreadable: false,
+            unreadable_branch_dir: None,
         }
     }
 
@@ -344,6 +352,8 @@ impl Finding {
             failure_context: None,
             worktree_record: None,
             local_config_names: Vec::new(),
+            ref_unreadable: false,
+            unreadable_branch_dir: None,
         }
     }
 
@@ -365,6 +375,8 @@ impl Finding {
             failure_context: None,
             worktree_record: None,
             local_config_names: Vec::new(),
+            ref_unreadable: false,
+            unreadable_branch_dir: None,
         }
     }
 
@@ -390,6 +402,16 @@ impl Finding {
 
     pub fn with_local_config_names(mut self, names: Vec<String>) -> Self {
         self.local_config_names = names;
+        self
+    }
+
+    pub fn with_ref_unreadable(mut self) -> Self {
+        self.ref_unreadable = true;
+        self
+    }
+
+    pub fn with_unreadable_branch_dir(mut self, path: String) -> Self {
+        self.unreadable_branch_dir = Some(path);
         self
     }
 }

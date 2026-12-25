@@ -2,7 +2,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -114,8 +113,7 @@ impl Fixture {
             "#!/bin/sh\nset -eu\n{fault_clause}{version_clause}exec \"{}\" \"$@\"\n",
             real_git.display()
         );
-        fs::write(&wrapper, script).unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_script(&wrapper, script);
         common::warm_up(&wrapper);
         // `warm_up` invokes `--version` itself, so reset the counter before scanning.
         let _ = fs::remove_file(&log_file);
@@ -563,8 +561,7 @@ fn cli_exits_2_and_prints_old_git_message_once_across_repos() {
         "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *\" worktree list \"*) exit 129 ;;\n  *\" --version \"*) echo 'git version 2.34.1'; exit 0 ;;\nesac\nexec \"{}\" \"$@\"\n",
         real_git.display()
     );
-    fs::write(&fake_git, script).unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&fake_git, script);
     common::warm_up(&fake_git);
 
     let orig_path = std::env::var_os("PATH").unwrap_or_default();

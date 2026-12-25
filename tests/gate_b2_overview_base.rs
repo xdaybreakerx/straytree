@@ -3,7 +3,6 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -202,8 +201,7 @@ exec "{real_git}" "$@"
 "#,
         real_git = real_git.display(),
     );
-    fs::write(&shim_path, script).unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&shim_path, script);
     common::warm_up(&shim_path);
     shim_path
 }
@@ -220,8 +218,7 @@ exec "{real_git}" "$@"
         log = log_file.display(),
         real_git = real_git.display(),
     );
-    fs::write(&shim_path, script).unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&shim_path, script);
     shim_path
 }
 

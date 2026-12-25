@@ -749,12 +749,10 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
     let block_all_bin = fx.root.join("mock-lsof-all-blocked");
     fs::create_dir_all(&block_all_bin).unwrap();
     let mock_all = block_all_bin.join("lsof");
-    fs::write(
+    common::write_script(
         &mock_all,
         "#!/bin/sh\necho 'HANDOFF_SECRET_REPO_881 permission denied' >&2\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&mock_all, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let all_json = run_cli(
         &["--json", "--redact", "--weight", "--processes", ws],
@@ -809,7 +807,7 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
     let block_ports_bin = fx.root.join("mock-lsof-ports-blocked");
     fs::create_dir_all(&block_ports_bin).unwrap();
     let mock_ports = block_ports_bin.join("lsof");
-    fs::write(
+    common::write_script(
         &mock_ports,
         format!(
             "#!/bin/sh\n\
@@ -819,9 +817,7 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
              esac\n",
             real_lsof.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&mock_ports, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let ports_json = run_cli(
         &["--json", "--redact", "--processes", ws],

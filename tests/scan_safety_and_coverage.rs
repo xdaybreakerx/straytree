@@ -6,7 +6,7 @@ mod common;
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -91,12 +91,10 @@ impl Fixture {
     /// An executable that records that it ran, then behaves like `body`.
     fn canary_program(&self, name: &str, body: &str) -> String {
         let path = self.root.join(name);
-        fs::write(
+        common::write_script(
             &path,
             format!("#!/bin/sh\ntouch '{}'\n{body}\n", self.canary().display()),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path.to_str().unwrap().to_owned()
     }
 
@@ -427,15 +425,13 @@ fn bare_repository_carried_inside_a_clone_is_never_opened() {
 fn recording_git(fx: &Fixture, before: &str) -> PathBuf {
     let shim = fx.root.join("recording-git");
     let log = fx.root.join("git.log");
-    fs::write(
+    common::write_script(
         &shim,
         format!(
             "#!/bin/sh\npwd -P >> '{}'\n{before}\nexec git \"$@\"\n",
             log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     common::warm_up(&shim);
     let _ = fs::remove_file(log);
     shim
@@ -960,12 +956,10 @@ fn cached_refs_note_is_kept_if_the_refs_cannot_be_listed() {
     assert!(!text.contains(note), "{text}");
 
     let wrapper = fx.root.join("git-without-remote-refs");
-    fs::write(
+    common::write_script(
         &wrapper,
         "#!/bin/sh\nfor a; do [ \"$a\" = refs/remotes ] && exit 1; done\nexec git \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let report = scan_with(
         &fx.ws,
         AuditOptions {

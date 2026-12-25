@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -155,12 +157,10 @@ fn bad_identity_key_files_exit_78_with_zero_writes_no_scan_and_redacted_stderr()
     fs::create_dir_all(&sentinel_bin).unwrap();
     let git_invoked = root.join("git-invoked");
     let fake_git = sentinel_bin.join("git");
-    fs::write(
+    common::write_script(
         &fake_git,
         format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let keys_dir = root.join("keys");
     let missing_key = keys_dir.join("CANARY_KEY_MISSING.key");

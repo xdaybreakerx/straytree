@@ -271,14 +271,12 @@ fn failed_check_of_a_recorded_commit_is_reported_not_read_as_deleted() {
     // Both the existence check and the timestamp read must report their failures.
     for failing in ["rev-parse", "log"] {
         let wrapper = fx.root.join(format!("git-failing-{failing}"));
-        fs::write(
+        common::write_script(
             &wrapper,
             format!(
                 "#!/bin/sh\ncase \"$*\" in *{failing}*{oid}*) exit 128;; esac\nexec git \"$@\"\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let report = fx.scan_with(AuditOptions {
             git_bin: Some(wrapper),
@@ -628,14 +626,12 @@ fn pointer_through_a_symlink_is_resolved_on_disk() {
 /// A `git` that cannot resolve the common directory of the folder named `name`.
 fn git_failing_to_resolve(fx: &Fixture, name: &str) -> PathBuf {
     let wrapper = fx.root.join("git-wrapper");
-    fs::write(
+    common::write_script(
         &wrapper,
         format!(
             "#!/bin/sh\ncase \"$PWD $*\" in */{name}\\ *--git-common-dir*) exit 128;; esac\nexec git \"$@\"\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     wrapper
 }
 

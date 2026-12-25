@@ -2307,8 +2307,9 @@ fn is_valid_branch_name(short: &str) -> bool {
     short.split('/').all(is_valid_branch_component)
 }
 
-/// Parses a single-line Git textual symbolic ref (`ref: <target>`).
-fn parse_symref_target(bytes: &[u8]) -> Option<&str> {
+/// The one line of `bytes` without its line ending, or `None` when `bytes` is empty, holds a
+/// NUL or has more than one line.
+fn single_line(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
@@ -2316,19 +2317,22 @@ fn parse_symref_target(bytes: &[u8]) -> Option<&str> {
         .strip_suffix(b"\r\n")
         .or_else(|| bytes.strip_suffix(b"\n"))
         .unwrap_or(bytes);
-    if body.contains(&b'\n') || body.contains(&b'\r') {
-        return None;
-    }
-    let rest = body.strip_prefix(b"ref:")?;
-    let trimmed = rest
-        .iter()
-        .position(|b| !b" \t".contains(b))
-        .map_or(&[][..], |start| &rest[start..]);
-    let trimmed = trimmed
-        .iter()
-        .rposition(|b| !b" \t".contains(b))
-        .map_or(&[][..], |end| &trimmed[..=end]);
-    let text = std::str::from_utf8(trimmed).ok()?;
+    (!body.contains(&b'\n') && !body.contains(&b'\r')).then_some(body)
+}
+
+/// `bytes` without leading and trailing spaces and tabs.
+fn trim_blanks(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|b| !b" \t".contains(b));
+    start.map_or(&[][..], |start| {
+        let end = bytes.iter().rposition(|b| !b" \t".contains(b));
+        &bytes[start..=end.unwrap_or(start)]
+    })
+}
+
+/// Parses a single-line Git textual symbolic ref (`ref: <target>`).
+fn parse_symref_target(bytes: &[u8]) -> Option<&str> {
+    let rest = single_line(bytes)?.strip_prefix(b"ref:")?;
+    let text = std::str::from_utf8(trim_blanks(rest)).ok()?;
     if text.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
@@ -2706,28 +2710,11 @@ fn worktree_record_failure(record_path: Option<&Path>, redact: bool) -> Finding 
 /// Whether `bytes` is a syntactically valid Git `HEAD` file: either a `ref: refs/...`
 /// symbolic ref or a non-zero 40- or 64-character hex commit OID.
 fn is_valid_head_contents(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.contains(&0) {
+    let Some(body) = single_line(bytes) else {
         return false;
-    }
-    let body = if let Some(stripped) = bytes.strip_suffix(b"\r\n") {
-        stripped
-    } else if let Some(stripped) = bytes.strip_suffix(b"\n") {
-        stripped
-    } else {
-        bytes
     };
-    if body.is_empty() || body.contains(&b'\n') || body.contains(&b'\r') {
-        return false;
-    }
     if let Some(rest) = body.strip_prefix(b"ref:") {
-        let trimmed = rest
-            .iter()
-            .position(|b| !b" \t".contains(b))
-            .map_or(&[][..], |start| &rest[start..]);
-        let trimmed = trimmed
-            .iter()
-            .rposition(|b| !b" \t".contains(b))
-            .map_or(&[][..], |end| &trimmed[..=end]);
+        let trimmed = trim_blanks(rest);
         return trimmed.starts_with(b"refs/")
             && trimmed.len() > b"refs/".len()
             && !trimmed.iter().any(|&b| b <= 0x20 || b == 0x7f);

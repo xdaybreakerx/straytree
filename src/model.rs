@@ -296,6 +296,13 @@ pub struct BranchOverview {
     pub ref_unreadable: bool,
 }
 
+/// Why a `BranchListCheck` finding was raised for `<common_dir>/packed-refs`. Never serialised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackedRefsIssue {
+    Empty { path: Option<String> },
+    DanglingSymlink { path: Option<String> },
+}
+
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub code: EvidenceCode,
@@ -313,6 +320,8 @@ pub struct Finding {
     pub ref_unreadable: bool,
     /// Unredacted path of an unreadable branch directory on `BranchListCheck`. Never serialised.
     pub unreadable_branch_dir: Option<String>,
+    /// Details for an empty or dangling-symlink `packed-refs` on `BranchListCheck`. Never serialised.
+    pub packed_refs_issue: Option<PackedRefsIssue>,
 }
 
 impl Finding {
@@ -331,6 +340,7 @@ impl Finding {
             local_config_names: Vec::new(),
             ref_unreadable: false,
             unreadable_branch_dir: None,
+            packed_refs_issue: None,
         }
     }
 
@@ -354,6 +364,7 @@ impl Finding {
             local_config_names: Vec::new(),
             ref_unreadable: false,
             unreadable_branch_dir: None,
+            packed_refs_issue: None,
         }
     }
 
@@ -377,6 +388,7 @@ impl Finding {
             local_config_names: Vec::new(),
             ref_unreadable: false,
             unreadable_branch_dir: None,
+            packed_refs_issue: None,
         }
     }
 
@@ -412,6 +424,11 @@ impl Finding {
 
     pub fn with_unreadable_branch_dir(mut self, path: String) -> Self {
         self.unreadable_branch_dir = Some(path);
+        self
+    }
+
+    pub fn with_packed_refs_issue(mut self, issue: PackedRefsIssue) -> Self {
+        self.packed_refs_issue = Some(issue);
         self
     }
 }

@@ -142,7 +142,10 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | `worktrees[]` | `tip_committed_unix`, `vs_base?` | Committer timestamp of HEAD (not activity evidence). Base comparison when `--base` is given. A `stale` entry has no `vs_base`; its `tip_committed_unix` is omitted when the recorded commit or branch no longer exists, and `null` with a `tip_timestamp_check` finding when the check failed |
 | `findings[]` | `branch` | `{branch_id, label?, worktree_id?}` on branch-scoped findings. Join to `store.branches[]` by `branch_id` |
 | `findings[]` | `dirty_breakdown` | `{total, tracked, staged, unstaged, staged_and_unstaged, conflicts, untracked, untracked_dirs}`; `total == count` |
-| `findings[]` | `failure_context` | Stable snake_case reason on every `git_command_failed`, such as `stash_check`, `fetch_refspec_check`, `base_comparison` or `tip_timestamp_check` |
+| `findings[]` | `failure_context` | Stable snake_case reason on every `git_command_failed`, such as `stash_check`, `fetch_refspec_check`, `base_comparison`, `tip_timestamp_check`, or `worktree_record_check` |
+| `findings[]` | `worktree_record` | Canonical path of the affected worktree record file or `worktrees` directory on `worktree_record_check`; **omitted when `redacted: true`** |
+
+- `worktree_record_check` means a linked worktree record under `<common_dir>/worktrees` (such as `HEAD` or `gitdir`) or the `worktrees` directory itself could not be read, so commits in that worktree may be missing from the report. Do not treat the scan as complete or prune the record.
 
 - `vs_base` is `{status: compared|base_not_present|failed, ahead?, behind?, contained?}`. `contained` uses cached refs only, and `false` may still mean squash-merged or a stale fetch. `base_not_present` is informational. `failed` comes with a `git_command_failed` finding and exit 2.
 - `null` (`outside_cached_count`, `tip_committed_unix`) means the value could not be established, and a matching `git_command_failed` exists. Never read `null` as zero.

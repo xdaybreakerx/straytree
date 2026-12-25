@@ -939,6 +939,12 @@ pub struct PorcelainWorktree {
     /// Never set by the parser: the path a linked registration is listed at, on the entry
     /// that stands for that registration.
     pub registered: Option<PathBuf>,
+    /// Never set by the parser: this linked registration's HEAD could not be read
+    /// (all-zero OID without a `refs/heads/` branch).
+    pub head_damaged: bool,
+    /// Never set by the parser: path of the damaged record file matched on disk, for
+    /// unredacted reporting.
+    pub damaged_record_path: Option<PathBuf>,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -991,6 +997,8 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 replaced: None,
                 shares_folder_with: None,
                 registered: None,
+                head_damaged: false,
+                damaged_record_path: None,
             });
             continue;
         }

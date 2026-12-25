@@ -210,6 +210,7 @@ pub enum FailureContext {
     DetachedCommitCheck,
     BaseComparison,
     TipTimestampCheck,
+    WorktreeRecordCheck,
 }
 
 impl FailureContext {
@@ -227,6 +228,7 @@ impl FailureContext {
             FailureContext::DetachedCommitCheck => "detached_commit_check",
             FailureContext::BaseComparison => "base_comparison",
             FailureContext::TipTimestampCheck => "tip_timestamp_check",
+            FailureContext::WorktreeRecordCheck => "worktree_record_check",
         }
     }
 }
@@ -303,6 +305,7 @@ pub struct Finding {
     pub dirty_breakdown: Option<DirtyBreakdown>,
     pub branch: Option<BranchMeta>,
     pub failure_context: Option<FailureContext>,
+    pub worktree_record: Option<String>,
     pub local_config_names: Vec<String>,
 }
 
@@ -318,6 +321,7 @@ impl Finding {
             dirty_breakdown: None,
             branch: None,
             failure_context: None,
+            worktree_record: None,
             local_config_names: Vec::new(),
         }
     }
@@ -338,6 +342,7 @@ impl Finding {
             dirty_breakdown: None,
             branch: None,
             failure_context: None,
+            worktree_record: None,
             local_config_names: Vec::new(),
         }
     }
@@ -358,6 +363,7 @@ impl Finding {
             dirty_breakdown: None,
             branch: None,
             failure_context: None,
+            worktree_record: None,
             local_config_names: Vec::new(),
         }
     }
@@ -374,6 +380,11 @@ impl Finding {
 
     pub fn with_failure(mut self, context: FailureContext) -> Self {
         self.failure_context = Some(context);
+        self
+    }
+
+    pub fn with_worktree_record(mut self, path: String) -> Self {
+        self.worktree_record = Some(path);
         self
     }
 
@@ -593,6 +604,8 @@ struct SerializedFinding<'a> {
     dirty_breakdown: Option<DirtyBreakdown>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_context: Option<FailureContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_record: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -755,6 +768,9 @@ fn serialize_finding(f: &Finding, redacted: bool) -> SerializedFinding<'_> {
             .map(|b| serialize_branch_meta(b, redacted)),
         dirty_breakdown: f.dirty_breakdown,
         failure_context: f.failure_context,
+        worktree_record: (!redacted)
+            .then_some(f.worktree_record.as_deref())
+            .flatten(),
     }
 }
 

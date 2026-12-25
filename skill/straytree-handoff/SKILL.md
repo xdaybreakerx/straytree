@@ -69,6 +69,8 @@ A `stale` entry whose path exists is a registration whose folder no longer holds
 
 A `git_command_failed` with `status_check` means the changed files are unknown, because `git status` failed or the folder could not be confirmed as that worktree. Do not run Git in that folder to fill the gap: it may answer for a checkout around it.
 
+A `git_command_failed` with `worktree_record_check` means a linked worktree record (`HEAD`, `gitdir`, or the `worktrees` directory) could not be read, so its commits may be missing from the report; hold pruning and do not treat the worktree or store as clean.
+
 ## 4. Join with orchestrator session evidence
 
 Canonicalize paths (resolve symlinks, expand `~`, normalize macOS `/private/var` vs `/var`) before matching orchestrator records to each `worktree.path` (including `outside_scan_root: true` entries).

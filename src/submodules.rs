@@ -855,27 +855,51 @@ fn unescape_git_config_str(raw: &str) -> String {
 
 fn parse_gitmodules_value(raw: &str) -> String {
     let mut out = String::new();
+    let mut pending_ws = String::new();
     let mut in_quotes = false;
     let mut chars = raw.trim_start().chars();
     while let Some(c) = chars.next() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('b') => out.push('\u{0008}'),
-                Some(other) => out.push(other),
-                None => break,
-            },
-            '#' | ';' if !in_quotes => break,
-            _ => out.push(c),
+        if in_quotes {
+            match c {
+                '"' => in_quotes = false,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\u{0008}'),
+                    Some(other) => out.push(other),
+                    None => break,
+                },
+                _ => out.push(c),
+            }
+        } else {
+            match c {
+                '"' => {
+                    out.push_str(&pending_ws);
+                    pending_ws.clear();
+                    in_quotes = true;
+                }
+                '#' | ';' => break,
+                c if c.is_whitespace() => pending_ws.push(c),
+                '\\' => {
+                    out.push_str(&pending_ws);
+                    pending_ws.clear();
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('b') => out.push('\u{0008}'),
+                        Some(other) => out.push(other),
+                        None => break,
+                    }
+                }
+                _ => {
+                    out.push_str(&pending_ws);
+                    pending_ws.clear();
+                    out.push(c);
+                }
+            }
         }
     }
-    if !in_quotes {
-        out.trim_end().to_owned()
-    } else {
-        out
-    }
+    out
 }
 
 /// Reads `submodule.<mod_name>.path` from `<parent_wt>/.gitmodules` without spawning Git
@@ -1767,5 +1791,22 @@ mod tests {
             parse_sudo_uid(Some(OsStr::new("99999999999999999999"))),
             None
         );
+    }
+
+    #[test]
+    fn parse_gitmodules_value_preserves_quoted_whitespace() {
+        use super::parse_gitmodules_value;
+
+        assert_eq!(parse_gitmodules_value(" \"libs/actual \" "), "libs/actual ");
+        assert_eq!(
+            parse_gitmodules_value(" \"libs/actual \"   # trailing comment"),
+            "libs/actual "
+        );
+        assert_eq!(
+            parse_gitmodules_value(" libs/actual   ; comment"),
+            "libs/actual"
+        );
+        assert_eq!(parse_gitmodules_value(" \" a \" b \" c \"  "), " a  b  c ");
+        assert_eq!(parse_gitmodules_value(r" libs/my\ sub  "), "libs/my sub");
     }
 }

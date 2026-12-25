@@ -1676,4 +1676,57 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
             "{sub_store}"
         );
     }
+
+    // 3. Custom `--name` submodule whose path has trailing whitespace (quoted in `.gitmodules`).
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("unset-space-app", &app);
+        let sub_seed = fx.root.join("seed-space-sub");
+        let sub_origin = fx.clone_with_origin("unset-space-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        git(
+            &app,
+            &[
+                "submodule",
+                "add",
+                "--name",
+                "custom-space",
+                sub_origin.to_str().unwrap(),
+                "libs/actual ",
+            ],
+        );
+        git(&app, &["commit", "-m", "add trailing-space submodule"]);
+        git(&app, &["push"]);
+
+        let outside = fx.root.join("outside-space");
+        git(
+            &app,
+            &["worktree", "add", "--detach", outside.to_str().unwrap()],
+        );
+        git(&outside, &["submodule", "update", "--init"]);
+
+        let out_sub = outside.join("libs/actual ");
+        fs::write(out_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+        git(&out_sub, &["config", "--unset", "core.worktree"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "must preserve quoted trailing whitespace in .gitmodules: {json}"
+        );
+        let (sub_store, sub_wt) = find_worktree(&json, "outside-space/libs/actual ")
+            .expect("live trailing-space outside submodule");
+        assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "ignored_possible_local_config"),
+            "{sub_store}"
+        );
+    }
 }

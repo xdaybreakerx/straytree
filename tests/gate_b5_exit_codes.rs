@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -458,12 +460,10 @@ fn version_prints_one_line_and_runs_no_scan() {
     fs::create_dir_all(&sentinel_bin).unwrap();
     let git_invoked = tmp.path().join("git-was-invoked");
     let fake_git = sentinel_bin.join("git");
-    fs::write(
+    common::write_script(
         &fake_git,
         format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let ws = tmp.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
     let ws_s = ws.to_str().unwrap();
@@ -503,12 +503,10 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
     fs::create_dir_all(&sentinel_bin).unwrap();
     let git_invoked = tmp.path().join("git-was-invoked");
     let fake_git = sentinel_bin.join("git");
-    fs::write(
+    common::write_script(
         &fake_git,
         format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let missing_cfg = tmp.path().join("missing.json");
     let bad_cfg = tmp.path().join("bad.json");

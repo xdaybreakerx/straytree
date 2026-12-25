@@ -177,8 +177,7 @@ exec "{real_git}" "$@"
         real_git = real_git.display(),
     );
 
-    fs::write(&shim_path, script).unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&shim_path, script);
     common::warm_up(&shim_path);
     shim_path
 }
@@ -793,8 +792,7 @@ exec "{real_git}" "$@"
         log = log_file.display(),
         real_git = real_git.display(),
     );
-    fs::write(&shim_path, script).unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&shim_path, script);
 
     // Run CLI with poisoned inherited GIT_DIR / GIT_WORK_TREE / GIT_CONFIG_PARAMETERS /
     // GIT_CONFIG_GLOBAL to verify `GitRunner` strips them before spawning `git`.
@@ -1373,12 +1371,10 @@ fn gate_a_blocked_process_inspection_returns_exit_2_and_retains_git_findings() {
     let mock_bin = root.join("mock-lsof-bin");
     fs::create_dir_all(&mock_bin).unwrap();
     let mock_lsof = mock_bin.join("lsof");
-    fs::write(
+    common::write_script(
         &mock_lsof,
         "#!/bin/sh\necho 'Operation not permitted' >&2\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&mock_lsof, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let json_out = run_cli(
         &["--json", "--processes", ws.to_str().unwrap()],

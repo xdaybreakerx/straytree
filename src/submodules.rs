@@ -26,8 +26,10 @@ const MAX_MODULES_DIRS_VISITED: usize = 4096;
 pub(crate) enum CheckoutState {
     /// Confirmed live checkout at this canonical path (folder exists and its `.git` points back).
     Live(PathBuf),
-    /// Confirmed absent (folder missing, `.git` missing, or readable `.git` points elsewhere).
-    Gone,
+    /// Confirmed absent (folder missing, `.git` missing, or readable `.git` points elsewhere),
+    /// retaining the recorded/normalized checkout path when known so submodules below it stay
+    /// in scope.
+    Gone(Option<PathBuf>),
     /// Folder or its `.git` entry could not be read due to permissions or I/O error.
     Unreadable(PathBuf),
     /// Folder and `.git` are readable, but `.git` does not lead to a valid Git directory
@@ -43,7 +45,8 @@ impl CheckoutState {
     fn path(&self) -> Option<&Path> {
         match self {
             Self::Live(p) | Self::Unreadable(p) | Self::Unconfirmed(p) => Some(p.as_path()),
-            Self::Gone | Self::Unknown => None,
+            Self::Gone(p) => p.as_deref(),
+            Self::Unknown => None,
         }
     }
 
@@ -344,7 +347,7 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
 
     match check_dir_entry(wt_path) {
         Ok(true) => {}
-        Ok(false) => return CheckoutState::Gone,
+        Ok(false) => return CheckoutState::Gone(Some(normalized())),
         Err(ref e) => return classify_io_err(e, normalized()),
     }
     let canon_wt = match fs::canonicalize(wt_path) {
@@ -352,12 +355,12 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
         Err(ref e) => return classify_io_err(e, normalized()),
     };
     if is_same_dir(&canon_wt, expected_git_dir) {
-        return CheckoutState::Gone;
+        return CheckoutState::Gone(None);
     }
 
     let dot_git = canon_wt.join(".git");
     let dot_meta = match symlink_meta_if_present(&dot_git) {
-        Ok(None) => return CheckoutState::Gone,
+        Ok(None) => return CheckoutState::Gone(Some(canon_wt)),
         Err(ref e) => return classify_io_err(e, canon_wt),
         Ok(Some(meta)) if meta.is_symlink() => match fs::metadata(&dot_git) {
             Ok(m) => m,
@@ -369,7 +372,7 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
     if dot_meta.is_dir() {
         return match fs::canonicalize(&dot_git) {
             Ok(pointed) if is_same_dir(&pointed, expected_git_dir) => CheckoutState::Live(canon_wt),
-            Ok(_) => CheckoutState::Gone,
+            Ok(_) => CheckoutState::Gone(Some(canon_wt)),
             Err(ref e) => classify_io_err(e, canon_wt),
         };
     }
@@ -378,7 +381,7 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
     }
 
     let bytes = match read_pointer_file(&dot_git) {
-        Ok(None) => return CheckoutState::Gone,
+        Ok(None) => return CheckoutState::Gone(Some(canon_wt)),
         Ok(Some(bytes)) => bytes,
         Err(ref e) => return classify_io_err(e, canon_wt),
     };
@@ -387,7 +390,7 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
     };
     match fs::canonicalize(canon_wt.join(rel_or_abs)) {
         Ok(pointed) if is_same_dir(&pointed, expected_git_dir) => CheckoutState::Live(canon_wt),
-        Ok(_) => CheckoutState::Gone,
+        Ok(_) => CheckoutState::Gone(Some(canon_wt)),
         Err(ref e) => classify_io_err(e, canon_wt),
     }
 }
@@ -405,7 +408,7 @@ fn resolve_core_worktree_checkout(
         ));
     }
     let absent = if is_submodule {
-        CheckoutState::Gone
+        CheckoutState::Gone(None)
     } else {
         CheckoutState::Unknown
     };
@@ -863,7 +866,7 @@ fn probe_candidate(
                                         parent_for_skip,
                                     ),
                                 },
-                                CheckoutState::Gone | CheckoutState::Unknown => {
+                                CheckoutState::Gone(_) | CheckoutState::Unknown => {
                                     ModuleCandidateState::Gone
                                 }
                                 CheckoutState::Unreadable(wt) => ModuleCandidateState::Unreadable {
@@ -906,7 +909,7 @@ fn probe_candidate(
         }
         ModuleDecision::AuditWithoutCheckout => ProbeOutcome::AddStore {
             common_dir: sub_common,
-            main_state: CheckoutState::Gone,
+            main_state: checkout_state,
             next_owner: cand.owner_checkout.clone(),
             next_outside: cand.outside_checkout.clone(),
         },
@@ -952,20 +955,36 @@ fn main_modules_context(
 ) -> (Option<PathBuf>, Option<PathBuf>) {
     match main_state {
         CheckoutState::Live(p) => (Some(p.clone()), outside_only(Some(p), canon_roots)),
-        CheckoutState::Gone | CheckoutState::Unknown => (
+        CheckoutState::Gone(None) | CheckoutState::Unknown => (
             inherited_owner.map(Path::to_path_buf),
             inherited_outside.map(Path::to_path_buf),
         ),
+        CheckoutState::Gone(Some(p)) => {
+            if inherited_owner.is_some() || inherited_outside.is_some() {
+                (
+                    inherited_owner.map(Path::to_path_buf),
+                    inherited_outside.map(Path::to_path_buf),
+                )
+            } else {
+                (Some(p.clone()), outside_only(Some(p), canon_roots))
+            }
+        }
         CheckoutState::Unreadable(p) | CheckoutState::Unconfirmed(p) => {
             let owner = if inherited_owner.is_none_or(|io| is_within_root(p, io)) {
                 Some(p.clone())
             } else {
                 inherited_owner.map(Path::to_path_buf)
             };
-            let outside = if inherited_outside.is_some_and(|io| is_within_root(p, io)) {
+            let outside = if let Some(io) = inherited_outside {
+                if is_within_root(p, io) {
+                    outside_only(Some(p), canon_roots)
+                } else {
+                    Some(io.to_path_buf())
+                }
+            } else if inherited_owner.is_none() {
                 outside_only(Some(p), canon_roots)
             } else {
-                inherited_outside.map(Path::to_path_buf)
+                None
             };
             (owner, outside)
         }

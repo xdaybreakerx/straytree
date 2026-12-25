@@ -1341,3 +1341,244 @@ fn nested_submodule_found_when_known_outer_submodule_loses_git_file() {
         "{inner_store}"
     );
 }
+
+#[test]
+fn outside_linked_worktree_losing_git_file_still_reports_live_submodules() {
+    for mode in ["deleted", "elsewhere"] {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("app-lw", &app);
+        let sub = fx.add_submodule(&app, "sub-lw", "sub");
+        fx.add_submodule(&sub, "nest-lw", "nested");
+        git(&sub, &["push"]);
+        git(&app, &["commit", "-am", "add sub and nested"]);
+        git(&app, &["push"]);
+
+        let wt = fx.root.join("out-wt");
+        git(
+            &app,
+            &["worktree", "add", "-b", "wt-out", wt.to_str().unwrap()],
+        );
+        git(&wt, &["push", "-u", "origin", "wt-out"]);
+        git(&wt, &["submodule", "update", "--init", "--recursive"]);
+
+        let wt_sub = wt.join("sub");
+        let wt_nested = wt_sub.join("nested");
+        git(&wt_sub, &["checkout", "-b", "secret-sub"]);
+        commit_file(&wt_sub, "sub.txt", "unpushed in sub\n");
+        git(&wt_nested, &["checkout", "-b", "secret-nested"]);
+        commit_file(&wt_nested, "nested.txt", "unpushed in nested\n");
+
+        let wt_dot_git = wt.join(".git");
+        if mode == "deleted" {
+            fs::remove_file(&wt_dot_git).unwrap();
+        } else {
+            let other = fx.root.join("other-repo");
+            fx.clone_with_origin("other-lw", &other);
+            fs::write(
+                &wt_dot_git,
+                format!("gitdir: {}\n", other.join(".git").display()),
+            )
+            .unwrap();
+        }
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 1, "mode={mode}: {json}");
+        let (sub_store, sub_wt) =
+            find_worktree(&json, "out-wt/sub").unwrap_or_else(|| panic!("mode={mode}: {json}"));
+        assert_eq!(sub_wt["outside_scan_root"], true, "mode={mode}: {sub_wt}");
+        assert!(
+            sub_store["branches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["label"] == "secret-sub" && b["outside_cached_count"] == 1),
+            "mode={mode}: {sub_store}"
+        );
+        let (nest_store, nest_wt) = find_worktree(&json, "out-wt/sub/nested")
+            .unwrap_or_else(|| panic!("mode={mode}: {json}"));
+        assert_eq!(nest_wt["outside_scan_root"], true, "mode={mode}: {nest_wt}");
+        assert!(
+            nest_store["branches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["label"] == "secret-nested" && b["outside_cached_count"] == 1),
+            "mode={mode}: {nest_store}"
+        );
+    }
+}
+
+#[test]
+fn outside_separate_git_dir_and_subwt_keep_following_submodules_when_dot_git_breaks() {
+    for mode in ["deleted", "garbled", "unreadable", "elsewhere"] {
+        // Case A: --separate-git-dir main outside with core.worktree set, reached via ws/wt.
+        {
+            let fx = Fixture::new();
+            let seed = fx.root.join("seed-app");
+            let origin = fx.clone_with_origin("sep-app", &seed);
+            let sub = fx.add_submodule(&seed, "sep-sub", "sub");
+            fx.add_submodule(&sub, "sep-nest", "nested");
+            git(&sub, &["push"]);
+            git(&seed, &["commit", "-am", "add sub and nested"]);
+            git(&seed, &["push"]);
+
+            let out_git = fx.root.join("out-app.git");
+            let out_app = fx.root.join("out-app");
+            git(
+                &fx.root,
+                &[
+                    "clone",
+                    "--separate-git-dir",
+                    out_git.to_str().unwrap(),
+                    origin.to_str().unwrap(),
+                    out_app.to_str().unwrap(),
+                ],
+            );
+            git(
+                &out_app,
+                &["config", "core.worktree", out_app.to_str().unwrap()],
+            );
+            git(&out_app, &["submodule", "update", "--init", "--recursive"]);
+            let ws_wt = fx.ws.join("wt");
+            git(
+                &out_app,
+                &["worktree", "add", "-b", "ws-wt", ws_wt.to_str().unwrap()],
+            );
+            git(&ws_wt, &["push", "-u", "origin", "ws-wt"]);
+
+            let out_sub = out_app.join("sub");
+            let out_nested = out_sub.join("nested");
+            git(&out_sub, &["checkout", "-b", "secret-sep-sub"]);
+            commit_file(&out_sub, "s.txt", "unpushed\n");
+            git(&out_nested, &["checkout", "-b", "secret-sep-nest"]);
+            commit_file(&out_nested, "n.txt", "unpushed\n");
+
+            let dot_git = out_app.join(".git");
+            let _guard = match mode {
+                "deleted" => {
+                    fs::remove_file(&dot_git).unwrap();
+                    None
+                }
+                "garbled" => {
+                    fs::write(&dot_git, "not a gitdir pointer\n").unwrap();
+                    None
+                }
+                "elsewhere" => {
+                    fs::write(
+                        &dot_git,
+                        format!("gitdir: {}\n", seed.join(".git").display()),
+                    )
+                    .unwrap();
+                    None
+                }
+                "unreadable" => {
+                    let g = PermissionGuard::set(&dot_git, 0o000, 0o644);
+                    if fs::File::open(&dot_git).is_ok() {
+                        continue;
+                    }
+                    Some(g)
+                }
+                _ => unreachable!(),
+            };
+
+            let (code, json) = fx.run_json(&fx.ws, &[]);
+            assert!(
+                matches!(code, 1 | 2),
+                "sepw mode={mode}: unexpected exit {code}: {json}"
+            );
+            let (sub_store, _) = find_worktree(&json, "out-app/sub")
+                .unwrap_or_else(|| panic!("sepw mode={mode}: missing sub: {json}"));
+            assert!(
+                sub_store["branches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["label"] == "secret-sep-sub" && b["outside_cached_count"] == 1),
+                "sepw mode={mode}: {sub_store}"
+            );
+            let (nest_store, _) = find_worktree(&json, "out-app/sub/nested")
+                .unwrap_or_else(|| panic!("sepw mode={mode}: missing nested: {json}"));
+            assert!(
+                nest_store["branches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["label"] == "secret-sep-nest" && b["outside_cached_count"] == 1),
+                "sepw mode={mode}: {nest_store}"
+            );
+        }
+
+        // Case B: outside submodule reached only via its own linked worktree inside `ws`.
+        {
+            let fx = Fixture::new();
+            let out_app = fx.root.join("out-app");
+            fx.clone_with_origin("subwt-app", &out_app);
+            let out_sub = fx.add_submodule(&out_app, "subwt-sub", "sub");
+            let out_nested = fx.add_submodule(&out_sub, "subwt-nest", "nested");
+            git(&out_sub, &["push"]);
+            git(&out_app, &["commit", "-am", "add sub and nested"]);
+            git(&out_app, &["push"]);
+
+            let ws_subwt = fx.ws.join("subwt");
+            git(
+                &out_sub,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "ws-subwt",
+                    ws_subwt.to_str().unwrap(),
+                ],
+            );
+            git(&ws_subwt, &["push", "-u", "origin", "ws-subwt"]);
+
+            git(&out_nested, &["checkout", "-b", "secret-subwt-nest"]);
+            commit_file(&out_nested, "n.txt", "unpushed\n");
+
+            let dot_git = out_sub.join(".git");
+            let _guard = match mode {
+                "deleted" => {
+                    fs::remove_file(&dot_git).unwrap();
+                    None
+                }
+                "garbled" => {
+                    fs::write(&dot_git, "not a gitdir pointer\n").unwrap();
+                    None
+                }
+                "elsewhere" => {
+                    fs::write(
+                        &dot_git,
+                        format!("gitdir: {}\n", out_app.join(".git").display()),
+                    )
+                    .unwrap();
+                    None
+                }
+                "unreadable" => {
+                    let g = PermissionGuard::set(&dot_git, 0o000, 0o644);
+                    if fs::File::open(&dot_git).is_ok() {
+                        continue;
+                    }
+                    Some(g)
+                }
+                _ => unreachable!(),
+            };
+
+            let (code, json) = fx.run_json(&fx.ws, &[]);
+            assert!(
+                matches!(code, 1 | 2),
+                "subwt mode={mode}: unexpected exit {code}: {json}"
+            );
+            let (nest_store, _) = find_worktree(&json, "out-app/sub/nested")
+                .unwrap_or_else(|| panic!("subwt mode={mode}: missing nested: {json}"));
+            assert!(
+                nest_store["branches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["label"] == "secret-subwt-nest" && b["outside_cached_count"] == 1),
+                "subwt mode={mode}: {nest_store}"
+            );
+        }
+    }
+}

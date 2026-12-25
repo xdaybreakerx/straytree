@@ -2244,3 +2244,65 @@ fn unreadable_worktree_record_is_reported_once() {
         );
     }
 }
+
+#[test]
+fn clean_detached_removed_submodule_without_local_branches_exits_zero() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app-det", &app);
+    let sub = fx.add_submodule(&app, "sub-det", "sub");
+    git(&app, &["push"]);
+
+    // Detach HEAD on the pushed commit and delete the only local branch, then deinit.
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    git(&sub, &["branch", "-d", "main"]);
+    git(&app, &["submodule", "deinit", "-f", "sub"]);
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(
+        code, 0,
+        "clean detached removed submodule must exit 0: {json}"
+    );
+    let sub_store = find_store(&json, "app/.git/modules/sub").expect("removed sub store");
+    assert_eq!(sub_store["status"], "ok", "{sub_store}");
+    assert!(
+        all_store_codes(sub_store).is_empty(),
+        "must not emit unborn_branch or any other finding: {sub_store}"
+    );
+
+    let (scode, short, _) = fx.run_cli(&fx.ws, &[]);
+    assert_eq!(scode, 0, "{short}");
+    assert!(
+        !short.contains("no commits yet"),
+        "must not claim unborn branch:\n{short}"
+    );
+}
+
+#[test]
+fn unpushed_detached_removed_submodule_without_local_branches_reports_detached_not_unborn() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app-det-up", &app);
+    let sub = fx.add_submodule(&app, "sub-det-up", "sub");
+    git(&app, &["push"]);
+
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    git(&sub, &["branch", "-d", "main"]);
+    commit_file(&sub, "draft.txt", "unpushed detached commit\n");
+    git(&app, &["submodule", "deinit", "-f", "sub"]);
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let sub_store = find_store(&json, "app/.git/modules/sub").expect("removed sub store");
+    let codes = all_store_codes(sub_store);
+    assert!(
+        codes
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "must report unpushed detached commit: {sub_store}"
+    );
+    assert!(
+        !codes.iter().any(|c| c == "unborn_branch"),
+        "must not falsely report unborn_branch: {sub_store}"
+    );
+}

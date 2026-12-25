@@ -3414,7 +3414,7 @@ fn audit_store(
                         crate::submodules::CheckoutState::Live(live_wt) => {
                             first.path = live_wt.clone();
                         }
-                        crate::submodules::CheckoutState::Gone => {
+                        crate::submodules::CheckoutState::Gone(_) => {
                             first.checkout_override = Some(CheckoutOverride::NoCheckout);
                             first.path = common_dir.to_path_buf();
                         }
@@ -4053,7 +4053,17 @@ fn audit_store(
                 }
             }
 
-            if rows.is_empty() && disk_scan.damaged_refs.is_empty() && !branch_list_failed {
+            let has_detached_commit = worktrees
+                .iter()
+                .any(|w| w.detached && w.recorded_oid.is_some());
+            let has_unborn_worktree = worktrees
+                .iter()
+                .any(|w| matches!(w.head, WorktreeHead::Unborn));
+            if rows.is_empty()
+                && disk_scan.damaged_refs.is_empty()
+                && !branch_list_failed
+                && (!has_detached_commit || has_unborn_worktree)
+            {
                 findings.push(Finding::simple(
                     EvidenceCode::UnbornBranch,
                     Severity::Review,

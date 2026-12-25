@@ -1729,4 +1729,131 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
             "{sub_store}"
         );
     }
+
+    // 4. U+00A0 trailing space, line continuation, and section comment in `.gitmodules`.
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("unset-nbsp-app", &app);
+        let sub_seed = fx.root.join("seed-nbsp-sub");
+        let sub_origin = fx.clone_with_origin("unset-nbsp-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        let nbsp_path = "libs/actual\u{00a0}";
+        git(
+            &app,
+            &[
+                "submodule",
+                "add",
+                "--name",
+                "custom-nbsp",
+                sub_origin.to_str().unwrap(),
+                nbsp_path,
+            ],
+        );
+        // Rewrite `.gitmodules` with a section comment and backslash line continuation.
+        fs::write(
+            app.join(".gitmodules"),
+            format!(
+                "[submodule \"custom-nbsp\"] # [note]\n\tpath = libs/\\\nactual\u{00a0}\n\turl = {}\n",
+                sub_origin.display()
+            ),
+        )
+        .unwrap();
+        git(&app, &["add", ".gitmodules"]);
+        git(&app, &["commit", "-m", "add nbsp submodule"]);
+        git(&app, &["push"]);
+
+        let outside = fx.root.join("outside-nbsp");
+        git(
+            &app,
+            &["worktree", "add", "--detach", outside.to_str().unwrap()],
+        );
+        git(&outside, &["submodule", "update", "--init"]);
+
+        let out_sub = outside.join(nbsp_path);
+        fs::write(out_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+        git(&out_sub, &["config", "--unset", "core.worktree"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "must resolve U+00A0 + line continuation + comment via git config: {json}"
+        );
+        let (sub_store, _) = find_worktree(&json, &format!("outside-nbsp/{nbsp_path}"))
+            .expect("live nbsp outside submodule");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "ignored_possible_local_config"),
+            "{sub_store}"
+        );
+    }
+
+    // 5. Stale `core.worktree` (pointing to a nonexistent or empty dir while checkout `.git`
+    //    still points back) must exit 2 (unconfirmed) and never claim "submodule without a checkout".
+    for stale_kind in ["nonexistent", "empty"] {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("stale-cw-app", &app);
+        let sub_seed = fx.root.join("seed-stale-cw");
+        let sub_origin = fx.clone_with_origin("stale-cw-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        git(
+            &app,
+            &[
+                "submodule",
+                "add",
+                "--name",
+                "custom-stale",
+                sub_origin.to_str().unwrap(),
+                "libs/actual",
+            ],
+        );
+        git(&app, &["commit", "-m", "add custom submodule"]);
+        git(&app, &["push"]);
+
+        let outside = fx.root.join("outside-stale");
+        git(
+            &app,
+            &["worktree", "add", "--detach", outside.to_str().unwrap()],
+        );
+        git(&outside, &["submodule", "update", "--init"]);
+
+        let out_sub = outside.join("libs/actual");
+        fs::write(out_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+        let bad_target = fx.root.join(format!("bad-target-{stale_kind}"));
+        if stale_kind == "empty" {
+            fs::create_dir_all(&bad_target).unwrap();
+        }
+        git(
+            &out_sub,
+            &["config", "core.worktree", bad_target.to_str().unwrap()],
+        );
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 2, "stale_kind={stale_kind} must exit 2: {json}");
+        let (sub_store, _) = find_worktree(&json, "worktrees/outside-stale/modules/custom-stale")
+            .unwrap_or_else(|| panic!("stale_kind={stale_kind}: missing store: {json}"));
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "git_command_failed"),
+            "stale_kind={stale_kind} must report status_check failure: {sub_store}"
+        );
+
+        let (vcode, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert_eq!(vcode, 2, "stale_kind={stale_kind}: {verbose}");
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "stale_kind={stale_kind} must not claim no checkout:\n{verbose}"
+        );
+    }
 }

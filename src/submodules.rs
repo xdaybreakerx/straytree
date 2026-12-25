@@ -834,142 +834,73 @@ impl RawWalkBudget {
 
 const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
 
-fn unescape_git_config_str(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('b') => out.push('\u{0008}'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn parse_gitmodules_value(raw: &str) -> String {
-    let mut out = String::new();
-    let mut pending_ws = String::new();
-    let mut in_quotes = false;
-    let mut chars = raw.trim_start().chars();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            match c {
-                '"' => in_quotes = false,
-                '\\' => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('b') => out.push('\u{0008}'),
-                    Some(other) => out.push(other),
-                    None => break,
-                },
-                _ => out.push(c),
-            }
-        } else {
-            match c {
-                '"' => {
-                    out.push_str(&pending_ws);
-                    pending_ws.clear();
-                    in_quotes = true;
-                }
-                '#' | ';' => break,
-                c if c.is_whitespace() => pending_ws.push(c),
-                '\\' => {
-                    out.push_str(&pending_ws);
-                    pending_ws.clear();
-                    match chars.next() {
-                        Some('n') => out.push('\n'),
-                        Some('t') => out.push('\t'),
-                        Some('b') => out.push('\u{0008}'),
-                        Some(other) => out.push(other),
-                        None => break,
-                    }
-                }
-                _ => {
-                    out.push_str(&pending_ws);
-                    pending_ws.clear();
-                    out.push(c);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Reads `submodule.<mod_name>.path` from `<parent_wt>/.gitmodules` without spawning Git
-/// or following symlinks, rejecting absolute paths and `..` components.
-fn gitmodules_submodule_path(parent_wt: &Path, mod_name: &str) -> Option<PathBuf> {
+/// Reads `submodule.<mod_name>.path` from `<parent_wt>/.gitmodules` using Git's own config
+/// parser with `--no-includes` (never following symlinks for `.gitmodules` and rejecting
+/// absolute paths or `..` components).
+fn gitmodules_submodule_path(
+    runner: &GitRunner,
+    parent_wt: &Path,
+    sub_common: &Path,
+    mod_name: &str,
+) -> Option<PathBuf> {
     let gm = parent_wt.join(".gitmodules");
     let meta = fs::symlink_metadata(&gm).ok()?;
     if !meta.is_file() || meta.len() > MAX_GITMODULES_BYTES {
         return None;
     }
-    let bytes = fs::read(&gm).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-
-    let mut in_section = false;
-    let mut found: Option<PathBuf> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if trimmed.starts_with('[')
-            && let Some(end) = trimmed.rfind(']')
-        {
-            let header = trimmed[1..end].trim();
-            in_section = if header
-                .get(..9)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("submodule"))
-                && let Some(rest) = header.get(9..)
-                && rest.starts_with(char::is_whitespace)
-            {
-                let sub = rest.trim();
-                sub.strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .is_some_and(|quoted| unescape_git_config_str(quoted) == mod_name)
-            } else {
-                false
-            };
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=')
-            && key.trim().eq_ignore_ascii_case("path")
-        {
-            let parsed = parse_gitmodules_value(val);
-            if parsed.is_empty() {
-                continue;
-            }
-            let p = PathBuf::from(&parsed);
-            if !p.is_absolute()
-                && p.components().all(|c| {
-                    !matches!(
-                        c,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
-                found = Some(p);
-            }
-        }
+    let key = format!("submodule.{mod_name}.path");
+    let out = if let Some(gm_str) = gm.to_str() {
+        runner.run_bytes(
+            sub_common,
+            &[
+                "config",
+                "--no-includes",
+                "-z",
+                "--file",
+                gm_str,
+                "--get",
+                &key,
+            ],
+        )
+    } else {
+        runner.run_bytes(
+            parent_wt,
+            &[
+                "config",
+                "--no-includes",
+                "-z",
+                "--file",
+                ".gitmodules",
+                "--get",
+                &key,
+            ],
+        )
     }
-    found
+    .ok()?;
+    let raw = parse_config_path(&out).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(p)
 }
 
-/// When `core.worktree` is unset on a submodule repository, checks `<parent_wt>/<rel_path>`
-/// (and, if different, `submodule.<rel_path>.path` from `<parent_wt>/.gitmodules`) so a live,
-/// unreadable, or unconfirmed checkout whose `.git` still points back is not misclassified as
-/// "submodule without a checkout".
+/// When `core.worktree` is unset or stale on a submodule repository, checks
+/// `<parent_wt>/<rel_path>` (and, if different, `submodule.<rel_path>.path` from
+/// `<parent_wt>/.gitmodules`) so a live, unreadable, or unconfirmed checkout whose `.git`
+/// still points back is not misclassified as "submodule without a checkout".
 fn fallback_submodule_checkout(
+    runner: &GitRunner,
     parent_wt: &Path,
     rel_path: &Path,
     sub_common: &Path,
@@ -983,7 +914,7 @@ fn fallback_submodule_checkout(
         return (Some(direct), state);
     }
     if let Some(mod_name) = rel_path.to_str()
-        && let Some(alt_rel) = gitmodules_submodule_path(parent_wt, mod_name)
+        && let Some(alt_rel) = gitmodules_submodule_path(runner, parent_wt, sub_common, mod_name)
         && alt_rel != rel_path
     {
         let alt = lexical_normalize(&parent_wt.join(&alt_rel));
@@ -1075,12 +1006,44 @@ fn probe_candidate(
                             let (recorded_wt, state) = match pair {
                                 (None, CheckoutState::Gone(None)) => match parent_for_skip {
                                     Some(parent_wt) => fallback_submodule_checkout(
+                                        runner,
                                         parent_wt,
                                         &cand.rel_path,
                                         &sub_common,
                                     ),
                                     None => (None, CheckoutState::Gone(None)),
                                 },
+                                (orig_recorded, CheckoutState::Gone(orig_path)) => {
+                                    match parent_for_skip {
+                                        Some(parent_wt) => {
+                                            let (fb_recorded, fb_state) =
+                                                fallback_submodule_checkout(
+                                                    runner,
+                                                    parent_wt,
+                                                    &cand.rel_path,
+                                                    &sub_common,
+                                                );
+                                            match fb_state {
+                                                // `core.worktree` points somewhere absent/other,
+                                                // yet the submodule's folder still holds a `.git`
+                                                // pointing back. Do not claim "without a checkout"
+                                                // or let Git run against the stale `core.worktree`:
+                                                // report unconfirmed/unreadable (exit 2).
+                                                CheckoutState::Live(wt)
+                                                | CheckoutState::Unconfirmed(wt) => {
+                                                    (fb_recorded, CheckoutState::Unconfirmed(wt))
+                                                }
+                                                CheckoutState::Unreadable(wt) => {
+                                                    (fb_recorded, CheckoutState::Unreadable(wt))
+                                                }
+                                                CheckoutState::Gone(_) | CheckoutState::Unknown => {
+                                                    (orig_recorded, CheckoutState::Gone(orig_path))
+                                                }
+                                            }
+                                        }
+                                        None => (orig_recorded, CheckoutState::Gone(orig_path)),
+                                    }
+                                }
                                 other => other,
                             };
                             let cs = match &state {
@@ -1416,15 +1379,24 @@ pub(crate) fn expand_stores_with_submodules(
                             }
                         }
                     }
-                    if matches!(entry.main, CheckoutState::Gone(None))
+                    if let CheckoutState::Gone(ref orig_path) = entry.main
                         && let Some(parent_wt) = owner_wt.as_deref().or(outside_wt.as_deref())
                     {
-                        let (_, fb) = fallback_submodule_checkout(parent_wt, &rel_path, &child);
-                        if !matches!(fb, CheckoutState::Gone(_)) {
-                            if let Some(live) = fb.live_path() {
-                                known_checkouts.insert(live.to_path_buf());
+                        let unset_core_wt = orig_path.is_none();
+                        let (_, fb) =
+                            fallback_submodule_checkout(runner, parent_wt, &rel_path, &child);
+                        match fb {
+                            CheckoutState::Live(live) if unset_core_wt => {
+                                known_checkouts.insert(live.clone());
+                                entry.main = CheckoutState::Live(live);
                             }
-                            entry.main = fb;
+                            CheckoutState::Live(wt) | CheckoutState::Unconfirmed(wt) => {
+                                entry.main = CheckoutState::Unconfirmed(wt);
+                            }
+                            CheckoutState::Unreadable(wt) => {
+                                entry.main = CheckoutState::Unreadable(wt);
+                            }
+                            CheckoutState::Gone(_) | CheckoutState::Unknown => {}
                         }
                     }
                     let ctx = inherited_ctx.entry(child.clone()).or_default();
@@ -1791,22 +1763,5 @@ mod tests {
             parse_sudo_uid(Some(OsStr::new("99999999999999999999"))),
             None
         );
-    }
-
-    #[test]
-    fn parse_gitmodules_value_preserves_quoted_whitespace() {
-        use super::parse_gitmodules_value;
-
-        assert_eq!(parse_gitmodules_value(" \"libs/actual \" "), "libs/actual ");
-        assert_eq!(
-            parse_gitmodules_value(" \"libs/actual \"   # trailing comment"),
-            "libs/actual "
-        );
-        assert_eq!(
-            parse_gitmodules_value(" libs/actual   ; comment"),
-            "libs/actual"
-        );
-        assert_eq!(parse_gitmodules_value(" \" a \" b \" c \"  "), " a  b  c ");
-        assert_eq!(parse_gitmodules_value(r" libs/my\ sub  "), "libs/my sub");
     }
 }

@@ -1422,11 +1422,8 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     // Optional Collector 3: Live processes & ports
     let processes_status = if opts.processes {
         #[cfg(target_os = "linux")]
-        let proc_res = collect_live_processes_with_proc_root(
-            opts.proc_root.as_deref(),
-            &active_wt_roots,
-            timeout,
-        );
+        let proc_res =
+            collect_live_processes_with_proc_root(opts.proc_root.as_deref(), &active_wt_roots);
         #[cfg(not(target_os = "linux"))]
         let proc_res = collect_live_processes(&active_wt_roots, timeout);
         for st in &mut stores {

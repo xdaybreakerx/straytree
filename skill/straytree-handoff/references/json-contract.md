@@ -1,6 +1,6 @@
 # Straytree JSON Contract (`schema_version: "0.3"`)
 
-0.3 is the only supported schema, and it may change before 1.0. Earlier 0.1/0.2 outputs were development versions and are not supported.
+0.3 is the only supported schema, and it may change before 1.0.
 
 Every field below was verified against the Straytree Rust release binary (`target/release/straytree`) run on synthetic temporary repositories and cross-checked against `src/model.rs`, `bench/gate_b.py`, and `bench/gate_c.py`.
 
@@ -8,7 +8,7 @@ Every field below was verified against the Straytree Rust release binary (`targe
 
 1. **Refuse unknown `schema_version`:** accept only `"0.3"`. If `schema_version` is missing or any other value, abort and report an incompatible schema rather than guessing field meanings.
 2. **Require read-only mode:** assert `mode == "read_only_local"`.
-3. **Distinguish invocation errors from `unknown` scans:** exit `64` is a usage error (unknown or invalid flag, removed flags such as `--schema` or `--overview`) and `78` is a configuration or identity key error. Both leave stdout empty and end stderr with a no-scan line. Exit `0`/`1`/`2` always comes with a JSON report. If exit `2` arrives with empty or invalid stdout (the report could not be written, or an older build used `2` for usage errors), treat the run as failed. Never treat empty output as clean.
+3. **Distinguish invocation errors from `unknown` scans:** exit `64` is a usage error (unknown or invalid flag, removed flags such as `--schema` or `--overview`) and `78` is a configuration or identity key error. Both leave stdout empty and end stderr with a no-scan line. Exit `0`/`1`/`2` always comes with a JSON report. If exit `2` arrives with empty or invalid stdout (the report could not be written), treat the run as failed. Never treat empty output as clean.
 4. **Match exit status:** require process exit code `∈ {0, 1, 2}` and `process_exit == report.exit_code`.
 5. **Check redaction mode:** verify `redacted` matches intent (`false` for local orchestrator path-joining; `true` when consuming or emitting a redacted handoff).
 6. **Validate scopes & findings:** read findings from all three scopes:

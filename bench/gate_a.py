@@ -8,8 +8,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from fixtures import RUST_BIN
-from fixtures import PLANTED_SECRETS, build_14_fixtures, snapshot_tree
+from fixtures import PLANTED_SECRETS, RUST_BIN, build_14_fixtures, snapshot_tree
 
 BRANCH = "branch_outside_cached_refs"
 NO_UP = "branch_missing_upstream"
@@ -66,13 +65,9 @@ def check_report(report):
         require(len(trees) == count, key + " worktree count")
         findings = store["findings"] + [f for t in trees for f in t["findings"]]
         actual = Counter(f["code"] for f in findings)
-        if actual[BLOCKED]:
-            status = "unknown"
-            codes = [*codes, BLOCKED]
-            blocked = True
         if key == "14" and blocked and not actual[LIVE]:
             codes = [c for c in codes if c != LIVE]
-            status = "unknown" if actual[BLOCKED] else "ok"
+            status = "ok"
         require(store["status"] == status, key + " status")
         require(actual == Counter(codes), key + " evidence codes or multiplicity")
         for f in findings:

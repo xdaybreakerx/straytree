@@ -33,7 +33,7 @@ Full field reference and compatibility rules: [references/json-contract.md](refe
 
 ### Exit codes & validation (matching `bench/gate_b.py` `handoff()`)
 
-1. **Exit `64` (usage error) or `78` (config error)** means no scan was performed: stdout is empty and stderr ends with `…; no scan was performed (exit 64|78)`. Fix the invocation and rerun; never treat it as clean. Exit `0`/`1`/`2` always comes with a report. Treat exit `2` with empty or non-JSON stdout as a broken run (older builds also used `2` for usage errors), never as clean.
+1. **Exit `64` (usage error) or `78` (config error)** means no scan was performed: stdout is empty and stderr ends with `…; no scan was performed (exit 64|78)`. Fix the invocation and rerun; never treat it as clean. Exit `0`/`1`/`2` always comes with a report. Treat exit `2` with empty or non-JSON stdout as a broken run, never as clean.
 2. Parse stdout JSON and enforce compatibility:
    - Require `schema_version == "0.3"` (refuse any other version rather than guessing) and `mode == "read_only_local"`.
    - Confirm `redacted` matches how you ran the CLI (`false` for local path-joining; `true` for redacted handoff payloads).

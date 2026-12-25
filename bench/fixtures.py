@@ -21,7 +21,7 @@ os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
 RUST_BIN = Path(__file__).resolve().parents[1] / "target" / "release" / "straytree"
 
 
-def git_setup(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def git_setup(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.update(
         {
@@ -41,7 +41,7 @@ def git_setup(cwd: Path, *args: str, check: bool = True) -> subprocess.Completed
         env=env,
         text=True,
         capture_output=True,
-        check=check,
+        check=True,
         timeout=10,
     )
 

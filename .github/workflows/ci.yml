@@ -29,7 +29,6 @@ jobs:
           components: rustfmt, clippy
 
       - name: Check and build Rust
-        working-directory: .
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
@@ -43,13 +42,13 @@ jobs:
       - name: Test on macOS
         if: runner.os == 'macOS'
         run: |
-          cargo test --locked --manifest-path ./Cargo.toml
+          cargo test --locked
           sh bench/check.sh
 
       - name: Test in an isolated Linux process namespace
         if: runner.os == 'Linux'
         run: |
-          cargo test --locked --manifest-path ./Cargo.toml --no-run --message-format=json |
+          cargo test --locked --no-run --message-format=json |
             jq -r 'select(.profile.test == true and .executable != null) | .executable' > "$RUNNER_TEMP/test-bins"
           test -s "$RUNNER_TEMP/test-bins"
           docker build -t scanner-tests - <<'EOF'

@@ -8,6 +8,7 @@ import tempfile
 
 from fixtures import git_setup, init_origin_and_clone, snapshot_tree
 from gate_b import RUST_BIN, handoff, require
+from gate_b2 import shim
 
 
 def trial(root):
@@ -30,21 +31,13 @@ def trial(root):
     (sibling / "node_modules" / "ignored").write_text("cache\n")
 
     # Intercept only the fetch mapping lookup. Other operations still use Git.
-    shim = root / "bin" / "git"
-    shim.parent.mkdir()
-    shim.write_text("""#!/bin/sh
-case " $* " in
-    *" config --get-all remote.origin.fetch "*) echo "private diagnostic" >&2; exit 128 ;;
-esac
-exec "$FIXTURE_GIT" "$@"
-""")
-    shim.chmod(0o700)
+    shim_dir = shim(root, " config --get-all remote.origin.fetch ")
 
     def run(*flags, blocked=False, expected=1):
         env = os.environ.copy()
         if blocked:
             env["FIXTURE_GIT"] = shutil.which("git")
-            env["PATH"] = str(shim.parent) + os.pathsep + env["PATH"]
+            env["PATH"] = str(shim_dir) + os.pathsep + env["PATH"]
         before = snapshot_tree(root)
         result = subprocess.run([RUST_BIN, "--color=never", *flags, workspace],
                                 capture_output=True, text=True, timeout=20, env=env)

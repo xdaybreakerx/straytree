@@ -1182,9 +1182,25 @@ enum ProbeOutcome {
     },
 }
 
+/// When a submodule's parent store has `CheckoutState::Unknown` (for example a
+/// `--separate-git-dir` repository without `core.worktree` set), checks whether an ancestor
+/// of the verified submodule checkout `wt` has a `.git` pointing back to `parent_common`.
+fn infer_live_parent_checkout(wt: &Path, parent_common: &Path) -> Option<PathBuf> {
+    let mut cur = wt.parent();
+    for _ in 0..=MAX_MODULES_DIR_DEPTH {
+        let anc = cur?;
+        if let CheckoutState::Live(live) = verify_checkout_dir(anc, parent_common, anc) {
+            return Some(live);
+        }
+        cur = anc.parent();
+    }
+    None
+}
+
 fn probe_candidate(
     runner: &GitRunner,
     cand: &ModuleCandidate,
+    parent_common: &Path,
     known: &DirSet,
     rules: &ScopeRules<'_>,
     nesting: usize,
@@ -1282,15 +1298,54 @@ fn probe_candidate(
                                 other => other,
                             };
                             let cs = match &state {
-                                CheckoutState::Live(wt) => ModuleCandidateState::Live {
-                                    followed_outside: rules
-                                        .is_followed_outside(wt, cand.outside_checkout.as_deref()),
-                                    in_skipped_folder: rules.is_skipped(
-                                        recorded_wt.as_deref(),
-                                        wt,
-                                        parent_for_skip,
-                                    ),
-                                },
+                                CheckoutState::Live(wt) => {
+                                    if cand.owner_checkout.is_none()
+                                        && cand.outside_checkout.is_none()
+                                        && !is_within_any_root(wt, rules.canon_roots)
+                                        && !is_bare_git_dir(runner, parent_common)
+                                    {
+                                        if let Some(inferred_parent) =
+                                            infer_live_parent_checkout(wt, parent_common)
+                                        {
+                                            let inferred_outside = outside_only(
+                                                Some(&inferred_parent),
+                                                rules.canon_roots,
+                                            );
+                                            ModuleCandidateState::Live {
+                                                followed_outside: rules.is_followed_outside(
+                                                    wt,
+                                                    inferred_outside.as_deref(),
+                                                ),
+                                                in_skipped_folder: rules.is_skipped(
+                                                    recorded_wt.as_deref(),
+                                                    wt,
+                                                    Some(&inferred_parent),
+                                                ),
+                                            }
+                                        } else {
+                                            // Parent checkout is unknown (e.g. `--separate-git-dir`
+                                            // without `core.worktree` and broken parent `.git`):
+                                            // audit commits/stashes from the module Git directory
+                                            // with exit 2 instead of silently dropping them.
+                                            checkout_state = CheckoutState::Unconfirmed(wt.clone());
+                                            ModuleCandidateState::Unconfirmed {
+                                                in_skipped_folder: false,
+                                            }
+                                        }
+                                    } else {
+                                        ModuleCandidateState::Live {
+                                            followed_outside: rules.is_followed_outside(
+                                                wt,
+                                                cand.outside_checkout.as_deref(),
+                                            ),
+                                            in_skipped_folder: rules.is_skipped(
+                                                recorded_wt.as_deref(),
+                                                wt,
+                                                parent_for_skip,
+                                            ),
+                                        }
+                                    }
+                                }
                                 CheckoutState::Gone(_) | CheckoutState::Unknown => {
                                     ModuleCandidateState::Gone
                                 }
@@ -1311,7 +1366,9 @@ fn probe_candidate(
                                     }
                                 }
                             };
-                            checkout_state = state;
+                            if checkout_state == CheckoutState::Unknown {
+                                checkout_state = state;
+                            }
                             cs
                         }
                     }
@@ -1765,8 +1822,8 @@ pub(crate) fn expand_stores_with_submodules(
         while !pending.is_empty() {
             let batch = std::mem::take(&mut pending);
             pending_by_dir.clear();
-            let outcomes = run_parallel(&batch, jobs, |(cand, _, nesting)| {
-                probe_candidate(runner, cand, &known, &rules, *nesting)
+            let outcomes = run_parallel(&batch, jobs, |(cand, owner, nesting)| {
+                probe_candidate(runner, cand, owner, &known, &rules, *nesting)
             });
 
             for ((cand, owner, nesting), outcome) in batch.into_iter().zip(outcomes) {

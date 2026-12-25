@@ -2213,4 +2213,65 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
             "damaged .git ({mode}) must not claim no checkout:\n{verbose}"
         );
     }
+
+    // 12. Parent cloned with `--separate-git-dir` (no `core.worktree` set on parent) and
+    //     scanned via a linked worktree must still report its initialized outside submodule's
+    //     local commit and stash (both when parent `.git` is intact and when it is missing).
+    for break_parent_git in [false, true] {
+        let fx = Fixture::new();
+        let seed_parent = fx.root.join("seed-sep-nocw-parent");
+        let parent_origin = fx.clone_with_origin("sep-nocw-parent", &seed_parent);
+        let seed_sub = fx.add_submodule(&seed_parent, "sep-nocw-sub", "sub");
+        commit_file(&seed_sub, "file.txt", "base\n");
+        git(&seed_sub, &["push"]);
+        git(&seed_parent, &["commit", "-am", "add sub with file"]);
+        git(&seed_parent, &["push"]);
+
+        let metadata = fx.root.join("metadata");
+        let app = fx.root.join("app-sep");
+        git(
+            &fx.root,
+            &[
+                "clone",
+                "--separate-git-dir",
+                metadata.to_str().unwrap(),
+                parent_origin.to_str().unwrap(),
+                app.to_str().unwrap(),
+            ],
+        );
+        git(&app, &["submodule", "update", "--init"]);
+        let wt = fx.ws.join("wt");
+        git(&app, &["worktree", "add", "--detach", wt.to_str().unwrap()]);
+
+        let app_sub = app.join("sub");
+        fs::write(app_sub.join("file.txt"), "base\ndirty\n").unwrap();
+        git(&app_sub, &["stash", "push", "-m", "review-stash"]);
+        git(&app_sub, &["commit", "--allow-empty", "-m", "local"]);
+
+        if break_parent_git {
+            fs::remove_file(app.join(".git")).unwrap();
+        }
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 2, "break_parent_git={break_parent_git}: {json}");
+        let expected_suffix = if break_parent_git {
+            "metadata/modules/sub"
+        } else {
+            "app-sep/sub"
+        };
+        let (sub_store, _) = find_worktree(&json, expected_suffix).unwrap_or_else(|| {
+            panic!("break_parent_git={break_parent_git}: missing {expected_suffix}: {json}")
+        });
+        let codes = all_store_codes(sub_store);
+        assert!(
+            codes
+                .iter()
+                .any(|c| c == "detached_tip_outside_cached_refs"),
+            "break_parent_git={break_parent_git}: missing unpushed commit: {sub_store}"
+        );
+        assert!(
+            codes.iter().any(|c| c == "shared_stash_present"),
+            "break_parent_git={break_parent_git}: missing stash: {sub_store}"
+        );
+    }
 }

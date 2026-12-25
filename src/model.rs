@@ -474,7 +474,7 @@ pub enum Replacement {
     NotACheckout,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WorktreeReport {
     pub worktree_id: String,
     pub worktree_key: Option<String>,

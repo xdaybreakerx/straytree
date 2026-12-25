@@ -162,6 +162,15 @@ fn resolve_base_commit(
     Err(GitError::NonZero(output.status.code()))
 }
 
+/// What a branch or worktree compares to when no comparison was run for it.
+fn uncompared(base_status: BaseStoreStatus) -> BaseComparison {
+    match base_status {
+        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
+        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
+        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => BaseComparison::Failed,
+    }
+}
+
 fn compare_against_base(
     runner: &GitRunner,
     dir: &Path,
@@ -2356,7 +2365,8 @@ fn verify_no_damaged_stash_ref(
         suspicious_stash_ref = true;
     }
 
-    if !suspicious_stash_ref && matches!(log_state, StashLogState::Missing) {
+    // The checks above leave a ref that is not suspicious only when the log is missing.
+    if !suspicious_stash_ref {
         return Ok(None);
     }
 
@@ -2542,16 +2552,11 @@ fn scan_branch_files_on_disk(
     }
 
     scan.damaged_refs.sort();
-    scan.damaged_refs.dedup();
     scan.unreadable_dirs.sort();
-    scan.unreadable_dirs.dedup();
     scan
 }
 
 fn is_under_unreadable_dir(common_dir: &Path, full_ref: &str, unreadable_dirs: &[PathBuf]) -> bool {
-    if unreadable_dirs.is_empty() {
-        return false;
-    }
     let ref_path = common_dir.join(full_ref);
     unreadable_dirs.iter().any(|dir| {
         ref_path.starts_with(dir)
@@ -2641,6 +2646,19 @@ struct DiskWorktreeRecord {
     gitdir: GitdirState,
 }
 
+impl DiskWorktreeRecord {
+    /// A record whose folder or files could not be read.
+    fn unreadable(dir: PathBuf, canon_dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            canon_dir,
+            dir_unreadable: true,
+            head: HeadState::Damaged,
+            gitdir: GitdirState::Damaged,
+        }
+    }
+}
+
 /// Inspects `<common_dir>/worktrees` in deterministic name order using bounded file reads.
 ///
 /// Returns `Ok(Vec::new())` when `<common_dir>/worktrees` does not exist or is not a
@@ -2669,13 +2687,7 @@ fn scan_worktree_records_on_disk(common_dir: &Path) -> io::Result<Vec<DiskWorktr
             Ok(None) => continue,
             Ok(Some(meta)) => meta,
             Err(_) => {
-                records.push(DiskWorktreeRecord {
-                    dir: entry_path,
-                    canon_dir: None,
-                    dir_unreadable: true,
-                    head: HeadState::Damaged,
-                    gitdir: GitdirState::Damaged,
-                });
+                records.push(DiskWorktreeRecord::unreadable(entry_path, None));
                 continue;
             }
         };
@@ -2688,13 +2700,7 @@ fn scan_worktree_records_on_disk(common_dir: &Path) -> io::Result<Vec<DiskWorktr
                 Ok(Some(target)) if !target.is_dir() => continue,
                 Ok(Some(_)) => {}
                 Err(_) => {
-                    records.push(DiskWorktreeRecord {
-                        dir: entry_path,
-                        canon_dir: None,
-                        dir_unreadable: true,
-                        head: HeadState::Damaged,
-                        gitdir: GitdirState::Damaged,
-                    });
+                    records.push(DiskWorktreeRecord::unreadable(entry_path, None));
                     continue;
                 }
             }
@@ -2711,13 +2717,8 @@ fn scan_worktree_records_on_disk(common_dir: &Path) -> io::Result<Vec<DiskWorktr
             continue;
         }
         if head_meta.is_err() || gitdir_meta.is_err() {
-            records.push(DiskWorktreeRecord {
-                canon_dir: fs::canonicalize(&entry_path).ok(),
-                dir: entry_path,
-                dir_unreadable: true,
-                head: HeadState::Damaged,
-                gitdir: GitdirState::Damaged,
-            });
+            let canon_dir = fs::canonicalize(&entry_path).ok();
+            records.push(DiskWorktreeRecord::unreadable(entry_path, canon_dir));
             continue;
         }
 
@@ -3123,35 +3124,11 @@ fn audit_store(
                         .map(|k| k.worktree_key(common_dir, &wt_key_path)),
                     path: (!opts.redact).then(|| wt_canon.to_string_lossy().into_owned()),
                     outside_scan_root: outside,
-                    bare: false,
-                    detached: false,
-                    stale: false,
-                    reclaimable_cache_bytes: 0,
-                    live_process_count: 0,
-                    live_processes: Vec::new(),
-                    findings: Vec::new(),
                     canon_path: Some(wt_canon.clone()),
-                    weight_incomplete: false,
-                    inspection: WorktreeInspection::Inspected,
-                    head: WorktreeHead::Unknown,
                     outside_cached: OutsideCachedCount::Unknown,
                     tip_committed: TipTimestamp::Unknown,
-                    moved_to: None,
-                    replaced: None,
-                    replaced_by: None,
-                    shares_registration_with: None,
-                    detached_commit_deduplicated: false,
-                    registered: None,
-                    linked: false,
-                    recorded_oid: None,
-                    recorded_branch: None,
-                    vs_base: match base_status {
-                        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
-                        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
-                        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
-                            BaseComparison::Failed
-                        }
-                    },
+                    vs_base: uncompared(base_status),
+                    ..WorktreeReport::default()
                 };
                 // Run weight + status without assuming HEAD state when worktree list failed.
                 inspect_active_worktree(
@@ -3552,14 +3529,7 @@ fn audit_store(
                     outside_scan_root: outside,
                     bare: wt.bare,
                     detached: wt.detached,
-                    stale: false,
-                    reclaimable_cache_bytes: 0,
-                    live_process_count: 0,
-                    live_processes: Vec::new(),
-                    findings: Vec::new(),
                     canon_path: Some(wt_canon.clone()),
-                    weight_incomplete: false,
-                    inspection: WorktreeInspection::Inspected,
                     head: if wt.bare {
                         WorktreeHead::NotApplicable
                     } else if wt.detached {
@@ -3569,13 +3539,8 @@ fn audit_store(
                     } else {
                         WorktreeHead::Unknown
                     },
-                    outside_cached: OutsideCachedCount::NotApplicable,
-                    tip_committed: TipTimestamp::NotApplicable,
-                    moved_to: None,
                     replaced: wt.replaced,
                     replaced_by,
-                    shares_registration_with: None,
-                    detached_commit_deduplicated: false,
                     registered: wt.registered.clone(),
                     linked,
                     recorded_oid: wt.head_oid.clone(),
@@ -3585,6 +3550,7 @@ fn audit_store(
                     } else {
                         BaseComparison::NotRequested
                     },
+                    ..WorktreeReport::default()
                 };
 
                 if wt.bare {
@@ -3930,24 +3896,23 @@ fn audit_store(
                 entries.sort_by(|a, b| a.full_ref().cmp(b.full_ref()));
 
                 for (br_idx, entry) in entries.into_iter().enumerate() {
-                    let branch_id = format!("br-{:02}", br_idx + 1);
+                    let branch_meta = {
+                        let full_ref = entry.full_ref();
+                        let short_name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+                        BranchMeta {
+                            branch_id: format!("br-{:02}", br_idx + 1),
+                            branch_key: opts
+                                .identity_key
+                                .as_ref()
+                                .map(|k| k.branch_key(common_dir, full_ref)),
+                            label: (!opts.redact).then(|| safe_branch_label(short_name)),
+                            worktree_id: active_branch_to_wt
+                                .get(full_ref)
+                                .map(|(id, _)| id.clone()),
+                        }
+                    };
                     match entry {
                         BranchEntry::Healthy(row) => {
-                            let short_name = row
-                                .full_ref
-                                .strip_prefix("refs/heads/")
-                                .unwrap_or(&row.full_ref);
-                            let branch_meta = BranchMeta {
-                                branch_id,
-                                branch_key: opts
-                                    .identity_key
-                                    .as_ref()
-                                    .map(|k| k.branch_key(common_dir, &row.full_ref)),
-                                label: (!opts.redact).then(|| safe_branch_label(short_name)),
-                                worktree_id: active_branch_to_wt
-                                    .get(&row.full_ref)
-                                    .map(|(id, _)| id.clone()),
-                            };
                             if row.upstream.is_empty() {
                                 findings.push(
                                     Finding::simple(
@@ -4043,31 +4008,12 @@ fn audit_store(
                             });
                         }
                         BranchEntry::Damaged(full_ref) => {
-                            let short_name =
-                                full_ref.strip_prefix("refs/heads/").unwrap_or(&full_ref);
-                            let branch_meta = BranchMeta {
-                                branch_id,
-                                branch_key: opts
-                                    .identity_key
-                                    .as_ref()
-                                    .map(|k| k.branch_key(common_dir, &full_ref)),
-                                label: (!opts.redact).then(|| safe_branch_label(short_name)),
-                                worktree_id: active_branch_to_wt
-                                    .get(&full_ref)
-                                    .map(|(id, _)| id.clone()),
-                            };
                             findings.push(
                                 Finding::git_failed(FailureContext::BranchCommitCheck)
                                     .with_branch(branch_meta.clone())
                                     .with_ref_unreadable(),
                             );
-                            let vs_base = match base_status {
-                                BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
-                                BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
-                                BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
-                                    BaseComparison::Failed
-                                }
-                            };
+                            let vs_base = uncompared(base_status);
                             branch_lookup.insert(
                                 full_ref,
                                 (branch_meta.clone(), OutsideCachedCount::Unknown),
@@ -4140,13 +4086,7 @@ fn audit_store(
                 wtr.outside_cached = *outside;
                 if head_unborn && *outside == OutsideCachedCount::Unknown && opts.base_ref.is_some()
                 {
-                    wtr.vs_base = match base_status {
-                        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
-                        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
-                        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
-                            BaseComparison::Failed
-                        }
-                    };
+                    wtr.vs_base = uncompared(base_status);
                 }
             } else if head_unborn && !hidden {
                 wtr.head = WorktreeHead::Unborn;
@@ -4155,13 +4095,7 @@ fn audit_store(
                 wtr.head = WorktreeHead::Unknown;
                 wtr.outside_cached = OutsideCachedCount::Unknown;
                 if head_unborn && opts.base_ref.is_some() {
-                    wtr.vs_base = match base_status {
-                        BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
-                        BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
-                        BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
-                            BaseComparison::Failed
-                        }
-                    };
+                    wtr.vs_base = uncompared(base_status);
                 }
                 if branch_damaged && !branch_list_failed {
                     wtr.findings
@@ -4260,20 +4194,12 @@ fn audit_store(
 }
 
 fn compute_store_status(st: &StoreReport) -> Severity {
-    let mut best = Severity::Ok;
-    for f in &st.findings {
-        if f.severity < best {
-            best = f.severity;
-        }
-    }
-    for wt in &st.worktrees {
-        for f in &wt.findings {
-            if f.severity < best {
-                best = f.severity;
-            }
-        }
-    }
-    best
+    st.findings
+        .iter()
+        .chain(st.worktrees.iter().flat_map(|wt| &wt.findings))
+        .map(|f| f.severity)
+        .min()
+        .unwrap_or(Severity::Ok)
 }
 
 #[cfg(test)]
@@ -4355,15 +4281,10 @@ mod tests {
 
         // Escape control, whitespace, BiDi overrides, and zero-width format characters.
         let unsafe_name = "feat/\x1b[31mred\r\n\t\u{202e}spoof\u{200b}\u{feff}";
-        let sanitized = safe_branch_label(unsafe_name);
-        assert!(!sanitized.contains('\x1b'));
-        assert!(!sanitized.contains('\r'));
-        assert!(!sanitized.contains('\n'));
-        assert!(!sanitized.contains('\t'));
-        assert!(!sanitized.contains('\u{202e}'));
-        assert!(!sanitized.contains('\u{200b}'));
-        assert!(!sanitized.contains('\u{feff}'));
-        assert!(sanitized.starts_with("feat/"));
+        assert_eq!(
+            safe_branch_label(unsafe_name),
+            r"feat/\u{1b}[31mred\r\n\t\u{202e}spoof\u{200b}\u{feff}"
+        );
 
         // Bound overly long labels safely on UTF-8 boundaries.
         let long = "é".repeat(150);

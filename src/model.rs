@@ -42,16 +42,6 @@ pub enum CollectorStatus {
     Incomplete,
 }
 
-impl CollectorStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CollectorStatus::NotRequested => "not_requested",
-            CollectorStatus::Completed => "completed",
-            CollectorStatus::Incomplete => "incomplete",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CollectorSummary {
     pub git: CollectorStatus,
@@ -68,16 +58,6 @@ pub enum Severity {
     Ok,
 }
 
-impl Severity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Severity::Unknown => "unknown",
-            Severity::Review => "review",
-            Severity::Ok => "ok",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Certainty {
@@ -86,20 +66,6 @@ pub enum Certainty {
     UncertainMayBeSquashMergedOrStaleFetch,
     Heuristic,
     Unavailable,
-}
-
-impl Certainty {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Certainty::Confirmed => "confirmed",
-            Certainty::LocalCacheOnly => "local_cache_only",
-            Certainty::UncertainMayBeSquashMergedOrStaleFetch => {
-                "uncertain_may_be_squash_merged_or_stale_fetch"
-            }
-            Certainty::Heuristic => "heuristic",
-            Certainty::Unavailable => "unavailable",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

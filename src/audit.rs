@@ -1920,7 +1920,10 @@ fn resolve_duplicate_worktree_keys(
     let mut claimed_by_unique: Vec<PathBuf> = Vec::new();
     for (idx, wt) in worktrees.iter().enumerate() {
         let is_colliding = colliding_groups.iter().any(|g| g.contains(&idx));
+        // A moved or copied folder has no registration listed at it: the one its `.git` leads
+        // to belongs to the entry at the recorded path, which may be one of those colliding.
         if !is_colliding
+            && wt.registered.is_some()
             && wt.folder_confirmed()
             && let Some(dir) = wt.canon_path.as_deref()
             && let Ok(Some(claim)) = claimed_registration(dir, common_dir)

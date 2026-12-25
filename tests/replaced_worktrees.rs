@@ -2578,6 +2578,41 @@ fn relative_registrations_sharing_a_folder_have_unique_stable_keys() {
     );
 }
 
+/// The registration of a moved worktree is opened by the folder it moved to, which has a key
+/// of its own. The old entry's key must still come from the registration, not the commit.
+#[test]
+fn keys_of_registrations_sharing_a_folder_survive_new_commits() {
+    let key = IdentityKey::from_bytes(vec![7; 32]).unwrap();
+    let fx = Fixture::new();
+    git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+    let [a, b, c] = ["a", "b", "c"].map(|name| {
+        let path = fx.add_worktree(name, true);
+        commit(&path, &format!("only-in-{name}.txt"));
+        path
+    });
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+    move_over(&c, &a);
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+
+    let keys = || -> BTreeSet<String> {
+        let report = fx.scan_with(AuditOptions {
+            identity_key: Some(key.clone()),
+            ..AuditOptions::default()
+        });
+        worktrees(&report)
+            .iter()
+            .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let before = keys();
+    assert_eq!(before.len(), 6, "{before:?}");
+    for folder in [&moved, &a] {
+        commit(folder, "later.txt");
+        assert_eq!(keys(), before, "after a commit in {folder:?}");
+    }
+}
+
 #[test]
 fn copied_and_relative_worktrees_do_not_depend_on_jobs() {
     let fx = Fixture::new();

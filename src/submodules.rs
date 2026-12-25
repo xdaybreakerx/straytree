@@ -405,6 +405,15 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
     }
 }
 
+fn dir_has_entries(dir: &Path) -> io::Result<bool> {
+    let mut rd = fs::read_dir(dir)?;
+    match rd.next() {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(e)) => Err(e),
+        None => Ok(false),
+    }
+}
+
 /// Resolves a repository's checkout from its configured `core.worktree`, returning both the
 /// lexically normalized recorded path (when set) and its verified `CheckoutState`.
 fn resolve_core_worktree_checkout(
@@ -449,52 +458,133 @@ fn resolve_core_worktree_checkout(
         git_dir.join(raw_path)
     };
     let recorded = lexical_normalize(&wt_path);
-    Ok((
-        Some(recorded),
-        verify_checkout_dir(&wt_path, git_dir, git_dir),
-    ))
+    let state = match verify_checkout_dir(&wt_path, git_dir, git_dir) {
+        // When a submodule's configured `core.worktree` still exists as a non-empty folder
+        // with no `.git` entry (for example `.git` was deleted or moved away), its files
+        // cannot be confirmed as gone or safely inspected: report it unconfirmed (exit 2)
+        // instead of claiming "submodule without a checkout".
+        CheckoutState::Gone(Some(canon_wt))
+            if is_submodule
+                && symlink_meta_if_present(&canon_wt.join(".git")).is_ok_and(|m| m.is_none()) =>
+        {
+            match dir_has_entries(&canon_wt) {
+                Ok(true) => CheckoutState::Unconfirmed(canon_wt),
+                Ok(false) => CheckoutState::Gone(Some(canon_wt)),
+                Err(ref e)
+                    if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    CheckoutState::Gone(Some(canon_wt))
+                }
+                Err(ref e) => classify_io_err(e, canon_wt),
+            }
+        }
+        other => other,
+    };
+    Ok((Some(recorded), state))
 }
 
-/// Infers `(enclosing_checkout, rel_module_path)` from a submodule Git directory's own path
-/// (`<parent_git>/modules/<rel>` or `<parent_git>/worktrees/<id>/modules/<rel>`) when the
-/// parent store was not itself discovered in the scan.
-fn enclosing_parent_checkout_and_rel(
+enum EnclosingParent {
+    /// Confirmed enclosing checkout folder and relative module path under `modules/`.
+    Checkout(PathBuf, PathBuf),
+    /// Enclosing parent is a bare repository (has no checkout folder).
+    Bare,
+    /// Enclosing parent checkout folder could not be determined (e.g. `--separate-git-dir`
+    /// parent without `core.worktree`, or damaged linked worktree record).
+    Unknown,
+}
+
+fn is_bare_git_dir(runner: &GitRunner, git_dir: &Path) -> bool {
+    if !git_dir_owned_by_current_user(git_dir) {
+        return false;
+    }
+    let mod_runner = runner.with_worktree_override(git_dir);
+    matches!(
+        mod_runner.run_bytes(
+            git_dir,
+            &["config", "--includes", "-z", "--type=bool", "--get", "core.bare"],
+        ),
+        Ok(ref bytes) if bytes == b"true\0"
+    )
+}
+
+/// Infers the enclosing checkout folder and relative module path from a submodule Git
+/// directory's own path (`<parent_git>/modules/<rel>` or
+/// `<parent_git>/worktrees/<id>/modules/<rel>`) when the parent store was not itself
+/// discovered in the scan.
+fn enclosing_parent_checkout_and_rel(runner: &GitRunner, common_dir: &Path) -> EnclosingParent {
+    enclosing_parent_checkout_and_rel_depth(runner, common_dir, 0)
+}
+
+fn enclosing_parent_checkout_and_rel_depth(
     runner: &GitRunner,
     common_dir: &Path,
-) -> Option<(PathBuf, PathBuf)> {
+    depth: usize,
+) -> EnclosingParent {
+    if depth > MAX_SUBMODULE_NESTING {
+        return EnclosingParent::Unknown;
+    }
     let mut cur = common_dir.parent();
     for _ in 0..=MAX_MODULES_DIR_DEPTH {
-        let dir = cur?;
+        let Some(dir) = cur else {
+            break;
+        };
         if dir.file_name() == Some(OsStr::new("modules"))
             && let Some(parent_git) = dir.parent()
         {
-            let rel = common_dir.strip_prefix(dir).ok()?.to_path_buf();
+            let Ok(rel) = common_dir.strip_prefix(dir) else {
+                return EnclosingParent::Unknown;
+            };
+            let rel = rel.to_path_buf();
             if parent_git.parent().and_then(|p| p.file_name()) == Some(OsStr::new("worktrees"))
                 && is_non_dir_entry(&parent_git.join("HEAD")).unwrap_or(false)
                 && is_non_dir_entry(&parent_git.join("gitdir")).unwrap_or(false)
             {
-                let (_, st) = resolve_linked_checkout(parent_git)?;
-                return Some((st.path()?.to_path_buf(), rel));
+                return match resolve_linked_checkout(parent_git)
+                    .and_then(|(_, st)| st.path().map(Path::to_path_buf))
+                {
+                    Some(p) => EnclosingParent::Checkout(p, rel),
+                    None => EnclosingParent::Unknown,
+                };
             }
             if is_git_dir_candidate(parent_git).unwrap_or(false) {
                 if parent_git.file_name() == Some(OsStr::new(".git"))
                     && let Some(parent_wt) = parent_git.parent()
                 {
-                    return Some((canonical_or_ancestor_path(parent_wt), rel));
+                    return EnclosingParent::Checkout(canonical_or_ancestor_path(parent_wt), rel);
                 }
-                if let Ok((_, st)) = resolve_core_worktree_checkout(
-                    runner,
-                    parent_git,
-                    is_submodule_git_dir(parent_git),
-                ) && let Some(p) = st.path()
+                let parent_is_sub = is_submodule_git_dir(parent_git);
+                if let Ok((_, st)) =
+                    resolve_core_worktree_checkout(runner, parent_git, parent_is_sub)
+                    && let Some(p) = st.path()
                 {
-                    return Some((p.to_path_buf(), rel));
+                    return EnclosingParent::Checkout(p.to_path_buf(), rel);
                 }
+                if parent_is_sub {
+                    return match enclosing_parent_checkout_and_rel_depth(
+                        runner,
+                        parent_git,
+                        depth + 1,
+                    ) {
+                        EnclosingParent::Checkout(grand_wt, parent_rel) => {
+                            EnclosingParent::Checkout(
+                                lexical_normalize(&grand_wt.join(parent_rel)),
+                                rel,
+                            )
+                        }
+                        EnclosingParent::Bare => EnclosingParent::Bare,
+                        EnclosingParent::Unknown => EnclosingParent::Unknown,
+                    };
+                }
+                return if is_bare_git_dir(runner, parent_git) {
+                    EnclosingParent::Bare
+                } else {
+                    EnclosingParent::Unknown
+                };
             }
         }
         cur = dir.parent();
     }
-    None
+    EnclosingParent::Unknown
 }
 
 /// Resolves the main checkout state of `common_dir` once before any store is audited.
@@ -522,20 +612,25 @@ fn resolve_main_checkout(
     if is_submodule || has_modules_entry(common_dir) {
         let (recorded_wt, state) =
             resolve_core_worktree_checkout(runner, common_dir, is_submodule)?;
-        if is_submodule
-            && matches!(state, CheckoutState::Gone(_))
-            && let Some((parent_wt, rel_path)) =
-                enclosing_parent_checkout_and_rel(runner, common_dir)
-        {
-            let (_, fb) = fallback_submodule_checkout(runner, &parent_wt, &rel_path, common_dir);
-            return Ok(match fb {
-                CheckoutState::Live(wt) if recorded_wt.is_none() => CheckoutState::Live(wt),
-                CheckoutState::Live(wt) | CheckoutState::Unconfirmed(wt) => {
-                    CheckoutState::Unconfirmed(wt)
+        if is_submodule && matches!(state, CheckoutState::Gone(_)) {
+            return match enclosing_parent_checkout_and_rel(runner, common_dir) {
+                EnclosingParent::Checkout(parent_wt, rel_path) => {
+                    let (_, fb) =
+                        fallback_submodule_checkout(runner, &parent_wt, &rel_path, common_dir);
+                    Ok(match fb {
+                        CheckoutState::Live(wt) if recorded_wt.is_none() => CheckoutState::Live(wt),
+                        CheckoutState::Live(wt) | CheckoutState::Unconfirmed(wt) => {
+                            CheckoutState::Unconfirmed(wt)
+                        }
+                        CheckoutState::Unreadable(wt) => CheckoutState::Unreadable(wt),
+                        CheckoutState::Gone(_) | CheckoutState::Unknown => state,
+                    })
                 }
-                CheckoutState::Unreadable(wt) => CheckoutState::Unreadable(wt),
-                CheckoutState::Gone(_) | CheckoutState::Unknown => state,
-            });
+                EnclosingParent::Bare => Ok(state),
+                EnclosingParent::Unknown => {
+                    Ok(CheckoutState::Unconfirmed(common_dir.to_path_buf()))
+                }
+            };
         }
         return Ok(state);
     }

@@ -760,12 +760,12 @@ fn live_nested_submodule_found_when_enclosing_submodule_lost_checkout_or_failed(
     fs::write(deep.join("deep-draft.txt"), "untracked deep work\n").unwrap();
     fs::remove_file(outer.join(".git")).unwrap();
 
-    // 1. Scan `app/src` (so `app` is outside the scan root): `outer` is reported as a
-    //    submodule without a checkout, AND `app/outer/deep` must be reported as a live
-    //    submodule checkout outside the scan root.
+    // 1. Scan `app/src` (so `app` is outside the scan root): `outer` still has a non-empty
+    //    folder without `.git` (so it is reported unconfirmed, exit 2), AND `app/outer/deep`
+    //    must be reported as a live submodule checkout outside the scan root.
     let scan_root = app.join("src");
     let (code, json) = fx.run_json(&scan_root, &[]);
-    assert_eq!(code, 1, "{json}");
+    assert_eq!(code, 2, "{json}");
     let (deep_store, deep_wt) =
         find_worktree(&json, "app/outer/deep").expect("live nested submodule below lost outer");
     assert_eq!(deep_wt["outside_scan_root"], true, "{deep_wt}");
@@ -781,8 +781,11 @@ fn live_nested_submodule_found_when_enclosing_submodule_lost_checkout_or_failed(
         "{deep_store}"
     );
     let (scode, short, _) = fx.run_cli(&scan_root, &[]);
-    assert_eq!(scode, 1);
-    assert!(short.contains("submodule without a checkout"), "{short}");
+    assert_eq!(scode, 2);
+    assert!(
+        short.contains("folder not confirmed as this worktree"),
+        "{short}"
+    );
     assert!(short.contains("app/outer/deep"), "{short}");
 
     // 2. Also break `app/.git/modules/outer` so it cannot be opened (`ProbeOutcome::Failed`):
@@ -1323,8 +1326,8 @@ fn nested_submodule_found_when_known_outer_submodule_loses_git_file() {
 
     let (code, json) = fx.run_json(&fx.ws, &[]);
     assert_eq!(
-        code, 1,
-        "must report live nested inner under lost known outer: {json}"
+        code, 2,
+        "must report unconfirmed lost outer (exit 2) and live nested inner: {json}"
     );
     let (inner_store, inner_wt) =
         find_worktree(&json, "elsewhere-f3/outer/inner").expect("nested inner checkout");
@@ -2013,6 +2016,135 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
         assert!(
             !verbose.contains("submodule without a checkout"),
             "solo {mode} must not claim no checkout:\n{verbose}"
+        );
+    }
+
+    // 9. Deleting/moving a submodule's `.git` while its folder still exists with files
+    //    (e.g. `.env`), scanned only via `solo`, must exit 2 (unconfirmed), never exit 0.
+    {
+        let fx = Fixture::new();
+        let sub_seed = fx.root.join("seed-mvgit-sub");
+        let sub_origin = fx.clone_with_origin("mvgit-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        let simple = fx.root.join("simple-mvgit");
+        git(&fx.root, &["init", "-b", "main", simple.to_str().unwrap()]);
+        git(
+            &simple,
+            &["submodule", "add", sub_origin.to_str().unwrap(), "sub"],
+        );
+        git(&simple, &["commit", "-m", "add"]);
+
+        let solo = fx.ws.join("solo");
+        let simple_sub = simple.join("sub");
+        git(
+            &simple_sub,
+            &["worktree", "add", "--detach", solo.to_str().unwrap()],
+        );
+        fs::write(simple_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+        fs::rename(simple_sub.join(".git"), fx.root.join("saved-pointer")).unwrap();
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 2,
+            "missing .git on non-empty submodule folder must exit 2: {json}"
+        );
+        let (sub_store, _) =
+            find_worktree(&json, "simple-mvgit/.git/modules/sub").expect("unconfirmed sub");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "git_command_failed"),
+            "{sub_store}"
+        );
+        let (_, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "must not claim no checkout:\n{verbose}"
+        );
+    }
+
+    // 10. Parent initialized with `--separate-git-dir` (no `core.worktree` on parent) +
+    //     `solo` linked worktree scan with unset/empty/nonexistent `core.worktree` on `sub`
+    //     cannot confirm the checkout is gone and must exit 2 (unconfirmed).
+    for mode in ["unset", "empty", "nonexistent"] {
+        let fx = Fixture::new();
+        let sub_seed = fx.root.join("seed-sep-parent-sub");
+        let sub_origin = fx.clone_with_origin("sep-parent-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        let admin = fx.root.join("admin");
+        let separate = fx.root.join("separate");
+        git(
+            &fx.root,
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                admin.to_str().unwrap(),
+                separate.to_str().unwrap(),
+            ],
+        );
+        git(
+            &separate,
+            &["submodule", "add", sub_origin.to_str().unwrap(), "sub"],
+        );
+        git(&separate, &["commit", "-m", "add"]);
+
+        let solo = fx.ws.join("solo");
+        let sep_sub = separate.join("sub");
+        git(
+            &sep_sub,
+            &["worktree", "add", "--detach", solo.to_str().unwrap()],
+        );
+        fs::write(sep_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+
+        match mode {
+            "unset" => {
+                git(&sep_sub, &["config", "--unset", "core.worktree"]);
+            }
+            "empty" => {
+                let empty = fx.root.join("sep-empty");
+                fs::create_dir_all(&empty).unwrap();
+                git(
+                    &sep_sub,
+                    &["config", "core.worktree", empty.to_str().unwrap()],
+                );
+            }
+            "nonexistent" => {
+                let missing = fx.root.join("sep-missing");
+                git(
+                    &sep_sub,
+                    &["config", "core.worktree", missing.to_str().unwrap()],
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 2,
+            "separate-git-dir parent solo {mode} must exit 2: {json}"
+        );
+        let (sub_store, _) =
+            find_worktree(&json, "admin/modules/sub").expect("unconfirmed admin sub");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "git_command_failed"),
+            "{sub_store}"
+        );
+        let (_, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "separate-git-dir parent solo {mode} must not claim no checkout:\n{verbose}"
         );
     }
 }

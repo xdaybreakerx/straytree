@@ -1191,21 +1191,13 @@ fn gate_a_full_14_fixture_matrix_invariants_and_redaction() {
         EvidenceCode::InaccessiblePath
     ));
 
-    // Fixture 14: Live process -> live_process_in_worktree (or process_inspection_unavailable).
+    // Fixture 14: Live process -> live_process_in_worktree.
     let s14 = find_store_by_substr(&rep.stores, "14-live-process");
-    let proc_blocked = has_finding(
-        &rep.unscoped_errors,
-        EvidenceCode::ProcessInspectionUnavailable,
-    );
-    if proc_blocked {
-        assert_eq!(rep.exit_code, 2);
-    } else {
-        assert_eq!(s14.status, Severity::Review);
-        assert!(has_finding(
-            &s14.worktrees[0].findings,
-            EvidenceCode::LiveProcessInWorktree
-        ));
-    }
+    assert_eq!(s14.status, Severity::Review);
+    assert!(has_finding(
+        &s14.worktrees[0].findings,
+        EvidenceCode::LiveProcessInWorktree
+    ));
 }
 
 #[cfg(target_os = "macos")]

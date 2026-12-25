@@ -2392,19 +2392,26 @@ fn write_repo(
             .iter()
             .any(|f| f.failure_context == Some(FailureContext::StatusSkippedRepoFilter))
     });
-    let target = |dir: Option<&str>, wt: Option<&WorktreeReport>| Target {
-        dir: dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
-        bare: wt.is_none_or(|wt| wt.bare),
-        no_checkout: wt.map_or(st.needs_worktree_override, |w| {
+    let target = |dir: Option<&str>, wt: Option<&WorktreeReport>| {
+        let no_checkout = wt.map_or(st.needs_worktree_override, |w| {
             matches!(
                 w.inspection,
                 WorktreeInspection::SkippedNoCheckout
                     | WorktreeInspection::SkippedUnreadableCheckout
             )
-        }),
-        filtered,
-        unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
-        redacted: report.redacted,
+        });
+        // Commands with `--git-dir=.` must run inside the store's Git directory itself:
+        // `git worktree list` drops a trailing `/.git` from `wt.path` when a symlinked
+        // module's Git directory is named `.git`.
+        let cmd_dir = if no_checkout { st.path.as_deref() } else { dir };
+        Target {
+            dir: cmd_dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
+            bare: wt.is_none_or(|wt| wt.bare),
+            no_checkout,
+            filtered,
+            unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
+            redacted: report.redacted,
+        }
     };
     let repo_target = || match anchor {
         Some(wt) => target(wt.path.as_deref(), Some(wt)),

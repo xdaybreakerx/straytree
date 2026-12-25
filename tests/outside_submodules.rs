@@ -1856,4 +1856,85 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
             "stale_kind={stale_kind} must not claim no checkout:\n{verbose}"
         );
     }
+
+    // 6. Custom `--name ./custom` (normalized by Git to `modules/custom` while `.gitmodules`
+    //    keeps `./custom`) with `core.worktree` unset still audits live `.env`.
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("unset-dotname-app", &app);
+        let sub_seed = fx.root.join("seed-dotname-sub");
+        let sub_origin = fx.clone_with_origin("unset-dotname-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        git(
+            &app,
+            &[
+                "submodule",
+                "add",
+                "--name",
+                "./custom",
+                sub_origin.to_str().unwrap(),
+                "libs/actual",
+            ],
+        );
+        git(&app, &["commit", "-m", "add dot-prefixed submodule"]);
+        git(&app, &["push"]);
+
+        let outside = fx.root.join("outside-dotname");
+        git(
+            &app,
+            &["worktree", "add", "--detach", outside.to_str().unwrap()],
+        );
+        git(&outside, &["submodule", "update", "--init"]);
+
+        let out_sub = outside.join("libs/actual");
+        fs::write(out_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+        git(&out_sub, &["config", "--unset", "core.worktree"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "must recover normalized --name ./custom via .gitmodules: {json}"
+        );
+        let (sub_store, _) =
+            find_worktree(&json, "outside-dotname/libs/actual").expect("live ./custom submodule");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "ignored_possible_local_config"),
+            "{sub_store}"
+        );
+    }
+
+    // 7. Directly discovered in-root submodule whose `core.worktree` was pointed at an empty
+    //    directory must exit 2 (unconfirmed) rather than falsely reporting clean.
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("direct-stale-app", &app);
+        let sub = fx.add_submodule(&app, "direct-stale-sub", "sub");
+        git(&app, &["push"]);
+
+        fs::write(sub.join("draft.txt"), "untracked work\n").unwrap();
+        let empty = fx.root.join("empty-dir");
+        fs::create_dir_all(&empty).unwrap();
+        git(&sub, &["config", "core.worktree", empty.to_str().unwrap()]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 2,
+            "directly discovered submodule with stale core.worktree must exit 2: {json}"
+        );
+        let (sub_store, _) = find_worktree(&json, "app/.git/modules/sub").expect("sub store");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "git_command_failed"),
+            "{sub_store}"
+        );
+    }
 }

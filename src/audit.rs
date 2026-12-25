@@ -3412,7 +3412,16 @@ fn audit_store(
                 if git_dir_listed {
                     match &store_checkouts.main {
                         crate::submodules::CheckoutState::Live(live_wt) => {
-                            first.path = live_wt.clone();
+                            let confirmed = runner
+                                .run_bytes(live_wt, &["rev-parse", "--show-toplevel"])
+                                .and_then(|b| parse_absolute_dir(&b))
+                                .is_ok_and(|top| is_same_dir(&top, live_wt));
+                            if confirmed {
+                                first.path = live_wt.clone();
+                            } else {
+                                first.checkout_override = Some(CheckoutOverride::Unconfirmed);
+                                first.path = common_dir.to_path_buf();
+                            }
                         }
                         crate::submodules::CheckoutState::Gone(_) => {
                             first.checkout_override = Some(CheckoutOverride::NoCheckout);

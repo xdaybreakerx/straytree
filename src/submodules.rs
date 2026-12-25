@@ -13,7 +13,7 @@ use crate::audit::{
     resolve_forgiving,
 };
 use crate::collectors::{canonical_or_ancestor_path, is_same_dir, is_within_root};
-use crate::git::{GitError, GitRunner, parse_config_path};
+use crate::git::{GitError, GitRunner, bytes_to_pathbuf, parse_config_path};
 use crate::model::{Certainty, EvidenceCode, FailureContext, Finding, Severity};
 
 const MAX_MODULES_DIR_DEPTH: usize = 32;
@@ -834,22 +834,25 @@ impl RawWalkBudget {
 
 const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
 
-/// Reads `submodule.<mod_name>.path` from `<parent_wt>/.gitmodules` using Git's own config
-/// parser with `--no-includes` (never following symlinks for `.gitmodules` and rejecting
-/// absolute paths or `..` components).
-fn gitmodules_submodule_path(
+/// Reads all `submodule.<name>.path` entries from `<parent_wt>/.gitmodules` using Git's own
+/// config parser with `--no-includes` (never following symlinks for `.gitmodules` and rejecting
+/// absolute paths or `..` components). Returns `(matching_name_paths, other_paths)` where
+/// `matching_name_paths` contains entries whose lexically normalized submodule name matches
+/// `rel_path` (e.g. `./custom` matching `modules/custom`).
+fn gitmodules_submodule_paths(
     runner: &GitRunner,
     parent_wt: &Path,
     sub_common: &Path,
-    mod_name: &str,
-) -> Option<PathBuf> {
+    rel_path: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let gm = parent_wt.join(".gitmodules");
-    let meta = fs::symlink_metadata(&gm).ok()?;
+    let Ok(meta) = fs::symlink_metadata(&gm) else {
+        return (Vec::new(), Vec::new());
+    };
     if !meta.is_file() || meta.len() > MAX_GITMODULES_BYTES {
-        return None;
+        return (Vec::new(), Vec::new());
     }
-    let key = format!("submodule.{mod_name}.path");
-    let out = if let Some(gm_str) = gm.to_str() {
+    let res = if let Some(gm_str) = gm.to_str() {
         runner.run_bytes(
             sub_common,
             &[
@@ -858,8 +861,8 @@ fn gitmodules_submodule_path(
                 "-z",
                 "--file",
                 gm_str,
-                "--get",
-                &key,
+                "--get-regexp",
+                r"^submodule\..*\.path$",
             ],
         )
     } else {
@@ -871,32 +874,61 @@ fn gitmodules_submodule_path(
                 "-z",
                 "--file",
                 ".gitmodules",
-                "--get",
-                &key,
+                "--get-regexp",
+                r"^submodule\..*\.path$",
             ],
         )
+    };
+    let Ok(out) = res else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut matching = Vec::new();
+    let mut others = Vec::new();
+    for rec in out.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(nl) = rec.iter().position(|&b| b == b'\n') else {
+            continue;
+        };
+        let key = &rec[..nl];
+        let val = &rec[nl + 1..];
+        if val.is_empty() {
+            continue;
+        }
+        let Some(name_bytes) = key
+            .strip_prefix(b"submodule.")
+            .and_then(|k| k.strip_suffix(b".path"))
+        else {
+            continue;
+        };
+        let Ok(p) = bytes_to_pathbuf(val) else {
+            continue;
+        };
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            continue;
+        }
+        let name_matches = bytes_to_pathbuf(name_bytes)
+            .ok()
+            .is_some_and(|np| lexical_normalize(&np) == rel_path);
+        if name_matches {
+            matching.push(p);
+        } else {
+            others.push(p);
+        }
     }
-    .ok()?;
-    let raw = parse_config_path(&out).ok()?;
-    if raw.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(raw);
-    if p.is_absolute()
-        || p.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return None;
-    }
-    Some(p)
+    (matching, others)
 }
 
 /// When `core.worktree` is unset or stale on a submodule repository, checks
-/// `<parent_wt>/<rel_path>` (and, if different, `submodule.<rel_path>.path` from
+/// `<parent_wt>/<rel_path>` (and, if different, `submodule.<name>.path` entries from
 /// `<parent_wt>/.gitmodules`) so a live, unreadable, or unconfirmed checkout whose `.git`
 /// still points back is not misclassified as "submodule without a checkout".
 fn fallback_submodule_checkout(
@@ -913,13 +945,24 @@ fn fallback_submodule_checkout(
     if !matches!(state, CheckoutState::Gone(_)) {
         return (Some(direct), state);
     }
-    if let Some(mod_name) = rel_path.to_str()
-        && let Some(alt_rel) = gitmodules_submodule_path(runner, parent_wt, sub_common, mod_name)
-        && alt_rel != rel_path
-    {
+    let (matching, others) = gitmodules_submodule_paths(runner, parent_wt, sub_common, rel_path);
+    for alt_rel in matching.into_iter().rev() {
+        if alt_rel == rel_path {
+            continue;
+        }
         let alt = lexical_normalize(&parent_wt.join(&alt_rel));
         let alt_state = verify_checkout_dir(&alt, sub_common, parent_wt);
         if !matches!(alt_state, CheckoutState::Gone(_)) {
+            return (Some(alt), alt_state);
+        }
+    }
+    for alt_rel in others.into_iter().rev() {
+        if alt_rel == rel_path {
+            continue;
+        }
+        let alt = lexical_normalize(&parent_wt.join(&alt_rel));
+        let alt_state = verify_checkout_dir(&alt, sub_common, parent_wt);
+        if matches!(alt_state, CheckoutState::Live(_)) {
             return (Some(alt), alt_state);
         }
     }

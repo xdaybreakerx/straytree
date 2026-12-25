@@ -2215,16 +2215,22 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
     }
 
     // 12. Parent cloned with `--separate-git-dir` (no `core.worktree` set on parent) and
-    //     scanned via a linked worktree must still report its initialized outside submodule's
-    //     local commit and stash (both when parent `.git` is intact and when it is missing).
-    for break_parent_git in [false, true] {
+    //     scanned via a linked worktree must still report initialized outside submodules and
+    //     nested submodules (intact, missing parent `.git`, or unset outer `core.worktree`),
+    //     while skipping `node_modules/skip`.
+    for mode in ["intact", "missing_parent_git", "unset_sub_cw"] {
         let fx = Fixture::new();
         let seed_parent = fx.root.join("seed-sep-nocw-parent");
         let parent_origin = fx.clone_with_origin("sep-nocw-parent", &seed_parent);
         let seed_sub = fx.add_submodule(&seed_parent, "sep-nocw-sub", "sub");
+        let seed_inner = fx.add_submodule(&seed_sub, "sep-nocw-inner", "inner");
+        commit_file(&seed_inner, "inner.txt", "base\n");
+        git(&seed_inner, &["push"]);
         commit_file(&seed_sub, "file.txt", "base\n");
+        git(&seed_sub, &["commit", "-am", "add inner"]);
         git(&seed_sub, &["push"]);
-        git(&seed_parent, &["commit", "-am", "add sub with file"]);
+        fx.add_submodule(&seed_parent, "sep-nocw-skip", "node_modules/skip");
+        git(&seed_parent, &["commit", "-am", "add sub and skip"]);
         git(&seed_parent, &["push"]);
 
         let metadata = fx.root.join("metadata");
@@ -2239,39 +2245,88 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
                 app.to_str().unwrap(),
             ],
         );
-        git(&app, &["submodule", "update", "--init"]);
+        git(&app, &["submodule", "update", "--init", "--recursive"]);
         let wt = fx.ws.join("wt");
         git(&app, &["worktree", "add", "--detach", wt.to_str().unwrap()]);
 
         let app_sub = app.join("sub");
+        let app_inner = app_sub.join("inner");
+        let app_skip = app.join("node_modules/skip");
         fs::write(app_sub.join("file.txt"), "base\ndirty\n").unwrap();
         git(&app_sub, &["stash", "push", "-m", "review-stash"]);
         git(&app_sub, &["commit", "--allow-empty", "-m", "local"]);
+        fs::write(app_sub.join("draft.txt"), "outer draft\n").unwrap();
 
-        if break_parent_git {
-            fs::remove_file(app.join(".git")).unwrap();
+        fs::write(app_inner.join("inner.txt"), "base\ndirty\n").unwrap();
+        git(&app_inner, &["stash", "push", "-m", "inner-stash"]);
+        git(
+            &app_inner,
+            &["commit", "--allow-empty", "-m", "inner-local"],
+        );
+        fs::write(app_inner.join("draft.txt"), "inner draft\n").unwrap();
+
+        git(&app_skip, &["commit", "--allow-empty", "-m", "skip-local"]);
+
+        match mode {
+            "intact" => {}
+            "missing_parent_git" => {
+                fs::remove_file(app.join(".git")).unwrap();
+            }
+            "unset_sub_cw" => {
+                git(&app_sub, &["config", "--unset", "core.worktree"]);
+            }
+            _ => unreachable!(),
         }
 
         let (code, json) = fx.run_json(&fx.ws, &[]);
-        assert_eq!(code, 2, "break_parent_git={break_parent_git}: {json}");
-        let expected_suffix = if break_parent_git {
-            "metadata/modules/sub"
-        } else {
+        assert_eq!(code, 2, "mode={mode}: {json}");
+
+        let sub_suffix = if mode == "intact" {
             "app-sep/sub"
+        } else {
+            "metadata/modules/sub"
         };
-        let (sub_store, _) = find_worktree(&json, expected_suffix).unwrap_or_else(|| {
-            panic!("break_parent_git={break_parent_git}: missing {expected_suffix}: {json}")
-        });
-        let codes = all_store_codes(sub_store);
+        let (sub_store, _) = find_worktree(&json, sub_suffix)
+            .unwrap_or_else(|| panic!("mode={mode}: missing {sub_suffix}: {json}"));
+        let sub_codes = all_store_codes(sub_store);
         assert!(
-            codes
+            sub_codes
                 .iter()
                 .any(|c| c == "detached_tip_outside_cached_refs"),
-            "break_parent_git={break_parent_git}: missing unpushed commit: {sub_store}"
+            "mode={mode}: missing sub commit: {sub_store}"
         );
         assert!(
-            codes.iter().any(|c| c == "shared_stash_present"),
-            "break_parent_git={break_parent_git}: missing stash: {sub_store}"
+            sub_codes.iter().any(|c| c == "shared_stash_present"),
+            "mode={mode}: missing sub stash: {sub_store}"
+        );
+
+        let (inner_store, _) = find_worktree(&json, "app-sep/sub/inner")
+            .unwrap_or_else(|| panic!("mode={mode}: missing app-sep/sub/inner: {json}"));
+        let inner_codes = all_store_codes(inner_store);
+        assert!(
+            inner_codes
+                .iter()
+                .any(|c| c == "detached_tip_outside_cached_refs"),
+            "mode={mode}: missing inner commit: {inner_store}"
+        );
+        assert!(
+            inner_codes.iter().any(|c| c == "shared_stash_present"),
+            "mode={mode}: missing inner stash: {inner_store}"
+        );
+        assert!(
+            inner_codes.iter().any(|c| c == "dirty_worktree"),
+            "mode={mode}: missing inner draft: {inner_store}"
+        );
+
+        assert!(
+            find_worktree(&json, "node_modules/skip").is_none(),
+            "mode={mode}: node_modules/skip must stay excluded: {json}"
+        );
+
+        let (_, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "mode={mode} must not claim no checkout:\n{verbose}"
         );
     }
 }

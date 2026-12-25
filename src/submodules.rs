@@ -1182,6 +1182,32 @@ enum ProbeOutcome {
     },
 }
 
+/// Checks whether a relative submodule path (such as `node_modules/skip`) traverses a folder
+/// that discovery skips, used when the parent checkout path itself is unknown.
+fn is_skipped_relative_path(
+    rel_path: &Path,
+    rebuildable: &BTreeSet<String>,
+    exclude_dirs: &[String],
+) -> bool {
+    let parts: Vec<&OsStr> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    for (idx, part) in parts.iter().enumerate() {
+        let name = part.to_string_lossy();
+        if name == ".git" || exclude_dirs.iter().any(|ex| ex == name.as_ref()) {
+            return true;
+        }
+        if idx + 1 < parts.len() && rebuildable.contains(name.as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// When a submodule's parent store has `CheckoutState::Unknown` (for example a
 /// `--separate-git-dir` repository without `core.worktree` set), checks whether an ancestor
 /// of the verified submodule checkout `wt` has a `.git` pointing back to `parent_common`.
@@ -1262,6 +1288,12 @@ fn probe_candidate(
                                         &cand.rel_path,
                                         &sub_common,
                                     ),
+                                    None if !is_bare_git_dir(runner, parent_common) => {
+                                        // Parent checkout is unknown (e.g. `--separate-git-dir`
+                                        // without `core.worktree`): cannot confirm that an unset
+                                        // `core.worktree` means the checkout is gone.
+                                        (None, CheckoutState::Unconfirmed(sub_common.clone()))
+                                    }
                                     None => (None, CheckoutState::Gone(None)),
                                 },
                                 (orig_recorded, CheckoutState::Gone(orig_path)) => {
@@ -1292,6 +1324,10 @@ fn probe_candidate(
                                                 }
                                             }
                                         }
+                                        None if !is_bare_git_dir(runner, parent_common) => (
+                                            orig_recorded,
+                                            CheckoutState::Unconfirmed(sub_common.clone()),
+                                        ),
                                         None => (orig_recorded, CheckoutState::Gone(orig_path)),
                                     }
                                 }
@@ -1326,10 +1362,16 @@ fn probe_candidate(
                                             // Parent checkout is unknown (e.g. `--separate-git-dir`
                                             // without `core.worktree` and broken parent `.git`):
                                             // audit commits/stashes from the module Git directory
-                                            // with exit 2 instead of silently dropping them.
+                                            // with exit 2 unless the module path itself lies in a
+                                            // skipped folder.
+                                            let skipped = is_skipped_relative_path(
+                                                &cand.rel_path,
+                                                rules.rebuildable,
+                                                rules.exclude_dirs,
+                                            );
                                             checkout_state = CheckoutState::Unconfirmed(wt.clone());
                                             ModuleCandidateState::Unconfirmed {
-                                                in_skipped_folder: false,
+                                                in_skipped_folder: skipped,
                                             }
                                         }
                                     } else {
@@ -1354,7 +1396,12 @@ fn probe_candidate(
                                         recorded_wt.as_deref(),
                                         wt,
                                         parent_for_skip,
-                                    ),
+                                    ) || (parent_for_skip.is_none()
+                                        && is_skipped_relative_path(
+                                            &cand.rel_path,
+                                            rules.rebuildable,
+                                            rules.exclude_dirs,
+                                        )),
                                 },
                                 CheckoutState::Unconfirmed(wt) => {
                                     ModuleCandidateState::Unconfirmed {
@@ -1362,7 +1409,12 @@ fn probe_candidate(
                                             recorded_wt.as_deref(),
                                             wt,
                                             parent_for_skip,
-                                        ),
+                                        ) || (parent_for_skip.is_none()
+                                            && is_skipped_relative_path(
+                                                &cand.rel_path,
+                                                rules.rebuildable,
+                                                rules.exclude_dirs,
+                                            )),
                                     }
                                 }
                             };
@@ -1396,7 +1448,10 @@ fn probe_candidate(
             next_outside: cand.outside_checkout.clone(),
         },
         ModuleDecision::AuditUnreadableCheckout | ModuleDecision::AuditUnconfirmedCheckout => {
-            let wt_path = checkout_state.path().map(Path::to_path_buf);
+            let wt_path = checkout_state
+                .path()
+                .filter(|p| !is_same_dir(p, &sub_common))
+                .map(Path::to_path_buf);
             let next_owner = wt_path
                 .as_deref()
                 .filter(|p| {
@@ -1406,15 +1461,19 @@ fn probe_candidate(
                 })
                 .map(Path::to_path_buf)
                 .or_else(|| cand.owner_checkout.clone());
-            let next_outside = wt_path
-                .as_deref()
-                .filter(|p| {
-                    cand.outside_checkout
-                        .as_deref()
-                        .is_some_and(|out| is_within_root(p, out))
-                })
-                .and_then(|p| outside_only(Some(p), rules.canon_roots))
-                .or_else(|| cand.outside_checkout.clone());
+            let next_outside = if cand.owner_checkout.is_none() && cand.outside_checkout.is_none() {
+                outside_only(wt_path.as_deref(), rules.canon_roots)
+            } else {
+                wt_path
+                    .as_deref()
+                    .filter(|p| {
+                        cand.outside_checkout
+                            .as_deref()
+                            .is_some_and(|out| is_within_root(p, out))
+                    })
+                    .and_then(|p| outside_only(Some(p), rules.canon_roots))
+                    .or_else(|| cand.outside_checkout.clone())
+            };
             ProbeOutcome::AddStore {
                 common_dir: sub_common,
                 main_state: checkout_state,
@@ -1430,6 +1489,7 @@ fn probe_candidate(
 /// Computes the `(owner_checkout, outside_checkout)` context to pass to a store's direct
 /// submodules under `<common_dir>/modules`.
 fn main_modules_context(
+    common_dir: &Path,
     main_state: &CheckoutState,
     inherited_owner: Option<&Path>,
     inherited_outside: Option<&Path>,
@@ -1450,6 +1510,14 @@ fn main_modules_context(
             } else {
                 (Some(p.clone()), outside_only(Some(p), canon_roots))
             }
+        }
+        CheckoutState::Unreadable(p) | CheckoutState::Unconfirmed(p)
+            if is_same_dir(p, common_dir) =>
+        {
+            (
+                inherited_owner.map(Path::to_path_buf),
+                inherited_outside.map(Path::to_path_buf),
+            )
         }
         CheckoutState::Unreadable(p) | CheckoutState::Unconfirmed(p) => {
             let owner = if inherited_owner.is_none_or(|io| is_within_root(p, io)) {
@@ -1763,6 +1831,7 @@ pub(crate) fn expand_stores_with_submodules(
             }
 
             let (main_owner, main_outside) = main_modules_context(
+                &common_dir,
                 &main_state,
                 inherited_owner.as_deref(),
                 inherited_outside.as_deref(),

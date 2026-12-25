@@ -1468,17 +1468,13 @@ fn unreadable_or_malformed_submodule_checkout_exits_2_and_is_never_called_remove
         git(&app, &["push"]);
         fs::write(sub.join("dirty.txt"), "dirty\n").unwrap();
 
-        let assert_unreadable_not_removed = |label: &str| {
+        let assert_incomplete_not_removed = |label: &str, expect_permission_err: bool| {
             let (code, json) = fx.run_json(&fx.ws, &[]);
             assert_eq!(code, 2, "{label}: {json}");
             assert_eq!(json["collectors"]["git"], "incomplete", "{label}");
             let sub_store = find_store(&json, "app/.git/modules/sub").expect("sub store");
             assert_eq!(sub_store["status"], "unknown", "{label}: {sub_store}");
             let codes = all_store_codes(sub_store);
-            assert!(
-                codes.iter().any(|c| c == "inaccessible_path"),
-                "{label}: {sub_store}"
-            );
             assert!(
                 codes
                     .iter()
@@ -1491,12 +1487,41 @@ fn unreadable_or_malformed_submodule_checkout_exits_2_and_is_never_called_remove
                 !short.contains("submodule without a checkout"),
                 "{label}:\n{short}"
             );
+            if expect_permission_err {
+                assert!(
+                    codes.iter().any(|c| c == "inaccessible_path"),
+                    "{label}: {sub_store}"
+                );
+                assert!(
+                    short.contains("permission or I/O error"),
+                    "{label}:\n{short}"
+                );
+            } else {
+                assert!(
+                    !codes.iter().any(|c| c == "inaccessible_path"),
+                    "{label}: must not claim permission error: {sub_store}"
+                );
+                assert!(
+                    codes.iter().any(|c| c == "git_command_failed"),
+                    "{label}: {sub_store}"
+                );
+                assert!(
+                    short.contains(
+                        "folder not confirmed as this worktree; changed files not checked"
+                    ),
+                    "{label}:\n{short}"
+                );
+                assert!(
+                    !short.contains("permission or I/O error"),
+                    "{label}:\n{short}"
+                );
+            }
         };
 
         // chmod 000 on `ws/app/sub`
         let guard = PermissionGuard::set(&sub, 0o000, 0o755);
         if fs::read_dir(&sub).is_err() {
-            assert_unreadable_not_removed("chmod 000 sub dir");
+            assert_incomplete_not_removed("chmod 000 sub dir", true);
         }
         drop(guard);
 
@@ -1505,24 +1530,28 @@ fn unreadable_or_malformed_submodule_checkout_exits_2_and_is_never_called_remove
         let orig_dot_git = fs::read(&dot_git).unwrap();
         let guard = PermissionGuard::set(&dot_git, 0o000, 0o644);
         if fs::File::open(&dot_git).is_err() {
-            assert_unreadable_not_removed("chmod 000 sub/.git");
+            assert_incomplete_not_removed("chmod 000 sub/.git", true);
         }
         drop(guard);
 
         // Malformed `.git`
         fs::write(&dot_git, "not-a-gitdir-line\n").unwrap();
-        assert_unreadable_not_removed("malformed .git");
+        assert_incomplete_not_removed("malformed .git", false);
+
+        // Dangling `gitdir:` in `.git`
+        fs::write(&dot_git, "gitdir: /nonexistent/straytree/target\n").unwrap();
+        assert_incomplete_not_removed("dangling gitdir .git", false);
 
         // Oversized `.git` (> 1 MiB)
         let big = fs::File::create(&dot_git).unwrap();
         big.set_len((1 << 20) + 16).unwrap();
         drop(big);
-        assert_unreadable_not_removed("oversized .git");
+        assert_incomplete_not_removed("oversized .git", false);
 
         // Symlink loop at `.git`
         fs::remove_file(&dot_git).unwrap();
         symlink(&dot_git, &dot_git).unwrap();
-        assert_unreadable_not_removed("symlink loop .git");
+        assert_incomplete_not_removed("symlink loop .git", false);
 
         // Restore so cleanup is clean.
         fs::remove_file(&dot_git).unwrap();

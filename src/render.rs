@@ -869,7 +869,7 @@ fn store_anchor_worktree_index(st: &StoreReport) -> Option<usize> {
         matches!(
             w.inspection,
             WorktreeInspection::SkippedNoCheckout | WorktreeInspection::SkippedUnreadableCheckout
-        )
+        ) || (st.needs_worktree_override && w.inspection == WorktreeInspection::Unconfirmed)
     })
 }
 
@@ -2398,7 +2398,7 @@ fn write_repo(
                 w.inspection,
                 WorktreeInspection::SkippedNoCheckout
                     | WorktreeInspection::SkippedUnreadableCheckout
-            )
+            ) || (st.needs_worktree_override && w.inspection == WorktreeInspection::Unconfirmed)
         });
         // Commands with `--git-dir=.` must run inside the store's Git directory itself:
         // `git worktree list` drops a trailing `/.git` from `wt.path` when a symlinked
@@ -2498,7 +2498,8 @@ fn write_repo(
                     wt.inspection,
                     WorktreeInspection::SkippedNoCheckout
                         | WorktreeInspection::SkippedUnreadableCheckout
-                ) =>
+                ) || (st.needs_worktree_override
+                    && wt.inspection == WorktreeInspection::Unconfirmed) =>
             {
                 if anchor.is_some_and(|a| a.folder_confirmed()) {
                     repo_target()

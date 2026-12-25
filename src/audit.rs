@@ -20,11 +20,12 @@ use crate::collectors::{
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, MIN_GIT_VERSION_STR, PorcelainWorktree,
-    bytes_to_pathbuf, parse_absolute_dir, parse_bare_stash_ref, parse_commit_oid,
-    parse_commit_timestamps, parse_fetch_refspecs, parse_for_each_ref_branches_with_committer,
-    parse_inside_work_tree, parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count,
-    parse_stash_list, parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
+    CheckoutOverride, GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, MIN_GIT_VERSION_STR,
+    PorcelainWorktree, bytes_to_pathbuf, parse_absolute_dir, parse_bare_stash_ref,
+    parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
+    parse_for_each_ref_branches_with_committer, parse_inside_work_tree, parse_remotes,
+    parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
+    parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
 };
 use crate::identity::{
     IDENTITY_ALGORITHM, IdentityKey, keyless_config_digest, serialize_normalized_config,
@@ -1410,6 +1411,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                     WorktreeInspection::SkippedNoCheckout
                         | WorktreeInspection::SkippedUnreadableCheckout
                 )
+                && !(st.needs_worktree_override && wt.inspection == WorktreeInspection::Unconfirmed)
                 && let Some(ref cp) = wt.canon_path
             {
                 active_wt_roots.push(cp.clone());
@@ -3413,25 +3415,29 @@ fn audit_store(
                             first.path = live_wt.clone();
                         }
                         crate::submodules::CheckoutState::Gone => {
-                            first.no_checkout = true;
+                            first.checkout_override = Some(CheckoutOverride::NoCheckout);
                             first.path = common_dir.to_path_buf();
                         }
                         crate::submodules::CheckoutState::Unreadable(_) => {
-                            first.unreadable_checkout = true;
+                            first.checkout_override = Some(CheckoutOverride::Unreadable);
+                            first.path = common_dir.to_path_buf();
+                        }
+                        crate::submodules::CheckoutState::Unconfirmed(_) => {
+                            first.checkout_override = Some(CheckoutOverride::Unconfirmed);
                             first.path = common_dir.to_path_buf();
                         }
                         crate::submodules::CheckoutState::Unknown => {
                             if needs_worktree_override {
-                                first.no_checkout = true;
+                                first.checkout_override = Some(CheckoutOverride::NoCheckout);
                                 first.path = common_dir.to_path_buf();
                             }
                         }
                     }
                 }
             }
-            // Apply pre-resolved unreadable state for linked worktrees so a `chmod 000`
-            // worktree folder or `.git` is reported as unreadable (exit 2) rather than
-            // "worktree folder missing".
+            // Apply pre-resolved unreadable state for linked worktrees ONLY when the folder
+            // or its `.git` cannot be read due to permissions/I/O error (never for moved,
+            // malformed, or dangling `.git` entries, which stay on `main`'s exact path).
             for wt in wts.iter_mut().skip(1) {
                 if wt.bare {
                     continue;
@@ -3442,7 +3448,7 @@ fn audit_store(
                         && (listed == &wt.path || canonical_or_ancestor_path(listed) == wt_canon)
                 });
                 if unreadable {
-                    wt.unreadable_checkout = true;
+                    wt.checkout_override = Some(CheckoutOverride::Unreadable);
                 }
             }
             // A listed folder may no longer hold the registration's checkout: a worktree
@@ -3461,9 +3467,9 @@ fn audit_store(
             };
             let mut occupants: Vec<Option<io::Result<Occupant>>> = Vec::with_capacity(listed);
             for (index, wt) in wts[..listed].iter().enumerate() {
-                // A missing folder is stale in any case; a bare, checkoutless, or unreadable
-                // submodule entry has no confirmed checkout folder to inspect.
-                if wt.bare || wt.no_checkout || wt.unreadable_checkout || !wt.path.exists() {
+                // A missing folder is stale in any case; a bare, checkoutless, unreadable, or
+                // unconfirmed-submodule entry has no confirmed checkout folder to inspect.
+                if wt.bare || wt.checkout_override.is_some() || !wt.path.exists() {
                     occupants.push(None);
                     continue;
                 }
@@ -3555,7 +3561,7 @@ fn audit_store(
             }
             main_worktree_path = wts
                 .first()
-                .filter(|wt| !wt.bare && !wt.no_checkout && !wt.unreadable_checkout)
+                .filter(|wt| !wt.bare && wt.checkout_override.is_none())
                 .map(|wt| canonical_path(&wt.path));
             wts.extend(replaced);
             // A replaced registration follows the checkout now in its folder.
@@ -3621,9 +3627,7 @@ fn audit_store(
             let kept = wts
                 .iter()
                 .zip(&wt_canons)
-                .filter(|(wt, _)| {
-                    wt.replaced.is_none() && !wt.no_checkout && !wt.unreadable_checkout
-                })
+                .filter(|(wt, _)| wt.replaced.is_none() && wt.checkout_override.is_none())
                 .map(|(_, canon)| canon);
             let checkouts: BTreeSet<PathBuf> = discovered.iter().chain(kept).cloned().collect();
             let batch_tips: Option<BTreeMap<String, i64>> = {
@@ -3735,16 +3739,28 @@ fn audit_store(
                     wt_branch_refs.push((None, false, false));
                     continue;
                 }
-                if wt.no_checkout || wt.unreadable_checkout {
-                    wtr.inspection = if wt.unreadable_checkout {
-                        wtr.findings.push(Finding::simple(
-                            EvidenceCode::InaccessiblePath,
-                            Severity::Unknown,
-                            Certainty::Unavailable,
-                        ));
-                        WorktreeInspection::SkippedUnreadableCheckout
-                    } else {
-                        WorktreeInspection::SkippedNoCheckout
+                if let Some(override_kind) = wt.checkout_override {
+                    wtr.inspection = match override_kind {
+                        CheckoutOverride::NoCheckout => WorktreeInspection::SkippedNoCheckout,
+                        CheckoutOverride::Unreadable => {
+                            wtr.findings.push(Finding::simple(
+                                EvidenceCode::InaccessiblePath,
+                                Severity::Unknown,
+                                Certainty::Unavailable,
+                            ));
+                            WorktreeInspection::SkippedUnreadableCheckout
+                        }
+                        CheckoutOverride::Unconfirmed => {
+                            wtr.findings.push(
+                                Finding::simple(
+                                    EvidenceCode::GitCommandFailed,
+                                    Severity::Unknown,
+                                    Certainty::Unavailable,
+                                )
+                                .with_failure(FailureContext::StatusCheck),
+                            );
+                            WorktreeInspection::Unconfirmed
+                        }
                     };
                     if let Some(ref br_ref) = wt.branch {
                         active_branch_to_wt

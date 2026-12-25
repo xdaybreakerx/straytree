@@ -1271,3 +1271,73 @@ fn unreadable_linked_worktree_retains_submodule_commits_and_reports_unreadable()
         }
     }
 }
+
+#[test]
+fn nested_submodule_found_when_known_outer_submodule_loses_git_file() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app-f3", &app);
+    let outer = fx.add_submodule(&app, "outer-f3", "outer");
+    fx.add_submodule(&outer, "inner-f3", "inner");
+    git(&outer, &["push"]);
+    git(&app, &["commit", "-am", "add outer and inner"]);
+    git(&app, &["push"]);
+
+    let wt = fx.root.join("elsewhere-f3");
+    git(
+        &app,
+        &["worktree", "add", "-b", "wt-f3", wt.to_str().unwrap()],
+    );
+    git(&wt, &["push", "-u", "origin", "wt-f3"]);
+    git(&wt, &["submodule", "update", "--init", "--recursive"]);
+
+    let wt_outer = wt.join("outer");
+    let wt_inner = wt_outer.join("inner");
+    git(&wt_inner, &["checkout", "--detach", "HEAD"]);
+    commit_file(&wt_inner, "inner-f3.txt", "unpushed in nested inner\n");
+    fs::write(wt_inner.join("draft.txt"), "untracked in nested inner\n").unwrap();
+
+    // Commit and push submodule pointers so `wt` and `wt/outer` have no unpushed work of
+    // their own.
+    git(&wt_outer, &["checkout", "-b", "outer-f3-br"]);
+    git(&wt_outer, &["commit", "-am", "bump inner pointer"]);
+    git(&wt_outer, &["push", "-u", "origin", "outer-f3-br"]);
+    git(&wt, &["commit", "-am", "bump outer pointer"]);
+    git(&wt, &["push"]);
+
+    // Add a linked worktree of `wt/outer` inside `ws` so `wt/outer`'s store is already known,
+    // then delete `wt/outer/.git`.
+    let outer_wt = fx.ws.join("outer-wt");
+    git(
+        &wt_outer,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "outer-wt-f3",
+            outer_wt.to_str().unwrap(),
+        ],
+    );
+    git(&outer_wt, &["push", "-u", "origin", "outer-wt-f3"]);
+    fs::remove_file(wt_outer.join(".git")).unwrap();
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(
+        code, 1,
+        "must report live nested inner under lost known outer: {json}"
+    );
+    let (inner_store, inner_wt) =
+        find_worktree(&json, "elsewhere-f3/outer/inner").expect("nested inner checkout");
+    assert_eq!(inner_wt["outside_scan_root"], true, "{inner_wt}");
+    let inner_codes = all_store_codes(inner_store);
+    assert!(
+        inner_codes
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{inner_store}"
+    );
+    assert!(
+        inner_codes.iter().any(|c| c == "dirty_worktree"),
+        "{inner_store}"
+    );
+}

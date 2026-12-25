@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,9 +32,9 @@ use crate::identity::{
 use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, Certainty,
     CollectorStatus, CollectorSummary, EvidenceCode, FailureContext, Finding, GeneratorInfo,
-    IdentityInfo, OutsideCachedCount, Replacement, Report, SCHEMA_VERSION, ScanScope, Severity,
-    StoreReport, Summary, TipTimestamp, UnsupportedGitVersion, WorktreeHead, WorktreeInspection,
-    WorktreeReport,
+    IdentityInfo, OutsideCachedCount, PackedRefsIssue, Replacement, Report, SCHEMA_VERSION,
+    ScanScope, Severity, StoreReport, Summary, TipTimestamp, UnsupportedGitVersion, WorktreeHead,
+    WorktreeInspection, WorktreeReport,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -1820,12 +1820,316 @@ fn inspect_active_worktree(
     }
 }
 
+/// Whether `<common_dir>` uses the reftable backend (marked by a plain file at `refs/heads`).
+fn is_reftable_store(common_dir: &Path) -> bool {
+    fs::symlink_metadata(common_dir.join("refs").join("heads")).is_ok_and(|m| m.is_file())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StashLogState {
+    Missing,
+    Empty,
+    NonEmpty,
+    UnreadableOrSpecial,
+}
+
+/// Checks `<common_dir>/logs/refs/stash` using metadata only (never reads huge logs or opens FIFOs).
+fn inspect_stash_log(common_dir: &Path) -> StashLogState {
+    let log_path = common_dir.join("logs").join("refs").join("stash");
+    let lmeta = match fs::symlink_metadata(&log_path) {
+        Ok(m) => m,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return StashLogState::Missing;
+        }
+        Err(_) => return StashLogState::UnreadableOrSpecial,
+    };
+    let meta = if lmeta.is_symlink() {
+        match fs::metadata(&log_path) {
+            Ok(m) => m,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return StashLogState::Missing;
+            }
+            Err(_) => return StashLogState::UnreadableOrSpecial,
+        }
+    } else {
+        lmeta
+    };
+    if !meta.is_file() {
+        return StashLogState::UnreadableOrSpecial;
+    }
+    if meta.len() == 0 {
+        StashLogState::Empty
+    } else {
+        StashLogState::NonEmpty
+    }
+}
+
+fn read_at(file: &mut fs::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    file.seek(io::SeekFrom::Start(offset))?;
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// Fast, bounded check for whether `<common_dir>/packed-refs` might contain `refs/stash`.
+///
+/// Returns `false` only when `packed-refs` is absent, empty, or proven not to list `refs/stash`.
+/// Never reads a large sorted `packed-refs` whole and never blocks on a FIFO. Returns `true`
+/// when `refs/stash` is found or when a bounded binary search cannot rule it out (so the caller
+/// asks Git).
+fn packed_refs_may_contain_stash(path: &Path) -> bool {
+    const TARGET: &[u8] = b"refs/stash";
+    const LINEAR_THRESHOLD: u64 = 8 * 1024;
+    const PROBE_WINDOW: usize = 4 * 1024;
+
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return false;
+        }
+        Err(_) => return true,
+    };
+    if !meta.is_file() {
+        return true;
+    }
+    if meta.len() == 0 {
+        return false;
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let mut file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return false;
+        }
+        Err(_) => return true,
+    };
+    let file_len = match file.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return true,
+    };
+    if file_len == 0 {
+        return false;
+    }
+
+    fn extract_ref_name(line: &[u8]) -> Option<&[u8]> {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
+            return None;
+        }
+        let sp = line.iter().position(|&b| b == b' ')?;
+        Some(&line[sp + 1..])
+    }
+
+    if file_len <= LINEAR_THRESHOLD {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        if (&file)
+            .take(LINEAR_THRESHOLD + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > LINEAR_THRESHOLD
+        {
+            return true;
+        }
+        return buf
+            .split(|&b| b == b'\n')
+            .any(|line| extract_ref_name(line) == Some(TARGET));
+    }
+
+    let mut head_buf = [0u8; PROBE_WINDOW];
+    let head_n = match read_at(&mut file, 0, &mut head_buf) {
+        Ok(n) if n > 0 => n,
+        _ => return true,
+    };
+    let Some(first_nl) = head_buf[..head_n].iter().position(|&b| b == b'\n') else {
+        return true;
+    };
+    let first_line = head_buf[..first_nl]
+        .strip_suffix(b"\r")
+        .unwrap_or(&head_buf[..first_nl]);
+    let is_sorted = first_line
+        .strip_prefix(b"# pack-refs with:")
+        .is_some_and(|traits| {
+            traits
+                .split(|b| b.is_ascii_whitespace())
+                .any(|tok| tok == b"sorted")
+        });
+    if !is_sorted {
+        return true;
+    }
+
+    let mut lo: u64 = (first_nl + 1) as u64;
+    let mut hi: u64 = file_len;
+    let mut probe = [0u8; PROBE_WINDOW];
+
+    while hi.saturating_sub(lo) > LINEAR_THRESHOLD {
+        let mid = lo + (hi - lo) / 2;
+        let max_read = (hi - mid).min(PROBE_WINDOW as u64) as usize;
+        let n = match read_at(&mut file, mid, &mut probe[..max_read]) {
+            Ok(n) if n > 0 => n,
+            _ => return true,
+        };
+        let chunk = &probe[..n];
+        let Some(first_break) = chunk.iter().position(|&b| b == b'\n') else {
+            return true;
+        };
+        let mut rel = first_break + 1;
+        let mut found_ref = None;
+        while rel < n {
+            let Some(end_off) = chunk[rel..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let line_start = mid + rel as u64;
+            let line_end = line_start + end_off as u64 + 1;
+            let line = &chunk[rel..rel + end_off];
+            if let Some(name) = extract_ref_name(line) {
+                found_ref = Some((line_start, line_end, name));
+                break;
+            }
+            rel += end_off + 1;
+        }
+        let Some((line_start, line_end, name)) = found_ref else {
+            if mid + n as u64 >= hi {
+                break;
+            }
+            return true;
+        };
+        match name.cmp(TARGET) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => {
+                if line_end <= lo {
+                    return true;
+                }
+                lo = line_end;
+            }
+            std::cmp::Ordering::Greater => {
+                if line_start >= hi {
+                    break;
+                }
+                hi = line_start;
+            }
+        }
+    }
+
+    let rem = hi.saturating_sub(lo);
+    if rem > LINEAR_THRESHOLD * 2 {
+        return true;
+    }
+    let mut tail = vec![0u8; rem as usize];
+    let n = match read_at(&mut file, lo, &mut tail) {
+        Ok(n) => n,
+        Err(_) => return true,
+    };
+    if n as u64 != rem {
+        return true;
+    }
+    tail.split(|&b| b == b'\n')
+        .any(|line| extract_ref_name(line) == Some(TARGET))
+}
+
+/// Checks `<common_dir>/packed-refs` using size and type only (never opens or reads it).
+/// Returns `Some` only for the silent cases Git accepts without error: a 0-byte file (or valid
+/// symlink to a 0-byte file) and a dangling symlink.
+fn inspect_packed_refs(common_dir: &Path, redact: bool) -> Option<PackedRefsIssue> {
+    if is_reftable_store(common_dir) {
+        return None;
+    }
+    let path = common_dir.join("packed-refs");
+    let lmeta = fs::symlink_metadata(&path).ok()?;
+    let shown_path = || (!redact).then(|| path.to_string_lossy().into_owned());
+    if lmeta.is_symlink() {
+        match fs::metadata(&path) {
+            Ok(tmeta) if tmeta.is_file() && tmeta.len() == 0 => {
+                Some(PackedRefsIssue::Empty { path: shown_path() })
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Some(PackedRefsIssue::DanglingSymlink { path: shown_path() })
+            }
+            _ => None,
+        }
+    } else if lmeta.is_file() && lmeta.len() == 0 {
+        Some(PackedRefsIssue::Empty { path: shown_path() })
+    } else {
+        None
+    }
+}
+
+/// Checks `<common_dir>/packed-refs` and looks again before reporting, so a concurrent rewrite
+/// (via `packed-refs.lock` or `packed-refs.new`) does not cause a false alarm.
+///
+/// Returns `(issue, recovered)`. `recovered` is `true` when `packed-refs` initially looked
+/// empty/dangling and then had content (or disappeared) on re-check.
+fn check_packed_refs_with_recheck(
+    common_dir: &Path,
+    redact: bool,
+) -> (Option<PackedRefsIssue>, bool) {
+    if inspect_packed_refs(common_dir, redact).is_none() {
+        return (None, false);
+    }
+
+    let lock_path = common_dir.join("packed-refs.lock");
+    let new_path = common_dir.join("packed-refs.new");
+    let rewriting =
+        || fs::symlink_metadata(&lock_path).is_ok() || fs::symlink_metadata(&new_path).is_ok();
+
+    if rewriting() {
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(10));
+            if inspect_packed_refs(common_dir, redact).is_none() {
+                return (None, true);
+            }
+            if !rewriting() {
+                break;
+            }
+        }
+    } else {
+        thread::yield_now();
+    }
+
+    match inspect_packed_refs(common_dir, redact) {
+        Some(issue) => (Some(issue), false),
+        None => (None, true),
+    }
+}
+
 fn inspect_store_stashes(
     runner: &GitRunner,
     entry_dir: &Path,
     common_dir: &Path,
     worktrees: &[WorktreeReport],
 ) -> Result<usize, GitError> {
+    let reftable = is_reftable_store(common_dir);
+
+    // Reject non-regular files (such as FIFOs) at refs/stash or logs/refs/stash before
+    // invoking Git so we never block on them.
+    if !reftable {
+        if let Ok(meta) = fs::symlink_metadata(common_dir.join("refs").join("stash"))
+            && !meta.is_file()
+            && !meta.is_symlink()
+        {
+            return Err(GitError::MalformedOutput("damaged refs/stash"));
+        }
+        if matches!(
+            inspect_stash_log(common_dir),
+            StashLogState::UnreadableOrSpecial
+        ) {
+            return Err(GitError::MalformedOutput("unreadable stash log"));
+        }
+    }
+
     // `entry_dir` may be a bare repository, or a folder whose `.git` file only points at one.
     let stash_wt = worktrees
         .iter()
@@ -1843,9 +2147,43 @@ fn inspect_store_stashes(
         })
         .and_then(|wt| wt.canon_path.as_deref());
 
-    let count = if let Some(dir) = stash_wt {
-        let out = runner.run_bytes(dir, &["stash", "list"])?;
-        parse_stash_list(&out)?
+    let list_stashes = || -> Result<usize, GitError> {
+        if let Some(dir) = stash_wt {
+            let out = runner.run_bytes(dir, &["stash", "list"])?;
+            parse_stash_list(&out)
+        } else {
+            let ref_out = runner.run_bytes(
+                entry_dir,
+                &["for-each-ref", "--format=%(refname)", "refs/stash"],
+            )?;
+            if !parse_bare_stash_ref(&ref_out)? {
+                Ok(0)
+            } else {
+                let cnt_out = runner.run_bytes(
+                    entry_dir,
+                    &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
+                )?;
+                parse_rev_list_count(&cnt_out)
+            }
+        }
+    };
+
+    let (count, saw_stash_ref) = if let Some(dir) = stash_wt {
+        if reftable {
+            let ref_out = runner.run_bytes(
+                entry_dir,
+                &["for-each-ref", "--format=%(refname)", "refs/stash"],
+            )?;
+            if !parse_bare_stash_ref(&ref_out)? {
+                (0, false)
+            } else {
+                let out = runner.run_bytes(dir, &["stash", "list"])?;
+                (parse_stash_list(&out)?, true)
+            }
+        } else {
+            let out = runner.run_bytes(dir, &["stash", "list"])?;
+            (parse_stash_list(&out)?, false)
+        }
     } else {
         // No checkout to run in: `git stash list` requires a worktree,
         // so inspect `refs/stash` directly using read-only plumbing commands.
@@ -1854,20 +2192,41 @@ fn inspect_store_stashes(
             &["for-each-ref", "--format=%(refname)", "refs/stash"],
         )?;
         if !parse_bare_stash_ref(&ref_out)? {
-            0
+            (0, false)
         } else {
             let cnt_out = runner.run_bytes(
                 entry_dir,
                 &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
             )?;
-            parse_rev_list_count(&cnt_out)?
+            (parse_rev_list_count(&cnt_out)?, true)
         }
     };
 
-    if count == 0 {
-        verify_no_damaged_stash_ref(runner, entry_dir, common_dir)?;
+    if count > 0 {
+        return Ok(count);
     }
-    Ok(count)
+
+    if saw_stash_ref {
+        // `for-each-ref refs/stash` saw `refs/stash`, yet no stash was listed.
+        // Look again before reporting in case of a concurrent stash change.
+        let retry = list_stashes()?;
+        if retry > 0 {
+            return Ok(retry);
+        }
+        if git_resolves_commit(runner, entry_dir, "refs/stash") {
+            return Err(GitError::MalformedOutput(
+                "refs/stash resolves without stash log entries",
+            ));
+        }
+    }
+
+    if !reftable
+        && let Some(retry) =
+            verify_no_damaged_stash_ref(runner, entry_dir, common_dir, &list_stashes)?
+    {
+        return Ok(retry);
+    }
+    Ok(0)
 }
 
 /// Whether `component` is a valid single `/`-separated component of a Git branch ref name.
@@ -1996,61 +2355,99 @@ fn git_is_symbolic_ref(runner: &GitRunner, dir: &Path, rev: &str) -> bool {
         .is_some_and(|out| out.status.success() && parse_symbolic_ref(&out.stdout).is_ok())
 }
 
-/// Confirms that `<common_dir>/refs/stash` is not a damaged or unreadable file hidden behind
-/// a zero-stash result from `git stash list` or `git for-each-ref refs/stash`.
+/// Confirms that `<common_dir>/refs/stash`, `<common_dir>/packed-refs`, and
+/// `<common_dir>/logs/refs/stash` do not hide a stash or a damaged stash ref behind a
+/// zero-stash result from `git stash list` or `git for-each-ref refs/stash`.
+///
+/// Ordinary repositories without stashes start zero additional Git processes: neither loose
+/// file exists and sorted `packed-refs` is checked by bounded binary search. Returns
+/// `Ok(Some(n))` if a concurrent stash creation is observed on re-check.
 fn verify_no_damaged_stash_ref(
     runner: &GitRunner,
     entry_dir: &Path,
     common_dir: &Path,
-) -> Result<(), GitError> {
+    list_stashes: &dyn Fn() -> Result<usize, GitError>,
+) -> Result<Option<usize>, GitError> {
     let stash_path = common_dir.join("refs").join("stash");
-    let meta = match fs::symlink_metadata(&stash_path) {
-        Ok(meta) => meta,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(());
+    let mut suspicious_stash_ref = false;
+    match fs::symlink_metadata(&stash_path) {
+        Ok(meta) if meta.is_symlink() => {
+            suspicious_stash_ref = true;
         }
+        Ok(_) => match read_pointer_file(&stash_path) {
+            Ok(None) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                if !git_resolves_commit(runner, entry_dir, "refs/stash")
+                    && fs::symlink_metadata(&stash_path).is_ok()
+                {
+                    return Err(GitError::MalformedOutput("unreadable refs/stash"));
+                }
+                suspicious_stash_ref = true;
+            }
+            Err(_) => {
+                // Non-regular file (FIFO, socket, device, directory) or >1 MiB: never pass to Git.
+                if fs::symlink_metadata(&stash_path).is_ok() {
+                    return Err(GitError::MalformedOutput("damaged refs/stash"));
+                }
+            }
+            Ok(Some(bytes)) => {
+                if is_valid_symref_contents(&bytes)
+                    || (bytes.starts_with(b"ref:")
+                        && git_is_symbolic_ref(runner, entry_dir, "refs/stash"))
+                    || git_resolves_commit(runner, entry_dir, "refs/stash")
+                {
+                    suspicious_stash_ref = true;
+                } else if fs::symlink_metadata(&stash_path).is_ok() {
+                    return Err(GitError::MalformedOutput("damaged refs/stash"));
+                }
+            }
+        },
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
         Err(_) => return Err(GitError::MalformedOutput("unreadable refs/stash")),
-    };
-    if meta.is_symlink() {
-        return Ok(());
     }
-    match read_pointer_file(&stash_path) {
-        Ok(None) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            if !git_resolves_commit(runner, entry_dir, "refs/stash")
-                && fs::symlink_metadata(&stash_path).is_ok()
-            {
-                Err(GitError::MalformedOutput("unreadable refs/stash"))
-            } else {
-                Ok(())
-            }
+
+    let log_state = inspect_stash_log(common_dir);
+    if matches!(log_state, StashLogState::UnreadableOrSpecial) {
+        return Err(GitError::MalformedOutput("unreadable stash log"));
+    }
+
+    if !suspicious_stash_ref
+        && (!matches!(log_state, StashLogState::Missing)
+            || packed_refs_may_contain_stash(&common_dir.join("packed-refs")))
+    {
+        suspicious_stash_ref = true;
+    }
+
+    if !suspicious_stash_ref && matches!(log_state, StashLogState::Missing) {
+        return Ok(None);
+    }
+
+    let resolves = git_resolves_commit(runner, entry_dir, "refs/stash");
+    if resolves || matches!(log_state, StashLogState::NonEmpty) {
+        let retry = list_stashes()?;
+        if retry > 0 {
+            return Ok(Some(retry));
         }
-        Err(_) => {
-            // Non-regular file (FIFO, socket, device, directory) or >1 MiB: never pass to Git.
-            if fs::symlink_metadata(&stash_path).is_ok() {
-                Err(GitError::MalformedOutput("damaged refs/stash"))
-            } else {
-                Ok(())
-            }
+        if git_resolves_commit(runner, entry_dir, "refs/stash") {
+            return Err(GitError::MalformedOutput(
+                "refs/stash resolves without stash log entries",
+            ));
         }
-        Ok(Some(bytes)) => {
-            if is_valid_symref_contents(&bytes) {
-                return Ok(());
+        match inspect_stash_log(common_dir) {
+            StashLogState::NonEmpty => {
+                return Err(GitError::MalformedOutput(
+                    "stash log has entries without resolvable refs/stash",
+                ));
             }
-            if bytes.starts_with(b"ref:") && git_is_symbolic_ref(runner, entry_dir, "refs/stash") {
-                return Ok(());
+            StashLogState::UnreadableOrSpecial => {
+                return Err(GitError::MalformedOutput("unreadable stash log"));
             }
-            if git_resolves_commit(runner, entry_dir, "refs/stash") {
-                return Ok(());
-            }
-            if fs::symlink_metadata(&stash_path).is_ok() {
-                Err(GitError::MalformedOutput("damaged refs/stash"))
-            } else {
-                Ok(())
-            }
+            StashLogState::Missing | StashLogState::Empty => {}
         }
     }
+
+    Ok(None)
 }
 
 #[derive(Default)]
@@ -3343,21 +3740,39 @@ fn audit_store(
     // 4. Local branch enumeration and reachability against cached remotes
     let mut branches: Vec<BranchOverview> = Vec::new();
     let mut branch_list_failed = false;
+    let mut for_each_ref_failed = false;
+    let mut packed_refs_issue: Option<PackedRefsIssue> = None;
     let mut unreadable_branch_dirs: Vec<PathBuf> = Vec::new();
     let mut branch_lookup: BTreeMap<String, (BranchMeta, OutsideCachedCount)> = BTreeMap::new();
-    let branch_rows_res = runner
-        .run_bytes(
-            entry_dir,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%09%(upstream:short)%09%(committerdate:unix)%00",
-                "refs/heads",
-            ],
-        )
-        .and_then(|bytes| parse_for_each_ref_branches_with_committer(&bytes));
+    let list_branches = || {
+        runner
+            .run_bytes(
+                entry_dir,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%09%(upstream:short)%09%(committerdate:unix)%00",
+                    "refs/heads",
+                ],
+            )
+            .and_then(|bytes| parse_for_each_ref_branches_with_committer(&bytes))
+    };
+    let mut branch_rows_res = list_branches();
+    if branch_rows_res.is_ok() {
+        let (issue, recovered) = check_packed_refs_with_recheck(common_dir, opts.redact);
+        if recovered {
+            branch_rows_res = list_branches();
+            if branch_rows_res.is_ok() {
+                let (recheck_issue, _) = check_packed_refs_with_recheck(common_dir, opts.redact);
+                packed_refs_issue = recheck_issue;
+            }
+        } else {
+            packed_refs_issue = issue;
+        }
+    }
 
     match branch_rows_res {
         Err(_) => {
+            for_each_ref_failed = true;
             branch_list_failed = true;
             findings.push(
                 Finding::simple(
@@ -3372,6 +3787,18 @@ fn audit_store(
             let listed_refs: BTreeSet<String> =
                 rows.iter().map(|row| row.full_ref.clone()).collect();
             let disk_scan = scan_branch_files_on_disk(runner, entry_dir, common_dir, &listed_refs);
+            if let Some(issue) = packed_refs_issue.clone() {
+                branch_list_failed = true;
+                findings.push(
+                    Finding::simple(
+                        EvidenceCode::GitCommandFailed,
+                        Severity::Unknown,
+                        Certainty::Unavailable,
+                    )
+                    .with_failure(FailureContext::BranchListCheck)
+                    .with_packed_refs_issue(issue),
+                );
+            }
             unreadable_branch_dirs = disk_scan.unreadable_dirs;
             if !unreadable_branch_dirs.is_empty() {
                 branch_list_failed = true;
@@ -3613,6 +4040,14 @@ fn audit_store(
                     .map(|(_, v)| v)
             })
         };
+        let branch_may_be_hidden = |wt_br_ref: Option<&str>, branch_damaged: bool| {
+            branch_damaged
+                || packed_refs_issue.is_some()
+                || for_each_ref_failed
+                || wt_br_ref.is_some_and(|r| {
+                    is_under_unreadable_dir(common_dir, r, &unreadable_branch_dirs)
+                })
+        };
         for (wtr, (wt_br_ref, head_unborn, branch_damaged)) in
             worktrees.iter_mut().zip(wt_branch_refs)
         {
@@ -3620,6 +4055,7 @@ fn audit_store(
                 continue;
             }
             let matched_branch = wt_br_ref.as_deref().and_then(lookup_branch);
+            let hidden = branch_may_be_hidden(wt_br_ref.as_deref(), branch_damaged);
             if wtr.stale {
                 // Only the recorded branch name; there are no files or commits to count.
                 if let Some((meta, outside)) = matched_branch {
@@ -3629,15 +4065,20 @@ fn audit_store(
                     {
                         wtr.head = WorktreeHead::Branch(meta.clone());
                     }
-                } else if branch_damaged && !branch_list_failed {
-                    wtr.findings.push(
-                        Finding::simple(
-                            EvidenceCode::GitCommandFailed,
-                            Severity::Unknown,
-                            Certainty::Unavailable,
-                        )
-                        .with_failure(FailureContext::BranchCommitCheck),
-                    );
+                } else {
+                    if head_unborn && hidden {
+                        wtr.head = WorktreeHead::NotApplicable;
+                    }
+                    if branch_damaged && !branch_list_failed {
+                        wtr.findings.push(
+                            Finding::simple(
+                                EvidenceCode::GitCommandFailed,
+                                Severity::Unknown,
+                                Certainty::Unavailable,
+                            )
+                            .with_failure(FailureContext::BranchCommitCheck),
+                        );
+                    }
                 }
                 continue;
             }
@@ -3654,12 +4095,7 @@ fn audit_store(
                         }
                     };
                 }
-            } else if head_unborn
-                && !branch_damaged
-                && !wt_br_ref.as_deref().is_some_and(|r| {
-                    is_under_unreadable_dir(common_dir, r, &unreadable_branch_dirs)
-                })
-            {
+            } else if head_unborn && !hidden {
                 wtr.head = WorktreeHead::Unborn;
                 wtr.outside_cached = OutsideCachedCount::NotApplicable;
             } else {
@@ -3893,5 +4329,93 @@ mod tests {
         let bounded = safe_branch_label(&long);
         assert!(bounded.ends_with("..."));
         assert_eq!(bounded.chars().count(), 123);
+    }
+
+    #[test]
+    fn packed_refs_may_contain_stash_handles_small_large_sorted_unsorted_and_special() {
+        use super::packed_refs_may_contain_stash;
+        use std::fmt::Write as _;
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        let oid = "1111111111111111111111111111111111111111";
+
+        // Missing, empty, header-only
+        assert!(!packed_refs_may_contain_stash(&at("missing")));
+        fs::write(at("empty"), "").unwrap();
+        assert!(!packed_refs_may_contain_stash(&at("empty")));
+        fs::write(
+            at("header-only"),
+            "# pack-refs with: peeled fully-peeled sorted \n",
+        )
+        .unwrap();
+        assert!(!packed_refs_may_contain_stash(&at("header-only")));
+
+        // Small files (sorted and unsorted)
+        fs::write(
+            at("small-with"),
+            format!("# pack-refs with: peeled fully-peeled sorted \n{oid} refs/heads/main\n{oid} refs/stash\n"),
+        )
+        .unwrap();
+        assert!(packed_refs_may_contain_stash(&at("small-with")));
+
+        fs::write(
+            at("small-without"),
+            format!("{oid} refs/heads/main\n{oid} refs/stas\n{oid} refs/stasha\n"),
+        )
+        .unwrap();
+        assert!(!packed_refs_may_contain_stash(&at("small-without")));
+
+        // Large sorted file (> 100 KB) with peeled tag lines: absent vs present at various spots
+        let build_large =
+            |include_stash: bool, before_count: usize, after_count: usize| -> String {
+                let mut s = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+                for i in 0..before_count {
+                    let _ = writeln!(s, "{oid} refs/heads/branch-{i:06}");
+                }
+                let _ = writeln!(s, "{oid} refs/stas");
+                let _ = writeln!(s, "^{oid}");
+                if include_stash {
+                    let _ = writeln!(s, "{oid} refs/stash");
+                }
+                let _ = writeln!(s, "{oid} refs/stasha");
+                for i in 0..after_count {
+                    let _ = writeln!(s, "{oid} refs/tags/tag-{i:06}");
+                    let _ = writeln!(s, "^{oid}");
+                }
+                s
+            };
+
+        fs::write(at("large-absent"), build_large(false, 2000, 2000)).unwrap();
+        assert!(!packed_refs_may_contain_stash(&at("large-absent")));
+
+        fs::write(at("large-middle"), build_large(true, 2000, 2000)).unwrap();
+        assert!(packed_refs_may_contain_stash(&at("large-middle")));
+
+        fs::write(at("large-start"), build_large(true, 0, 3000)).unwrap();
+        assert!(packed_refs_may_contain_stash(&at("large-start")));
+
+        fs::write(at("large-end"), build_large(true, 3000, 0)).unwrap();
+        assert!(packed_refs_may_contain_stash(&at("large-end")));
+
+        // Large unsorted file conservatively returns true so the caller asks Git.
+        let mut unsorted = String::new();
+        for i in 0..500 {
+            let _ = writeln!(unsorted, "{oid} refs/heads/branch-{i:06}");
+        }
+        fs::write(at("large-unsorted"), unsorted).unwrap();
+        assert!(packed_refs_may_contain_stash(&at("large-unsorted")));
+
+        #[cfg(unix)]
+        {
+            let fifo = std::process::Command::new("mkfifo")
+                .arg(at("fifo"))
+                .status()
+                .unwrap();
+            assert!(fifo.success());
+            // Must return immediately without blocking on the FIFO.
+            assert!(packed_refs_may_contain_stash(&at("fifo")));
+        }
     }
 }

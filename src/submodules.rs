@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::audit::{
-    FolderId, MAX_RECORDED_PATH, folder_id, if_present, is_within_any_root, maybe_old_git_error,
-    named_git_dir, pointer_path, read_pointer_file, resolve_common_dir, resolve_forgiving,
+    FolderId, MAX_RECORDED_PATH, folder_id, gitdir_line, if_present, is_within_any_root,
+    maybe_old_git_error, named_git_dir, pointer_path, read_pointer_file, resolve_common_dir,
+    resolve_forgiving,
 };
-use crate::collectors::{is_same_dir, is_within_root};
+use crate::collectors::{canonical_or_ancestor_path, is_same_dir, is_within_root};
 use crate::git::{GitError, GitRunner, parse_config_path};
 use crate::model::{Certainty, EvidenceCode, FailureContext, Finding, Severity};
 
@@ -25,11 +26,58 @@ const MAX_SUBMODULE_NESTING: usize = 16;
 /// Maximum directories visited while walking `modules/` trees for one store.
 const MAX_MODULES_DIRS_VISITED: usize = 4096;
 
+/// Whether `dir_uid` is accepted by Git's `safe.directory` ownership rule on Unix for
+/// effective user `euid` and optional `sudo_uid` (from `SUDO_UID` when running as root).
+pub(crate) fn is_owned_by_effective_user(dir_uid: u32, euid: u32, sudo_uid: Option<u32>) -> bool {
+    if dir_uid == euid {
+        return true;
+    }
+    euid == 0 && sudo_uid == Some(dir_uid)
+}
+
+#[cfg(unix)]
+fn parse_sudo_uid(val: Option<&OsStr>) -> Option<u32> {
+    let text = val?.to_str()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok()
+}
+
+/// Checks ownership of the resolved Git directory before invoking Git with `GIT_DIR` set
+/// (which bypasses Git's own `safe.directory` ownership check). Uses `stat` only, costing
+/// zero extra Git processes.
+fn git_dir_owned_by_current_user(git_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::metadata(git_dir) else {
+            return false;
+        };
+        let euid = unsafe { libc::geteuid() };
+        let sudo_uid = if euid == 0 {
+            parse_sudo_uid(std::env::var_os("SUDO_UID").as_deref())
+        } else {
+            None
+        };
+        is_owned_by_effective_user(meta.uid(), euid, sudo_uid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = git_dir;
+        true
+    }
+}
+
 /// A candidate submodule Git directory found under `<common_dir>/modules` or
-/// `<common_dir>/worktrees/<id>/modules`, paired with the followed checkout outside the scan
-/// roots (if any) that owns that `modules/` directory.
+/// `<common_dir>/worktrees/<id>/modules`, paired with:
+/// - `owner_checkout`: the confirmed checkout that owns that `modules/` directory (whether
+///   inside or outside the scan roots), used to recognize unreadable in-root submodules;
+/// - `outside_checkout`: the followed checkout outside the scan roots (if any), used to
+///   follow live outside submodules.
 struct ModuleCandidate {
     git_dir: PathBuf,
+    owner_checkout: Option<PathBuf>,
     outside_checkout: Option<PathBuf>,
 }
 
@@ -59,7 +107,8 @@ fn symlink_meta_if_present(path: &Path) -> io::Result<Option<fs::Metadata>> {
 /// rather than a plain intermediate namespace folder such as `modules/libs` for `libs/foo`.
 ///
 /// Propagates permission and I/O errors so an unreadable candidate directory is never
-/// silently skipped.
+/// silently skipped. A folder containing both `objects/` and `refs/` directories is treated
+/// as a (possibly half-deleted) Git directory even if `HEAD` and `config` are gone.
 fn is_git_dir_candidate(dir: &Path) -> io::Result<bool> {
     let is_file_or_link =
         |name: &str| -> io::Result<bool> {
@@ -72,16 +121,14 @@ fn is_git_dir_candidate(dir: &Path) -> io::Result<bool> {
 
     let has_head = is_file_or_link("HEAD")?;
     let has_config = is_file_or_link("config")?;
-    if !has_head && !has_config {
-        return Ok(false);
-    }
     let has_objects = is_dir_entry("objects")?;
     let has_refs = is_dir_entry("refs")?;
     let has_commondir = is_file_or_link("commondir")?;
 
     Ok(
         (has_head && (has_objects || has_refs || has_commondir || has_config))
-            || (has_config && (has_objects || has_refs)),
+            || (has_config && (has_objects || has_refs))
+            || (has_objects && has_refs),
     )
 }
 
@@ -178,8 +225,10 @@ fn worktree_checkout_dir(wt_admin_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Returns `Some(checkout)` only when `checkout` lies outside every scanned root.
-fn outside_only(checkout: Option<PathBuf>, canon_roots: &[PathBuf]) -> Option<PathBuf> {
-    checkout.filter(|dir| !is_within_any_root(dir, canon_roots))
+fn outside_only(checkout: Option<&Path>, canon_roots: &[PathBuf]) -> Option<PathBuf> {
+    checkout
+        .filter(|dir| !is_within_any_root(dir, canon_roots))
+        .map(Path::to_path_buf)
 }
 
 struct WalkBudget<'a> {
@@ -219,6 +268,7 @@ impl<'a> WalkBudget<'a> {
         &mut self,
         modules_dir: &Path,
         nesting: usize,
+        owner_checkout: Option<&Path>,
         outside_checkout: Option<&Path>,
     ) {
         let lmeta = match symlink_meta_if_present(modules_dir) {
@@ -243,7 +293,7 @@ impl<'a> WalkBudget<'a> {
         } else if !lmeta.is_dir() {
             return;
         }
-        self.walk_modules_dir(modules_dir, 0, nesting, outside_checkout);
+        self.walk_modules_dir(modules_dir, 0, nesting, owner_checkout, outside_checkout);
     }
 
     fn walk_modules_dir(
@@ -251,6 +301,7 @@ impl<'a> WalkBudget<'a> {
         dir: &Path,
         depth: usize,
         nesting: usize,
+        owner_checkout: Option<&Path>,
         outside_checkout: Option<&Path>,
     ) {
         if depth > MAX_MODULES_DIR_DEPTH
@@ -327,6 +378,7 @@ impl<'a> WalkBudget<'a> {
                         } else {
                             self.out.candidates.push(ModuleCandidate {
                                 git_dir: canon,
+                                owner_checkout: owner_checkout.map(Path::to_path_buf),
                                 outside_checkout: outside_checkout.map(Path::to_path_buf),
                             });
                         }
@@ -336,7 +388,13 @@ impl<'a> WalkBudget<'a> {
                     }
                 },
                 Ok(false) => {
-                    self.walk_modules_dir(&path, depth + 1, nesting, outside_checkout);
+                    self.walk_modules_dir(
+                        &path,
+                        depth + 1,
+                        nesting,
+                        owner_checkout,
+                        outside_checkout,
+                    );
                 }
             }
         }
@@ -346,24 +404,58 @@ impl<'a> WalkBudget<'a> {
         &mut self,
         common_dir: &Path,
         store_dirs: &[PathBuf],
+        inherited_owner: Option<&Path>,
         inherited_outside: Option<&Path>,
         nesting: usize,
     ) {
-        let main_outside =
-            outside_only(main_checkout_dir(common_dir, store_dirs), self.canon_roots)
-                .or_else(|| inherited_outside.map(Path::to_path_buf));
+        let main_owner = main_checkout_dir(common_dir, store_dirs)
+            .or_else(|| inherited_owner.map(Path::to_path_buf));
+        let main_outside = outside_only(main_owner.as_deref(), self.canon_roots)
+            .or_else(|| inherited_outside.map(Path::to_path_buf));
         self.walk_modules_root(
             &common_dir.join("modules"),
             nesting,
+            main_owner.as_deref(),
             main_outside.as_deref(),
         );
 
         let worktrees_dir = common_dir.join("worktrees");
-        let meta = match symlink_meta_if_present(&worktrees_dir) {
-            Ok(Some(meta)) if !meta.is_symlink() && meta.is_dir() => meta,
-            _ => return,
+        match symlink_meta_if_present(&worktrees_dir) {
+            Ok(None) => return,
+            Err(_) => return,
+            Ok(Some(lmeta)) => {
+                if lmeta.is_symlink() {
+                    // Follow symlinked `<common_dir>/worktrees` as Git and
+                    // `scan_worktree_records_on_disk` do. Report a dangling symlink here
+                    // (since `scan_worktree_records_on_disk` ignores `NotFound`), while
+                    // letting `scan_worktree_records_on_disk` report `ELOOP`/unreadable
+                    // targets once without duplicating.
+                    match fs::metadata(&worktrees_dir) {
+                        Ok(meta) if meta.is_dir() => {}
+                        Ok(_) => return,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::NotFound | ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            self.out.inaccessible += 1;
+                            return;
+                        }
+                        Err(_) => return,
+                    }
+                } else if !lmeta.is_dir() {
+                    return;
+                }
+            }
+        }
+
+        let Some(wt_dir_id) = folder_id(&worktrees_dir) else {
+            return;
         };
-        let _ = meta;
+        if !self.visited.insert(wt_dir_id) {
+            return;
+        }
 
         let rd = match fs::read_dir(&worktrees_dir) {
             Ok(rd) => rd,
@@ -398,29 +490,45 @@ impl<'a> WalkBudget<'a> {
             } else if !ft.is_dir() {
                 continue;
             }
-            let wt_outside = outside_only(worktree_checkout_dir(&path), self.canon_roots);
-            self.walk_modules_root(&path.join("modules"), nesting, wt_outside.as_deref());
+            let wt_owner = worktree_checkout_dir(&path);
+            let wt_outside = outside_only(wt_owner.as_deref(), self.canon_roots);
+            self.walk_modules_root(
+                &path.join("modules"),
+                nesting,
+                wt_owner.as_deref(),
+                wt_outside.as_deref(),
+            );
         }
     }
 }
 
 /// Result of checking whether a submodule Git directory has a live checkout at `core.worktree`.
 pub(crate) enum LiveCheckout {
-    /// `core.worktree` is unset, missing, empty, or no longer points back to this Git dir.
+    /// `core.worktree` is unset, missing, empty, or holds a readable `.git` pointing elsewhere.
     None,
     /// A real checkout folder exists at `canon_wt` and its `.git` points back to this Git dir.
     Live(PathBuf),
-    /// `core.worktree` points to an existing folder at `canon_wt`, but its `.git` entry could
-    /// not be read (permission or I/O error).
+    /// `core.worktree` points to a folder whose existence, canonical path, or `.git` entry
+    /// could not be confirmed safely (permission error, symlink loop, oversized/malformed
+    /// `.git`, dangling pointer, or failed canonicalisation).
     Unreadable(PathBuf),
 }
 
 /// Checks whether `git_dir` currently has a real checkout folder on disk at its configured
 /// `core.worktree` whose `.git` points back to `git_dir`.
+///
+/// Only a missing folder, missing `.git`, or a readable `.git` that points elsewhere counts as
+/// `LiveCheckout::None`. Any permission error, symlink loop, malformed/oversized `.git`,
+/// dangling pointer, or failed canonicalisation returns `LiveCheckout::Unreadable`.
 pub(crate) fn live_checkout_dir(
     runner: &GitRunner,
     git_dir: &Path,
 ) -> Result<LiveCheckout, GitError> {
+    if !git_dir_owned_by_current_user(git_dir) {
+        return Err(GitError::MalformedOutput(
+            "git directory owned by another user",
+        ));
+    }
     let mod_runner = runner.with_worktree_override(git_dir);
     let out = match mod_runner.run_bytes(
         git_dir,
@@ -448,27 +556,74 @@ pub(crate) fn live_checkout_dir(
     } else {
         git_dir.join(raw_path)
     };
-    let meta = match if_present(fs::metadata(&wt_path)) {
-        Ok(Some(meta)) if meta.is_dir() => meta,
-        Ok(_) => return Ok(LiveCheckout::None),
-        Err(_) => return Ok(LiveCheckout::Unreadable(wt_path)),
-    };
-    let _ = meta;
+    let normalized_wt = || canonical_or_ancestor_path(&resolve_forgiving(git_dir, &wt_path));
+
+    // Check `symlink_metadata` first so a dangling symlink or symlink loop at `wt_path` is
+    // distinguished from a genuinely missing folder.
+    match if_present(fs::symlink_metadata(&wt_path)) {
+        Ok(None) => return Ok(LiveCheckout::None),
+        Err(_) => return Ok(LiveCheckout::Unreadable(normalized_wt())),
+        Ok(Some(lmeta)) => {
+            if lmeta.is_symlink() {
+                match fs::metadata(&wt_path) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Ok(LiveCheckout::None),
+                    Err(_) => return Ok(LiveCheckout::Unreadable(normalized_wt())),
+                }
+            } else if !lmeta.is_dir() {
+                return Ok(LiveCheckout::None);
+            }
+        }
+    }
+
     let Ok(canon_wt) = fs::canonicalize(&wt_path) else {
-        return Ok(LiveCheckout::Unreadable(wt_path));
+        return Ok(LiveCheckout::Unreadable(normalized_wt()));
     };
     if is_same_dir(&canon_wt, git_dir) {
         return Ok(LiveCheckout::None);
     }
-    match if_present(fs::symlink_metadata(canon_wt.join(".git"))) {
+
+    let dot_git = canon_wt.join(".git");
+    let dot_meta = match if_present(fs::symlink_metadata(&dot_git)) {
         Ok(None) => return Ok(LiveCheckout::None),
         Err(_) => return Ok(LiveCheckout::Unreadable(canon_wt)),
-        Ok(Some(_)) => {}
+        Ok(Some(meta)) => meta,
+    };
+
+    let effective_meta = if dot_meta.is_symlink() {
+        match fs::metadata(&dot_git) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(LiveCheckout::Unreadable(canon_wt)),
+        }
+    } else {
+        dot_meta
+    };
+
+    if effective_meta.is_dir() {
+        return match fs::canonicalize(&dot_git) {
+            Ok(pointed) if is_same_dir(&pointed, git_dir) => Ok(LiveCheckout::Live(canon_wt)),
+            Ok(_) => Ok(LiveCheckout::None),
+            Err(_) => Ok(LiveCheckout::Unreadable(canon_wt)),
+        };
     }
-    match named_git_dir(&canon_wt) {
+
+    if !effective_meta.is_file() {
+        return Ok(LiveCheckout::Unreadable(canon_wt));
+    }
+
+    let bytes = match read_pointer_file(&dot_git) {
+        Ok(None) => return Ok(LiveCheckout::None),
+        Ok(Some(bytes)) => bytes,
+        Err(_) => return Ok(LiveCheckout::Unreadable(canon_wt)),
+    };
+    let Some(rel_or_abs) = gitdir_line(&bytes) else {
+        return Ok(LiveCheckout::Unreadable(canon_wt));
+    };
+    let target = canon_wt.join(rel_or_abs);
+    match fs::canonicalize(&target) {
         Ok(pointed) if is_same_dir(&pointed, git_dir) => Ok(LiveCheckout::Live(canon_wt)),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(LiveCheckout::Unreadable(canon_wt)),
-        _ => Ok(LiveCheckout::None),
+        Ok(_) => Ok(LiveCheckout::None),
+        Err(_) => Ok(LiveCheckout::Unreadable(canon_wt)),
     }
 }
 
@@ -487,6 +642,60 @@ fn is_allowed_outside_submodule(
         && !is_same_dir(live_wt, parent_wt)
 }
 
+/// Whether `wt_path` inside a scanned root lies under a folder name that discovery skips
+/// (`exclude_dirs`, `.git`, or a rebuildable cache ancestor like `node_modules`).
+fn is_skipped_in_root_checkout(
+    wt_path: &Path,
+    owner_checkout: &Path,
+    rebuildable: &BTreeSet<String>,
+    exclude_dirs: &[String],
+) -> bool {
+    let Ok(rel) = wt_path.strip_prefix(owner_checkout) else {
+        return true;
+    };
+    let components: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    for (idx, name) in components.iter().enumerate() {
+        if *name == ".git" || exclude_dirs.iter().any(|ex| ex == name) {
+            return true;
+        }
+        // Rebuildable cache directories (e.g. `node_modules`) are skipped as ancestors inside a
+        // checkout.
+        if idx + 1 < components.len() && rebuildable.contains(*name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an unreadable submodule checkout at `wt_path` should be reported as an unreadable
+/// checkout (exit 2) rather than skipped (as for `node_modules` or escaped `core.worktree`).
+fn is_reportable_unreadable_submodule(
+    wt_path: &Path,
+    cand: &ModuleCandidate,
+    canon_roots: &[PathBuf],
+    rebuildable: &BTreeSet<String>,
+    exclude_dirs: &[String],
+) -> bool {
+    if is_allowed_outside_submodule(wt_path, cand.outside_checkout.as_deref(), canon_roots) {
+        return true;
+    }
+    if is_within_any_root(wt_path, canon_roots)
+        && let Some(owner_wt) = cand.owner_checkout.as_deref()
+        && is_within_root(wt_path, owner_wt)
+        && !is_same_dir(wt_path, owner_wt)
+        && !is_skipped_in_root_checkout(wt_path, owner_wt, rebuildable, exclude_dirs)
+    {
+        return true;
+    }
+    false
+}
+
 enum ProbeOutcome {
     /// Already audited via a live folder, or a live checkout inside an excluded/unfollowed place.
     Skip,
@@ -497,9 +706,10 @@ enum ProbeOutcome {
     },
     /// Removed submodule ready to audit at its canonical common directory.
     Removed(PathBuf),
-    /// An outside submodule folder or its `.git` could not be read: report inaccessible AND
-    /// still audit `common_dir` as a removed submodule so commits in it are retained.
-    UnreadableOutside(PathBuf),
+    /// A submodule checkout folder or its `.git` could not be read: audit `common_dir` with
+    /// `SkippedUnreadableCheckout` (emits `inaccessible_path`, exit 2, never called removed)
+    /// while still reporting commits/branches/stashes in the Git directory.
+    UnreadableCheckout(PathBuf),
     /// Could not be opened or its config could not be read; also carries any nested submodule
     /// candidates found inside it so a broken outer submodule cannot hide a healthy inner one.
     Failed {
@@ -509,6 +719,7 @@ enum ProbeOutcome {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_candidate(
     runner: &GitRunner,
     cand: &ModuleCandidate,
@@ -516,18 +727,34 @@ fn probe_candidate(
     known_common_dirs: &BTreeSet<PathBuf>,
     known_ids: &BTreeSet<FolderId>,
     canon_roots: &[PathBuf],
+    rebuildable: &BTreeSet<String>,
+    exclude_dirs: &[String],
     nesting: usize,
 ) -> ProbeOutcome {
     let mod_dir = &cand.git_dir;
-    let mod_runner = runner.with_worktree_override(mod_dir);
     let walk_nested_on_failure = |dir: &Path| {
         let mut nested_budget =
             WalkBudget::new(owner_common_dir, known_common_dirs, known_ids, canon_roots);
         if nesting < MAX_SUBMODULE_NESTING {
-            nested_budget.walk_store_roots(dir, &[], cand.outside_checkout.as_deref(), nesting + 1);
+            nested_budget.walk_store_roots(
+                dir,
+                &[],
+                cand.owner_checkout.as_deref(),
+                cand.outside_checkout.as_deref(),
+                nesting + 1,
+            );
         }
         (nested_budget.out.candidates, nested_budget.out.inaccessible)
     };
+    if !git_dir_owned_by_current_user(mod_dir) {
+        let (nested_candidates, nested_inaccessible) = walk_nested_on_failure(mod_dir);
+        return ProbeOutcome::Failed {
+            maybe_old_git: false,
+            nested_candidates,
+            nested_inaccessible,
+        };
+    }
+    let mod_runner = runner.with_worktree_override(mod_dir);
     match resolve_common_dir(&mod_runner, mod_dir) {
         Err(ref err) => {
             let (nested_candidates, nested_inaccessible) = walk_nested_on_failure(mod_dir);
@@ -538,6 +765,17 @@ fn probe_candidate(
             }
         }
         Ok(sub_common_dir) => {
+            if !is_same_dir(&sub_common_dir, mod_dir)
+                && !git_dir_owned_by_current_user(&sub_common_dir)
+            {
+                let (nested_candidates, nested_inaccessible) =
+                    walk_nested_on_failure(&sub_common_dir);
+                return ProbeOutcome::Failed {
+                    maybe_old_git: false,
+                    nested_candidates,
+                    nested_inaccessible,
+                };
+            }
             if known_common_dirs.contains(&sub_common_dir)
                 || folder_id(&sub_common_dir).is_some_and(|id| known_ids.contains(&id))
             {
@@ -560,12 +798,14 @@ fn probe_candidate(
                 }
                 Ok(LiveCheckout::None) => ProbeOutcome::Removed(sub_common_dir),
                 Ok(LiveCheckout::Unreadable(wt_path)) => {
-                    if is_allowed_outside_submodule(
+                    if is_reportable_unreadable_submodule(
                         &wt_path,
-                        cand.outside_checkout.as_deref(),
+                        cand,
                         canon_roots,
+                        rebuildable,
+                        exclude_dirs,
                     ) {
-                        ProbeOutcome::UnreadableOutside(sub_common_dir)
+                        ProbeOutcome::UnreadableCheckout(sub_common_dir)
                     } else {
                         ProbeOutcome::Skip
                     }
@@ -586,11 +826,13 @@ fn probe_candidate(
 
 /// Result of expanding `stores_map` with removed and outside submodule repositories before auditing.
 pub(crate) struct SubmoduleExpansion {
-    /// Stores added as checkoutless removed submodules requiring `GIT_DIR`/`GIT_WORK_TREE` override.
+    /// Stores added as checkoutless/unreadable submodules requiring `GIT_DIR`/`GIT_WORK_TREE` override.
     pub override_stores: BTreeSet<PathBuf>,
     /// All canonical store paths confirmed to live under a parent's `modules/` directory
     /// (including already-discovered submodules reached via linked worktrees).
     pub submodule_stores: BTreeSet<PathBuf>,
+    /// Stores whose configured checkout folder or `.git` entry could not be read.
+    pub unreadable_checkout_stores: BTreeSet<PathBuf>,
     /// Live submodule checkout paths followed inside outside checkouts (so `--weight` skips
     /// nested submodule caches when measuring their parent).
     pub followed_checkouts: BTreeSet<PathBuf>,
@@ -611,6 +853,8 @@ pub(crate) fn expand_stores_with_submodules(
     runner: &GitRunner,
     stores_map: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
     canon_roots: &[PathBuf],
+    rebuildable: &BTreeSet<String>,
+    exclude_dirs: &[String],
     jobs: usize,
 ) -> SubmoduleExpansion {
     let mut known_common_dirs: BTreeSet<PathBuf> = stores_map.keys().cloned().collect();
@@ -620,27 +864,31 @@ pub(crate) fn expand_stores_with_submodules(
         .collect();
     let mut override_stores: BTreeSet<PathBuf> = BTreeSet::new();
     let mut submodule_stores: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unreadable_checkout_stores: BTreeSet<PathBuf> = BTreeSet::new();
     let mut followed_checkouts: BTreeSet<PathBuf> = BTreeSet::new();
     let mut store_errors: BTreeMap<PathBuf, Vec<Finding>> = BTreeMap::new();
     let mut seen_candidates: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_candidate_ids: BTreeSet<FolderId> = BTreeSet::new();
     let mut nesting_overflow = false;
 
-    let mut frontier: Vec<(PathBuf, Option<PathBuf>, usize)> = known_common_dirs
+    let mut frontier: Vec<(PathBuf, Option<PathBuf>, Option<PathBuf>, usize)> = known_common_dirs
         .iter()
         .cloned()
-        .map(|dir| (dir, None, 0usize))
+        .map(|dir| (dir, None, None, 0usize))
         .collect();
 
     while !frontier.is_empty() {
         let mut pending: Vec<(ModuleCandidate, PathBuf, usize)> = Vec::new();
-        for (common_dir, inherited_outside, nesting) in std::mem::take(&mut frontier) {
+        for (common_dir, inherited_owner, inherited_outside, nesting) in
+            std::mem::take(&mut frontier)
+        {
             let store_dirs = stores_map.get(&common_dir).cloned().unwrap_or_default();
             let mut budget =
                 WalkBudget::new(&common_dir, &known_common_dirs, &known_ids, canon_roots);
             budget.walk_store_roots(
                 &common_dir,
                 &store_dirs,
+                inherited_owner.as_deref(),
                 inherited_outside.as_deref(),
                 nesting,
             );
@@ -666,7 +914,7 @@ pub(crate) fn expand_stores_with_submodules(
             }
         }
 
-        let mut next_frontier: Vec<(PathBuf, Option<PathBuf>, usize)> = Vec::new();
+        let mut next_frontier: Vec<(PathBuf, Option<PathBuf>, Option<PathBuf>, usize)> = Vec::new();
         while !pending.is_empty() {
             let batch = std::mem::take(&mut pending);
             let outcomes: Vec<ProbeOutcome> = if jobs <= 1 || batch.len() <= 1 {
@@ -680,6 +928,8 @@ pub(crate) fn expand_stores_with_submodules(
                             &known_common_dirs,
                             &known_ids,
                             canon_roots,
+                            rebuildable,
+                            exclude_dirs,
                             *nesting,
                         )
                     })
@@ -705,6 +955,8 @@ pub(crate) fn expand_stores_with_submodules(
                                     &known_common_dirs,
                                     &known_ids,
                                     canon_roots,
+                                    rebuildable,
+                                    exclude_dirs,
                                     nesting,
                                 );
                                 if let Ok(mut guard) = slots.lock() {
@@ -735,7 +987,12 @@ pub(crate) fn expand_stores_with_submodules(
                             stores_map.insert(sub_common.clone(), vec![worktree_dir.clone()]);
                             submodule_stores.insert(sub_common.clone());
                             if nesting < MAX_SUBMODULE_NESTING {
-                                next_frontier.push((sub_common, Some(worktree_dir), nesting + 1));
+                                next_frontier.push((
+                                    sub_common,
+                                    Some(worktree_dir.clone()),
+                                    Some(worktree_dir),
+                                    nesting + 1,
+                                ));
                             } else {
                                 nesting_overflow = true;
                             }
@@ -750,6 +1007,7 @@ pub(crate) fn expand_stores_with_submodules(
                             if nesting < MAX_SUBMODULE_NESTING {
                                 next_frontier.push((
                                     sub_common,
+                                    cand.owner_checkout,
                                     cand.outside_checkout,
                                     nesting + 1,
                                 ));
@@ -758,23 +1016,17 @@ pub(crate) fn expand_stores_with_submodules(
                             }
                         }
                     }
-                    ProbeOutcome::UnreadableOutside(sub_common) => {
-                        store_errors
-                            .entry(owner.clone())
-                            .or_default()
-                            .push(Finding::simple(
-                                EvidenceCode::InaccessiblePath,
-                                Severity::Unknown,
-                                Certainty::Unavailable,
-                            ));
+                    ProbeOutcome::UnreadableCheckout(sub_common) => {
                         let id_new = folder_id(&sub_common).is_none_or(|id| known_ids.insert(id));
                         if id_new && known_common_dirs.insert(sub_common.clone()) {
                             stores_map.insert(sub_common.clone(), vec![sub_common.clone()]);
                             override_stores.insert(sub_common.clone());
                             submodule_stores.insert(sub_common.clone());
+                            unreadable_checkout_stores.insert(sub_common.clone());
                             if nesting < MAX_SUBMODULE_NESTING {
                                 next_frontier.push((
                                     sub_common,
+                                    cand.owner_checkout,
                                     cand.outside_checkout,
                                     nesting + 1,
                                 ));
@@ -826,8 +1078,49 @@ pub(crate) fn expand_stores_with_submodules(
     SubmoduleExpansion {
         override_stores,
         submodule_stores,
+        unreadable_checkout_stores,
         followed_checkouts,
         store_errors,
         nesting_overflow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_owned_by_effective_user;
+
+    #[test]
+    fn effective_user_ownership_matches_git_safe_directory_rule() {
+        // Non-root user: must match euid exactly; SUDO_UID is ignored.
+        assert!(is_owned_by_effective_user(1000, 1000, None));
+        assert!(is_owned_by_effective_user(1000, 1000, Some(2000)));
+        assert!(!is_owned_by_effective_user(2000, 1000, None));
+        assert!(!is_owned_by_effective_user(2000, 1000, Some(2000)));
+        assert!(!is_owned_by_effective_user(0, 1000, None));
+
+        // Root user: accepts root (0) and SUDO_UID, rejects any other UID.
+        assert!(is_owned_by_effective_user(0, 0, None));
+        assert!(is_owned_by_effective_user(0, 0, Some(1000)));
+        assert!(is_owned_by_effective_user(1000, 0, Some(1000)));
+        assert!(!is_owned_by_effective_user(2000, 0, Some(1000)));
+        assert!(!is_owned_by_effective_user(1000, 0, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_sudo_uid_accepts_only_valid_unsigned_decimal() {
+        use super::parse_sudo_uid;
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_sudo_uid(Some(OsStr::new("1000"))), Some(1000));
+        assert_eq!(parse_sudo_uid(Some(OsStr::new("0"))), Some(0));
+        assert_eq!(parse_sudo_uid(None), None);
+        assert_eq!(parse_sudo_uid(Some(OsStr::new(""))), None);
+        assert_eq!(parse_sudo_uid(Some(OsStr::new("-1"))), None);
+        assert_eq!(parse_sudo_uid(Some(OsStr::new("1000abc"))), None);
+        assert_eq!(
+            parse_sudo_uid(Some(OsStr::new("99999999999999999999"))),
+            None
+        );
     }
 }

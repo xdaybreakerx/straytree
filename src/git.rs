@@ -294,6 +294,15 @@ impl GitRunner {
         self.record(dir);
         let mut excludes_file = None;
         if args.first() == Some(&"status") {
+            if self
+                .worktree_override_dir
+                .as_deref()
+                .is_some_and(|ov| ov == dir)
+            {
+                return Err(GitError::MalformedOutput(
+                    "git status refused on checkoutless git directory",
+                ));
+            }
             let config = self.status_config(dir)?;
             if config.has_filter {
                 return Err(GitError::UnsafeFilter);
@@ -970,6 +979,9 @@ pub struct PorcelainWorktree {
     /// Never set by the parser: this entry is a Git directory (such as a removed submodule)
     /// without a checkout folder on disk.
     pub no_checkout: bool,
+    /// Never set by the parser: this submodule's configured checkout folder or `.git` entry
+    /// could not be read, so it must be reported as unreadable rather than removed.
+    pub unreadable_checkout: bool,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -1034,6 +1046,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 branch_damaged: false,
                 damaged_record_path: None,
                 no_checkout: false,
+                unreadable_checkout: false,
             });
             continue;
         }

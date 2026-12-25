@@ -865,9 +865,12 @@ fn store_anchor_worktree_index(st: &StoreReport) -> Option<usize> {
     if let Some(idx) = st.worktrees.iter().position(|w| w.folder_confirmed()) {
         return Some(idx);
     }
-    st.worktrees
-        .iter()
-        .position(|w| w.inspection == WorktreeInspection::SkippedNoCheckout)
+    st.worktrees.iter().position(|w| {
+        matches!(
+            w.inspection,
+            WorktreeInspection::SkippedNoCheckout | WorktreeInspection::SkippedUnreadableCheckout
+        )
+    })
 }
 
 fn render_aligned_rows(out: &mut String, rows: &[(String, String)]) {
@@ -2393,7 +2396,11 @@ fn write_repo(
         dir: dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
         bare: wt.is_none_or(|wt| wt.bare),
         no_checkout: wt.map_or(st.needs_worktree_override, |w| {
-            w.inspection == WorktreeInspection::SkippedNoCheckout
+            matches!(
+                w.inspection,
+                WorktreeInspection::SkippedNoCheckout
+                    | WorktreeInspection::SkippedUnreadableCheckout
+            )
         }),
         filtered,
         unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
@@ -2479,7 +2486,13 @@ fn write_repo(
     let head_width = column_width(heads.iter().map(String::as_str), 24);
     for ((row, label), head) in repo.worktrees.iter().zip(&labels).zip(&heads) {
         let own = match row.worktree {
-            Some(wt) if wt.inspection == WorktreeInspection::SkippedNoCheckout => {
+            Some(wt)
+                if matches!(
+                    wt.inspection,
+                    WorktreeInspection::SkippedNoCheckout
+                        | WorktreeInspection::SkippedUnreadableCheckout
+                ) =>
+            {
                 if anchor.is_some_and(|a| a.folder_confirmed()) {
                     repo_target()
                 } else {

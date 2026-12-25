@@ -2,8 +2,9 @@
 
 #![allow(dead_code)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use straytree::audit::{AuditOptions, audit_roots};
@@ -76,6 +77,22 @@ pub const HANG: &str = "exec sleep 30";
 
 /// Less than [`HANG`], so a scan that waits for the hung call cannot pass.
 const STOPPED_BY: Duration = Duration::from_secs(20);
+
+/// Writes an executable script through a child process. If the test wrote it itself, another
+/// test thread starting a program at that moment would hold the file open for writing too,
+/// and Linux would then refuse to run it ("Text file busy").
+pub fn write_script(path: &Path, script: impl AsRef<[u8]>) {
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.as_ref()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success(), "could not write {path:?}");
+}
 
 /// Runs a newly written fake Git once, before anything times it. macOS checks a new
 /// executable on its first run and the checks queue, so with many tests writing scripts

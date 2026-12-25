@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -116,12 +115,10 @@ impl Fixture {
     /// A `git` that does `action` instead where its folder and arguments match `pattern`.
     fn fake_git(&self, pattern: &str, action: &str) -> PathBuf {
         let wrapper = self.root.join("git-wrapper");
-        fs::write(
+        common::write_script(
             &wrapper,
             format!("#!/bin/sh\ncase \"$PWD $*\" in {pattern}) {action};; esac\nexec git \"$@\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         wrapper
     }
 }
@@ -2481,8 +2478,7 @@ sys.stdout.buffer.write(b"\0\0".join(stanzas) + b"\0\0")
 esac
 exec git "$@"
 "#;
-    fs::write(&wrapper, script).unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&wrapper, script);
     wrapper
 }
 

@@ -167,8 +167,7 @@ exec "{real_git}" "$@"
 "#,
         real_git = real_git.display(),
     );
-    fs::write(&shim_path, script).unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&shim_path, script);
     shim_path
 }
 
@@ -184,8 +183,7 @@ exec "{real_git}" "$@"
         log = log_file.display(),
         real_git = real_git.display(),
     );
-    fs::write(&shim_path, script).unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&shim_path, script);
     shim_path
 }
 

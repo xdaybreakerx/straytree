@@ -1081,21 +1081,66 @@ fn unreadable_branch_of_a_missing_worktree_is_not_blamed_on_its_record() {
     let (code, json) = run_json(&fx.ws, &[]);
     assert_eq!(code, 2, "{json}");
     assert_eq!(json["collectors"]["git"], "incomplete");
-    let entry = json["stores"][0]["worktrees"]
+    let store = &json["stores"][0];
+    let feat = store["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["label"] == "feat")
+        .unwrap();
+    let entry = store["worktrees"]
         .as_array()
         .unwrap()
         .iter()
         .find(|w| w["path"].as_str() == wt.to_str())
         .unwrap();
-    assert!(entry.get("head").is_none(), "{entry}");
-    let findings = entry["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 2, "{entry}");
-    assert_eq!(findings[0]["code"], "stale_worktree_registration");
-    assert_eq!(findings[1]["failure_context"], "branch_commit_check");
+    assert_eq!(entry["head"]["kind"], "branch", "{entry}");
+    assert_eq!(entry["head"]["branch_id"], feat["branch_id"], "{entry}");
+    let wt_findings = entry["findings"].as_array().unwrap();
+    assert_eq!(wt_findings.len(), 1, "{entry}");
+    assert_eq!(wt_findings[0]["code"], "stale_worktree_registration");
+    let bcc: Vec<&Value> = all_findings(&json)
+        .into_iter()
+        .filter(|f| f["failure_context"] == "branch_commit_check")
+        .collect();
+    assert_eq!(bcc.len(), 1, "{json}");
+    assert_eq!(bcc[0]["branch"]["branch_id"], feat["branch_id"]);
+    assert_eq!(bcc[0]["branch"]["label"], "feat");
     assert!(
         all_findings(&json)
             .iter()
             .all(|f| f["failure_context"] != "worktree_record_check")
+    );
+}
+
+/// With a linked worktree Git still opens the repository, and lists the main checkout with an
+/// all-zero commit ID. That is not a branch without commits.
+#[test]
+fn damaged_head_of_the_main_checkout_is_named_and_not_called_unborn() {
+    let fx = Fixture::new();
+    let linked = fx.add_detached_worktree(&fx.ws.join("wt1"));
+    let head_path = fx.app.join(".git/HEAD");
+    fs::write(&head_path, "").unwrap();
+
+    let (code, json) = run_json(&fx.ws, &[]);
+    assert_eq!(code, 2, "{json}");
+    let entries = json["stores"][0]["worktrees"].as_array().unwrap();
+    let entry = |path: &Path| {
+        let found = entries.iter().find(|w| w["path"].as_str() == path.to_str());
+        found.unwrap_or_else(|| panic!("{path:?} missing: {json}"))
+    };
+    let main = entry(&fx.app);
+    assert!(main.get("head").is_none(), "{main}");
+    let rec = record_check_findings(main["findings"].as_array().unwrap());
+    assert_eq!(rec.len(), 1, "{main}");
+    assert_eq!(rec[0]["worktree_record"], head_path.to_str().unwrap());
+    assert!(
+        entry(&linked)["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "detached_tip_outside_cached_refs"),
+        "{json}"
     );
 }
 

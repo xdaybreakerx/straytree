@@ -250,8 +250,18 @@ fn symlink_meta_if_present(path: &Path) -> io::Result<Option<fs::Metadata>> {
     if_present(fs::symlink_metadata(path))
 }
 
-fn is_file_or_symlink(path: &Path) -> io::Result<bool> {
-    Ok(symlink_meta_if_present(path)?.is_some_and(|m| m.is_file() || m.is_symlink()))
+fn is_non_dir_entry(path: &Path) -> io::Result<bool> {
+    let Some(lmeta) = symlink_meta_if_present(path)? else {
+        return Ok(false);
+    };
+    if lmeta.is_symlink() {
+        // Symlink to a directory is a directory (e.g., a symlinked submodule), not a Git
+        // metadata file. Dangling/unreadable symlinks still count as non-dir so broken
+        // `HEAD`/`config`/`commondir` entries are not silently skipped.
+        Ok(!fs::metadata(path).is_ok_and(|m| m.is_dir()))
+    } else {
+        Ok(!lmeta.is_dir())
+    }
 }
 
 fn has_modules_entry(common_dir: &Path) -> bool {
@@ -500,24 +510,38 @@ fn is_git_dir_candidate(dir: &Path) -> io::Result<bool> {
     let is_dir = |name: &str| -> io::Result<bool> {
         Ok(if_present(fs::metadata(dir.join(name)))?.is_some_and(|m| m.is_dir()))
     };
-    let has_head = is_file_or_symlink(&dir.join("HEAD"))?;
-    let has_config = is_file_or_symlink(&dir.join("config"))?;
+    let has_head = is_non_dir_entry(&dir.join("HEAD"))?;
+    let has_config = is_non_dir_entry(&dir.join("config"))?;
     let has_objects = is_dir("objects")?;
     let has_refs = is_dir("refs")?;
-    let has_commondir = is_file_or_symlink(&dir.join("commondir"))?;
+    let has_commondir = is_non_dir_entry(&dir.join("commondir"))?;
     Ok(
         (has_head && (has_objects || has_refs || has_commondir || has_config))
-            || (has_config && (has_objects || has_refs))
-            || (has_objects && has_refs),
+            || (has_config && (has_objects || has_refs)),
     )
+}
+
+fn is_headless_objects_and_refs_dir(dir: &Path) -> io::Result<bool> {
+    let is_dir = |p: PathBuf| -> io::Result<bool> {
+        Ok(if_present(fs::metadata(p))?.is_some_and(|m| m.is_dir()))
+    };
+    let objects = dir.join("objects");
+    let refs = dir.join("refs");
+    if !is_dir(objects.clone())? || !is_dir(refs.clone())? {
+        return Ok(false);
+    }
+    let objects_looks_git = is_dir(objects.join("pack"))? || is_dir(objects.join("info"))?;
+    let refs_looks_git =
+        is_dir(refs.join("heads"))? || is_dir(refs.join("tags"))? || is_dir(refs.join("remotes"))?;
+    Ok(objects_looks_git && refs_looks_git)
 }
 
 fn is_submodule_git_dir(common_dir: &Path) -> bool {
     let is_parent_git = |parent: &Path| {
         is_git_dir_candidate(parent).unwrap_or(false)
             || (parent.parent().and_then(|p| p.file_name()) == Some(OsStr::new("worktrees"))
-                && is_file_or_symlink(&parent.join("HEAD")).unwrap_or(false)
-                && is_file_or_symlink(&parent.join("gitdir")).unwrap_or(false))
+                && is_non_dir_entry(&parent.join("HEAD")).unwrap_or(false)
+                && is_non_dir_entry(&parent.join("gitdir")).unwrap_or(false))
     };
     let mut cur = common_dir.parent();
     for _ in 0..=MAX_MODULES_DIR_DEPTH {
@@ -724,7 +748,25 @@ impl RawWalkBudget {
                         Err(_) => self.inaccessible += 1,
                     }
                 }
-                Ok(false) => self.walk_modules_dir(&path, depth + 1, out),
+                Ok(false) => {
+                    let before_out = out.len();
+                    let before_inacc = self.inaccessible;
+                    let before_cd = self.common_dir_failures;
+                    self.walk_modules_dir(&path, depth + 1, out);
+                    if out.len() == before_out
+                        && self.inaccessible == before_inacc
+                        && self.common_dir_failures == before_cd
+                    {
+                        match is_headless_objects_and_refs_dir(&path) {
+                            Ok(true) => match fs::canonicalize(&path) {
+                                Ok(canon) => out.push(canon),
+                                Err(_) => self.inaccessible += 1,
+                            },
+                            Ok(false) => {}
+                            Err(_) => self.inaccessible += 1,
+                        }
+                    }
+                }
             }
         }
     }

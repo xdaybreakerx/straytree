@@ -4053,6 +4053,7 @@ fn audit_store(
                 }
             }
 
+            let has_bare = worktrees.iter().any(|w| w.bare);
             let has_detached_commit = worktrees
                 .iter()
                 .any(|w| w.detached && w.recorded_oid.is_some());
@@ -4062,7 +4063,7 @@ fn audit_store(
             if rows.is_empty()
                 && disk_scan.damaged_refs.is_empty()
                 && !branch_list_failed
-                && (!has_detached_commit || has_unborn_worktree)
+                && (has_bare || !has_detached_commit || has_unborn_worktree)
             {
                 findings.push(Finding::simple(
                     EvidenceCode::UnbornBranch,

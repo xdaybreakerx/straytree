@@ -2306,3 +2306,82 @@ fn unpushed_detached_removed_submodule_without_local_branches_reports_detached_n
         "must not falsely report unborn_branch: {sub_store}"
     );
 }
+
+#[test]
+fn submodules_named_objects_refs_and_head_under_shared_prefix_are_all_reported() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app-names", &app);
+    let sub_objects = fx.add_submodule(&app, "sub-obj", "lib/objects");
+    let sub_refs = fx.add_submodule(&app, "sub-refs", "lib/refs");
+    let sub_head = fx.add_submodule(&app, "sub-head", "lib/HEAD");
+    git(&app, &["push"]);
+
+    git(&sub_objects, &["checkout", "-b", "unpushed-obj"]);
+    commit_file(&sub_objects, "o.txt", "unpushed in lib/objects\n");
+    git(&sub_refs, &["checkout", "-b", "unpushed-refs"]);
+    commit_file(&sub_refs, "r.txt", "unpushed in lib/refs\n");
+    git(&sub_head, &["checkout", "-b", "unpushed-head"]);
+    commit_file(&sub_head, "h.txt", "unpushed in lib/HEAD\n");
+
+    git(&app, &["submodule", "deinit", "-f", "--all"]);
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(
+        code, 1,
+        "must report all three submodules without exit 2: {json}"
+    );
+    for (suffix, branch) in [
+        ("app/.git/modules/lib/objects", "unpushed-obj"),
+        ("app/.git/modules/lib/refs", "unpushed-refs"),
+        ("app/.git/modules/lib/HEAD", "unpushed-head"),
+    ] {
+        let store = find_store(&json, suffix)
+            .unwrap_or_else(|| panic!("missing submodule store {suffix}: {json}"));
+        assert!(
+            store["branches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["label"] == branch && b["outside_cached_count"] == 1),
+            "missing unpushed branch {branch} in {suffix}: {store}"
+        );
+    }
+}
+
+#[test]
+fn bare_repo_with_unborn_head_and_detached_worktree_keeps_unborn_branch() {
+    let fx = Fixture::new();
+    let seed = fx.root.join("seed-bare");
+    let origin = fx.clone_with_origin("bare-unborn-origin", &seed);
+
+    let bare = fx.ws.join("empty.git");
+    git(
+        &fx.ws,
+        &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git(
+        &bare,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&bare, &["fetch", "origin"]);
+    let side = fx.ws.join("side");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            side.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "unborn bare HEAD must still exit 1: {json}");
+    let store = find_store(&json, "empty.git").expect("bare store");
+    assert!(
+        all_store_codes(store).iter().any(|c| c == "unborn_branch"),
+        "detached linked worktree must not suppress unborn bare HEAD: {store}"
+    );
+}

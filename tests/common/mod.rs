@@ -165,6 +165,11 @@ pub fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
         .expect("run straytree CLI")
 }
 
+/// The text with every run of whitespace replaced by one space, so wrapped lines can be compared.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Hashes every file under `root`; records symlink targets instead of following links.
 pub fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
     let mut map = BTreeMap::new();
@@ -359,6 +364,19 @@ exec "{real_git}" "$@"
     shim_path
 }
 
+/// A fake `git` in `dir/sentinel-bin` that touches a marker file and exits 99. Returns the folder
+/// to put on PATH and the marker, which exists only if Git was started.
+pub fn sentinel_git(dir: &Path) -> (PathBuf, PathBuf) {
+    let bin_dir = dir.join("sentinel-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let marker = dir.join("git-was-invoked");
+    write_script(
+        &bin_dir.join("git"),
+        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", marker.display()),
+    );
+    (bin_dir, marker)
+}
+
 /// `workspace/app`, pushed to an origin outside the workspace.
 pub struct Fixture {
     pub _tmp: TempDir,
@@ -488,5 +506,32 @@ pub fn assert_schema_0_3_no_internal_metadata(v: &Value) {
                 check_finding(f);
             }
         }
+    }
+}
+
+/// Phrases that would claim more than a scan can know, or advise cleanup or a fix.
+pub const FORBIDDEN_HUMAN_CLAIMS: &[&str] = &[
+    "reclaimable",
+    "recoverable",
+    "safe to delete",
+    "owned by",
+    "abandoned",
+    "cleanup",
+    "kill ",
+    "git config remote.",
+    "add a fetch",
+    "configure a fetch",
+    "set remote.",
+    "git remote add",
+];
+
+/// Checks that `text` has none of [`FORBIDDEN_HUMAN_CLAIMS`], whatever the case.
+pub fn assert_no_forbidden_claims(text: &str, label: &str) {
+    let lower = text.to_ascii_lowercase();
+    for phrase in FORBIDDEN_HUMAN_CLAIMS {
+        assert!(
+            !lower.contains(phrase),
+            "{label}: forbidden claim `{phrase}` found in:\n{text}"
+        );
     }
 }

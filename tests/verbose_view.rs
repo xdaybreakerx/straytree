@@ -2,6 +2,8 @@
 
 mod common;
 
+use common::one_line;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -89,10 +91,6 @@ impl Fixture {
             &AuditOptions::default(),
         )
     }
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn assert_no_codes_or_ids(text: &str) {

@@ -6,6 +6,7 @@
 mod common;
 
 use common::damaged::*;
+use common::one_line;
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -609,38 +610,8 @@ fn bare_repository_reports_damaged_branch_unreadable_folder_and_damaged_stash() 
     let tmp = TempDir::new().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let ws = root.join("workspace");
-    let origin = root.join("origin.git");
-    let seed = root.join("seed");
-    let hub = ws.join("hub.git");
     fs::create_dir_all(&ws).unwrap();
-    fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "--bare", "-b", "main"]);
-    git(
-        &root,
-        &["clone", origin.to_str().unwrap(), seed.to_str().unwrap()],
-    );
-    fs::write(seed.join("README.md"), "seed\n").unwrap();
-    git(&seed, &["add", "README.md"]);
-    git(&seed, &["commit", "-m", "initial"]);
-    git(&seed, &["push", "-u", "origin", "main"]);
-    git(
-        &root,
-        &[
-            "clone",
-            "--bare",
-            origin.to_str().unwrap(),
-            hub.to_str().unwrap(),
-        ],
-    );
-    git(
-        &hub,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    git(&hub, &["fetch", "origin"]);
+    let hub = init_bare_repo_in(&root, &ws, "hub");
 
     // Create a local branch `team/feat` in the bare repo and damage it, plus an empty `refs/stash`.
     let main_oid = git(&hub, &["rev-parse", "refs/heads/main"]);

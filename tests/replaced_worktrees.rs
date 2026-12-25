@@ -59,12 +59,7 @@ fn commit(dir: &Path, file: &str) -> String {
 
 fn copy_over(from: &Path, to: &Path) {
     fs::remove_dir_all(to).unwrap();
-    let status = Command::new("cp")
-        .arg("-R")
-        .args([from, to])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    copy_dir(from, to);
 }
 
 fn move_over(from: &Path, to: &Path) {
@@ -77,6 +72,13 @@ fn worktrees(report: &Report) -> Vec<Value> {
         .as_array()
         .unwrap()
         .clone()
+}
+
+fn worktree_keys(report: &Report) -> Vec<String> {
+    worktrees(report)
+        .iter()
+        .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 fn entries_at(report: &Report, path: &Path) -> Vec<Value> {
@@ -126,11 +128,6 @@ fn both_views(report: &Report) -> [String; 2] {
     })
 }
 
-/// `--verbose` wraps at 100 columns, so long phrases are compared with the wrapping undone.
-fn unwrapped(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn row<'a>(short: &'a str, name: &str) -> &'a str {
     let rows: Vec<&str> = short
         .lines()
@@ -173,7 +170,7 @@ fn folder_copied_over_a_deleted_worktree_reports_its_commit() {
         "{short}"
     );
     let own = format!("{OWN_ROW}; this registration still records 1 commit not on any remote");
-    assert!(unwrapped(&verbose).contains(&own), "{verbose}");
+    assert!(common::one_line(&verbose).contains(&own), "{verbose}");
 }
 
 #[test]
@@ -235,7 +232,7 @@ fn replaced_branch_registration_keeps_its_branch_and_commits() {
         "{short}"
     );
     let own = format!("{OWN_ROW}; this registration is still recorded");
-    assert!(unwrapped(&verbose).contains(&own), "{verbose}");
+    assert!(common::one_line(&verbose).contains(&own), "{verbose}");
 }
 
 #[test]
@@ -503,16 +500,10 @@ fn identity_keys_are_stable_and_tell_the_two_entries_apart() {
     let (now, old) = replaced_pair(&report, &b);
     assert_eq!(now["worktree_key"], before);
     assert_ne!(old["worktree_key"], before);
-    let keys = |report: &Report| -> Vec<String> {
-        worktrees(report)
-            .iter()
-            .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let first = keys(&report);
+    let first = worktree_keys(&report);
     assert_eq!(first.iter().collect::<BTreeSet<_>>().len(), first.len());
-    assert_eq!(keys(&scan(false)), first);
-    assert_eq!(keys(&scan(true)), first);
+    assert_eq!(worktree_keys(&scan(false)), first);
+    assert_eq!(worktree_keys(&scan(true)), first);
 }
 
 #[test]
@@ -620,7 +611,7 @@ fn assert_replaced_alone(report: &Report, path: &Path, lead: &str) {
         )
     };
     assert!(short.contains(&summary), "{short}");
-    assert!(unwrapped(&verbose).contains(&own), "{verbose}");
+    assert!(common::one_line(&verbose).contains(&own), "{verbose}");
     assert!(!short.contains("folder missing"), "{short}");
 }
 
@@ -972,15 +963,9 @@ fn a_repository_git_refuses_is_a_failed_check_not_a_replacement() {
             }
         }
         // The registration still records its commit.
-        let store = store_of(&report, "app");
-        let entry = store["worktrees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|wt| wt["path"].as_str() == b.to_str())
-            .unwrap();
+        let entry = only_entry(&report, &b);
         assert!(entry.get("stale").is_none(), "{name}: {entry}");
-        assert!(codes(entry).contains(&UNPUSHED), "{name}: {entry}");
+        assert!(codes(&entry).contains(&UNPUSHED), "{name}: {entry}");
     }
 }
 
@@ -992,38 +977,40 @@ fn a_copied_repository_claims_no_history_for_the_original_folders() {
     commit(&feature, "work.txt");
     let backup = fx.root.join("backup");
     fs::create_dir(&backup).unwrap();
-    let status = Command::new("cp")
-        .arg("-R")
-        .args([&fx.app, &backup.join("app")])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    copy_dir(&fx.app, &backup.join("app"));
 
     let report = audit_roots(std::slice::from_ref(&backup), &AuditOptions::default());
     let [short, verbose] = both_views(&report);
     let phrase = format!("{ELSEWHERE}; it records 1 commit not on any remote");
     for out in [&short, &verbose] {
-        assert!(unwrapped(out).contains(&phrase), "{out}");
+        assert!(common::one_line(out).contains(&phrase), "{out}");
         assert!(!out.contains(LEAD), "{out}");
         assert!(!out.contains("old registration for this folder"), "{out}");
         assert!(!out.contains(OWN_ROW), "{out}");
     }
 }
 
-/// Past a broken `.git` folder, Git goes on to the checkout around it and answers for that.
-#[test]
-fn an_unconfirmed_folder_reports_nothing_read_from_a_parent_checkout() {
-    let fx = Fixture::new();
+/// A detached worktree `app/b` with a commit that is then replaced by a clone whose `HEAD` is
+/// empty. Returns its folder and the commit.
+fn broken_clone_inside_parent(fx: &Fixture) -> (PathBuf, String) {
     let b = fx.app.join("b");
     common::git(
         &fx.app,
         &["worktree", "add", "--detach", b.to_str().unwrap()],
     );
-    commit(&b, "only-in-b.txt");
+    let oid = commit(&b, "only-in-b.txt");
     fs::remove_dir_all(&b).unwrap();
     let origin = fx.root.join("origin.git");
     common::git(&fx.app, &["clone", origin.to_str().unwrap(), "b"]);
     fs::write(b.join(".git/HEAD"), "").unwrap();
+    (b, oid)
+}
+
+/// Past a broken `.git` folder, Git goes on to the checkout around it and answers for that.
+#[test]
+fn an_unconfirmed_folder_reports_nothing_read_from_a_parent_checkout() {
+    let fx = Fixture::new();
+    let (b, _) = broken_clone_inside_parent(&fx);
     fs::write(fx.app.join("draft.txt"), "the parent's own\n").unwrap();
 
     for base_ref in [None, Some("main".to_owned())] {
@@ -1185,16 +1172,7 @@ fn commands_for_a_missing_detached_worktree_show_its_commit() {
 #[test]
 fn commands_for_an_unconfirmed_folder_show_its_commit() {
     let fx = Fixture::new();
-    let b = fx.app.join("b");
-    common::git(
-        &fx.app,
-        &["worktree", "add", "--detach", b.to_str().unwrap()],
-    );
-    let oid = commit(&b, "only-in-b.txt");
-    fs::remove_dir_all(&b).unwrap();
-    let origin = fx.root.join("origin.git");
-    common::git(&fx.app, &["clone", origin.to_str().unwrap(), "b"]);
-    fs::write(b.join(".git/HEAD"), "").unwrap();
+    let (b, oid) = broken_clone_inside_parent(&fx);
 
     let [short, verbose] = both_views(&fx.scan());
     assert!(
@@ -1375,7 +1353,7 @@ fn redacted_old_registration_row_is_aligned_and_names_the_checkout_there_now() {
         "{verbose}"
     );
     let named = format!("a different checkout ({})", id(&old["replaced_by"]));
-    assert!(unwrapped(&verbose).contains(&named), "{verbose}");
+    assert!(common::one_line(&verbose).contains(&named), "{verbose}");
 }
 
 #[test]
@@ -1396,7 +1374,7 @@ fn folding_a_moved_folder_keeps_the_commit_only_its_old_registration_reports() {
     let [short, verbose] = both_views(&report);
     let carried = "old registration: 1 commit not on any remote";
     for out in [&short, &verbose] {
-        assert!(unwrapped(out).contains(carried), "{out}");
+        assert!(common::one_line(out).contains(carried), "{out}");
         assert!(out.contains(", 1 old registration\n"), "{out}");
     }
     // Its unchecked items put it under both headings; this is the first.
@@ -1601,12 +1579,7 @@ fn a_copy_of_the_linked_worktree_is_not_taken_for_the_registration_behind_the_li
     let (a, b) = fx.pair(true);
     link_over(&a, &b);
     let copy = fx.ws.join("copy");
-    let status = Command::new("cp")
-        .arg("-R")
-        .args([&a, &copy])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    copy_dir(&a, &copy);
 
     let report = fx.scan();
     for wt in worktrees(&report) {
@@ -1779,14 +1752,11 @@ fn a_link_left_elsewhere_by_a_moved_worktree_keeps_the_move() {
         let report = fx.scan();
         assert_eq!(assert_none_missing(&fx, &report), 1);
         let store = store_of(&report, "app");
-        let entries = store["worktrees"].as_array().unwrap();
-        let at = |path: &Path| {
-            entries
-                .iter()
-                .find(|wt| wt["path"].as_str() == path.to_str())
-                .unwrap_or_else(|| panic!("{path:?}: {store}"))
-        };
-        assert_eq!(at(&b)["moved_to"], at(&moved)["worktree_id"], "{store}");
+        assert_eq!(
+            only_entry(&report, &b)["moved_to"],
+            only_entry(&report, &moved)["worktree_id"],
+            "{store}"
+        );
     }
 }
 
@@ -1966,14 +1936,7 @@ fn assert_layout_hides_nothing(changes: &[Change], relative: bool, detached: boo
     for &change in changes {
         match change {
             Change::Move(from, to) => fs::rename(at(from), at(to)).unwrap(),
-            Change::Copy(from, to) => {
-                let status = Command::new("cp")
-                    .arg("-R")
-                    .args([at(from), at(to)])
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-            }
+            Change::Copy(from, to) => copy_dir(&at(from), &at(to)),
             Change::Delete(name) => fs::remove_dir_all(at(name)).unwrap(),
             Change::Link(to, from) => std::os::unix::fs::symlink(at(to), at(from)).unwrap(),
         }
@@ -2235,7 +2198,7 @@ fn two_copies_of_a_replaced_worktree_report_unpushed_commit_once() {
         "{short}"
     );
     assert!(
-        unwrapped(&verbose)
+        common::one_line(&verbose)
             .contains("shares its Git registration with copy1 (commits reported there)"),
         "{verbose}"
     );
@@ -2445,13 +2408,7 @@ fn relative_registrations_sharing_a_folder_have_unique_stable_keys() {
         let r_redacted = scan(true, 1, None);
         let r_reversed = scan(false, 1, Some(git_reversing_worktree_list(&fx)));
 
-        let keys = |r: &Report| -> Vec<String> {
-            worktrees(r)
-                .iter()
-                .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        let first = keys(&r1);
+        let first = worktree_keys(&r1);
         assert_eq!(first.len(), 4);
         assert_eq!(
             first.iter().collect::<BTreeSet<_>>().len(),
@@ -2462,9 +2419,9 @@ fn relative_registrations_sharing_a_folder_have_unique_stable_keys() {
         assert_eq!(only_live(&r1, &a)["worktree_key"], a_key_before);
         assert_eq!(only_entry(&r1, &fx.app)["worktree_key"], app_key_before);
         // Identical across jobs, redaction, and reversed `git worktree list` order.
-        assert_eq!(keys(&r8), first);
-        assert_eq!(keys(&r_redacted), first);
-        assert_eq!(keys(&r_reversed), first);
+        assert_eq!(worktree_keys(&r8), first);
+        assert_eq!(worktree_keys(&r_redacted), first);
+        assert_eq!(worktree_keys(&r_reversed), first);
         assert_eq!(
             serde_json::to_value(&r1).unwrap(),
             serde_json::to_value(&r_reversed).unwrap()
@@ -2498,10 +2455,7 @@ fn relative_registrations_sharing_a_folder_have_unique_stable_keys() {
         now_unix: Some(2_000_000_000),
         ..AuditOptions::default()
     });
-    let keys: Vec<String> = worktrees(&r1)
-        .iter()
-        .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
-        .collect();
+    let keys = worktree_keys(&r1);
     assert_eq!(keys.len(), 3);
     assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 3, "{keys:?}");
     assert_eq!(
@@ -2532,10 +2486,7 @@ fn keys_of_registrations_sharing_a_folder_survive_new_commits() {
             identity_key: Some(key.clone()),
             ..AuditOptions::default()
         });
-        worktrees(&report)
-            .iter()
-            .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
-            .collect()
+        worktree_keys(&report).into_iter().collect()
     };
     let before = keys();
     assert_eq!(before.len(), 6, "{before:?}");

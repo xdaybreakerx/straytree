@@ -75,14 +75,7 @@ fn bad_identity_key_files_exit_78_with_zero_writes_no_scan_and_redacted_stderr()
     fs::write(repo.join("dirty.txt"), "wip\n").unwrap();
 
     // Sentinel git binary on PATH proves zero git commands run on key-file errors.
-    let sentinel_bin = root.join("sentinel-bin");
-    fs::create_dir_all(&sentinel_bin).unwrap();
-    let git_invoked = root.join("git-invoked");
-    let fake_git = sentinel_bin.join("git");
-    common::write_script(
-        &fake_git,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    );
+    let (sentinel_bin, git_invoked) = common::sentinel_git(root);
 
     let keys_dir = root.join("keys");
     let missing_key = keys_dir.join("CANARY_KEY_MISSING.key");

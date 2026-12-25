@@ -539,6 +539,27 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     }
 }
 
+/// A bare clone `<ws>/<bare_name>` of a fresh origin, with the fetch refspec set and fetched.
+fn bare_clone(root: &Path, ws: &Path, seed_name: &str, bare_name: &str) -> PathBuf {
+    let (origin, seed) = init_origin_and_clone(root, seed_name);
+    fs::remove_dir_all(&seed).unwrap();
+    let bare = ws.join(bare_name);
+    common::git_setup(
+        ws,
+        &["clone", "--bare", origin.to_str().unwrap(), bare_name],
+    );
+    common::git_setup(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    common::git_setup(&bare, &["fetch", "origin"]);
+    bare
+}
+
 #[test]
 fn gate_a_bare_hub_and_pure_bare_stash_handling() {
     let tmp = TempDir::new().unwrap();
@@ -548,27 +569,7 @@ fn gate_a_bare_hub_and_pure_bare_stash_handling() {
     fs::create_dir_all(&outside).unwrap();
 
     // 1. Bare hub discovered ONLY via its bare dir (linked worktree is outside scan root) with 1 stash.
-    let (origin1, seed1) = init_origin_and_clone(root, "bare-seed-1");
-    fs::remove_dir_all(&seed1).unwrap();
-    let bare1 = ws.join("01-bare-with-outside-wt.git");
-    common::git_setup(
-        &ws,
-        &[
-            "clone",
-            "--bare",
-            origin1.to_str().unwrap(),
-            "01-bare-with-outside-wt.git",
-        ],
-    );
-    common::git_setup(
-        &bare1,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    common::git_setup(&bare1, &["fetch", "origin"]);
+    let bare1 = bare_clone(root, &ws, "bare-seed-1", "01-bare-with-outside-wt.git");
     let ext_wt = outside.join("linked-main");
     common::git_setup(
         &bare1,
@@ -582,27 +583,7 @@ fn gate_a_bare_hub_and_pure_bare_stash_handling() {
     common::git_setup(&ext_wt, &["stash", "push", "-m", "bare hub stash"]);
 
     // 2. Pure bare repo with NO linked worktrees and NO stashes (configured fetch refspec + fetched).
-    let (origin2, seed2) = init_origin_and_clone(root, "bare-seed-2");
-    fs::remove_dir_all(&seed2).unwrap();
-    let bare2 = ws.join("02-pure-bare-clean.git");
-    common::git_setup(
-        &ws,
-        &[
-            "clone",
-            "--bare",
-            origin2.to_str().unwrap(),
-            "02-pure-bare-clean.git",
-        ],
-    );
-    common::git_setup(
-        &bare2,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    common::git_setup(&bare2, &["fetch", "origin"]);
+    let bare2 = bare_clone(root, &ws, "bare-seed-2", "02-pure-bare-clean.git");
     common::git_setup(&bare2, &["config", "branch.main.remote", "origin"]);
     common::git_setup(&bare2, &["config", "branch.main.merge", "refs/heads/main"]);
 

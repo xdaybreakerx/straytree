@@ -410,14 +410,7 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
 #[test]
 fn version_prints_one_line_and_runs_no_scan() {
     let tmp = TempDir::new().unwrap();
-    let sentinel_bin = tmp.path().join("sentinel-bin");
-    fs::create_dir_all(&sentinel_bin).unwrap();
-    let git_invoked = tmp.path().join("git-was-invoked");
-    let fake_git = sentinel_bin.join("git");
-    common::write_script(
-        &fake_git,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    );
+    let (sentinel_bin, git_invoked) = common::sentinel_git(tmp.path());
     let ws = tmp.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
     let ws_s = ws.to_str().unwrap();
@@ -453,14 +446,7 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
     common::git_setup(&repo, &["config", "core.sshCommand", &canary_cmd]);
 
     // Plant a sentinel `git` wrapper on PATH that records any git invocation.
-    let sentinel_bin = tmp.path().join("sentinel-bin");
-    fs::create_dir_all(&sentinel_bin).unwrap();
-    let git_invoked = tmp.path().join("git-was-invoked");
-    let fake_git = sentinel_bin.join("git");
-    common::write_script(
-        &fake_git,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    );
+    let (sentinel_bin, git_invoked) = common::sentinel_git(tmp.path());
 
     let missing_cfg = tmp.path().join("missing.json");
     let bad_cfg = tmp.path().join("bad.json");

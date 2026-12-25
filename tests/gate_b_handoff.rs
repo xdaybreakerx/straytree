@@ -22,16 +22,6 @@ const HANDOFF_SECRETS: &[&str] = &[
     "handoff-removed-wt",
 ];
 
-const FORBIDDEN_HUMAN_CLAIMS: &[&str] = &[
-    "reclaimable",
-    "recoverable",
-    "safe to delete",
-    "owned by",
-    "abandoned",
-    "cleanup",
-    "kill ",
-];
-
 fn run_cli(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -287,16 +277,6 @@ fn assert_redacted_no_leaks(out: &Output, root: &Path, label: &str) {
     }
 }
 
-fn assert_no_cleanup_or_ownership_claims(human_stdout: &str, label: &str) {
-    let lower = human_stdout.to_ascii_lowercase();
-    for phrase in FORBIDDEN_HUMAN_CLAIMS {
-        assert!(
-            !lower.contains(phrase),
-            "{label}: human output implied cleanup/ownership with `{phrase}`:\n{human_stdout}"
-        );
-    }
-}
-
 fn assert_core_handoff_git_findings(v: &Value, label: &str) {
     assert_eq!(v["schema_version"], "0.3", "{label}");
     assert_eq!(v["generator"]["name"], "straytree", "{label}");
@@ -438,7 +418,7 @@ fn gate_b_cohesive_handoff_collectors_individually_and_together() {
     assert_eq!(git_only_human.status.code(), Some(1));
     assert_redacted_no_leaks(&git_only_human, &fx.root, "git-only human");
     let h_git = String::from_utf8_lossy(&git_only_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_git, "git-only human");
+    common::assert_no_forbidden_claims(&h_git, "git-only human");
     // Nothing was asked about caches or processes, so nothing is said about them.
     assert!(!h_git.contains("Caches:") && !h_git.contains("Processes:"));
     assert!(!h_git.contains(" cache") && !h_git.contains("Process matches"));
@@ -494,7 +474,7 @@ fn gate_b_cohesive_handoff_collectors_individually_and_together() {
     assert_eq!(weight_only_human.status.code(), Some(1));
     assert_redacted_no_leaks(&weight_only_human, &fx.root, "weight-only human");
     let h_weight = String::from_utf8_lossy(&weight_only_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_weight, "weight-only human");
+    common::assert_no_forbidden_claims(&h_weight, "weight-only human");
     assert!(h_weight.contains("\nCaches: 36.0 KiB in known build/dependency folders\n"));
     assert!(!h_weight.contains("Processes:"));
     for size in ["4.0 KiB cache", "12.0 KiB cache", "20.0 KiB cache"] {
@@ -556,7 +536,7 @@ fn gate_b_cohesive_handoff_collectors_individually_and_together() {
     assert_eq!(proc_only_human.status.code(), Some(1));
     assert_redacted_no_leaks(&proc_only_human, &fx.root, "processes-only human");
     let h_proc = String::from_utf8_lossy(&proc_only_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_proc, "processes-only human");
+    common::assert_no_forbidden_claims(&h_proc, "processes-only human");
     assert!(!h_proc.contains("Caches:"));
     assert!(h_proc.contains("\nProcesses: 1 found running in worktrees\n"));
     let listening = format!("pid {} :{}", fx.listener.pid, fx.listener.port);
@@ -600,7 +580,7 @@ fn gate_b_cohesive_handoff_collectors_individually_and_together() {
     assert_eq!(combined_human.status.code(), Some(1));
     assert_redacted_no_leaks(&combined_human, &fx.root, "combined human");
     let h_both = String::from_utf8_lossy(&combined_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_both, "combined human");
+    common::assert_no_forbidden_claims(&h_both, "combined human");
     assert!(h_both.contains("\nCaches: 36.0 KiB in"));
     assert!(h_both.contains("\nProcesses: 1 found running in worktrees\n"));
     assert!(h_both.contains(&format!("pid {} :{}", fx.listener.pid, fx.listener.port)));
@@ -667,7 +647,7 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
     assert_eq!(all_human.status.code(), Some(2));
     assert_redacted_no_leaks(&all_human, &fx.root, "blocked-all human");
     let h_all = String::from_utf8_lossy(&all_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_all, "blocked-all human");
+    common::assert_no_forbidden_claims(&h_all, "blocked-all human");
     assert!(h_all.contains("\nProcesses: 0 found running in worktrees (incomplete)\n"));
     assert!(h_all.contains("process check unavailable"));
     assert!(h_all.contains("untracked file"), "{h_all}");
@@ -727,7 +707,7 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
     assert_eq!(ports_human.status.code(), Some(2));
     assert_redacted_no_leaks(&ports_human, &fx.root, "blocked-ports human");
     let h_ports = String::from_utf8_lossy(&ports_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_ports, "blocked-ports human");
+    common::assert_no_forbidden_claims(&h_ports, "blocked-ports human");
     assert!(!h_ports.contains("Caches:"));
     assert!(h_ports.contains("\nProcesses: 1 found running in worktrees (incomplete)\n"));
     assert!(h_ports.contains(&format!("pid {} (ports unknown)", fx.listener.pid)));
@@ -773,7 +753,7 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
             .any(|e| e["code"] == "process_inspection_unavailable")
     );
     let h_all = render_human_report(&rep_all, true, false);
-    assert_no_cleanup_or_ownership_claims(&h_all, "linux-blocked-all human");
+    common::assert_no_forbidden_claims(&h_all, "linux-blocked-all human");
     assert!(h_all.contains("Processes: 0 found running in worktrees (incomplete)"));
     assert!(h_all.contains("process check unavailable"));
 
@@ -812,7 +792,7 @@ fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
     let v_ports = serde_json::to_value(&rep_ports).unwrap();
     assert_core_handoff_git_findings(&v_ports, "linux-blocked-ports");
     let h_ports = render_human_report(&rep_ports, true, false);
-    assert_no_cleanup_or_ownership_claims(&h_ports, "linux-blocked-ports human");
+    common::assert_no_forbidden_claims(&h_ports, "linux-blocked-ports human");
     assert!(!h_ports.contains("Caches:"));
     assert!(h_ports.contains("Processes: 1 found running in worktrees (incomplete)"));
     assert!(h_ports.contains(&format!("pid {} (ports unknown)", fx.listener.pid)));
@@ -898,7 +878,7 @@ fn gate_b_incomplete_weight_visibility_retains_review_on_exit_2() {
 
     assert_eq!(with_weight_human.status.code(), Some(2));
     let h_w = String::from_utf8_lossy(&with_weight_human.stdout);
-    assert_no_cleanup_or_ownership_claims(&h_w, "incomplete-weight human");
+    common::assert_no_forbidden_claims(&h_w, "incomplete-weight human");
     assert!(h_w.contains("\nCaches: 4.0 KiB in known build/dependency folders (incomplete)\n"));
     assert!(!h_w.contains("Processes:"));
     assert!(h_w.contains("4.0 KiB cache (incomplete)"), "{h_w}");
@@ -936,7 +916,7 @@ fn gate_b_render_human_report_marks_omitted_collectors_honestly_without_reclaim_
     );
     assert_eq!(rep.exit_code, 0);
     let rendered = render_human_report(&rep, true, false);
-    assert_no_cleanup_or_ownership_claims(&rendered, "clean-ctrl verbose");
+    common::assert_no_forbidden_claims(&rendered, "clean-ctrl verbose");
     assert!(!rendered.contains("Caches:") && !rendered.contains("Processes:"));
     assert!(!rendered.contains(" cache") && !rendered.contains("Process matches"));
     let clean = common::row(&rendered, "store-01/wt-01");

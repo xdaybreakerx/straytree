@@ -12,21 +12,6 @@ fn git_setup(dir: &Path, args: &[&str]) {
     common::git_checked(dir, args, Some(1_577_836_800));
 }
 
-const FORBIDDEN_HUMAN_CLAIMS: &[&str] = &[
-    "reclaimable",
-    "recoverable",
-    "safe to delete",
-    "owned by",
-    "abandoned",
-    "cleanup",
-    "kill ",
-    "git config remote.",
-    "add a fetch",
-    "configure a fetch",
-    "set remote.",
-    "git remote add",
-];
-
 fn init_origin_and_clone(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let origin = root.join("remotes").join(format!("{name}.git"));
     fs::create_dir_all(&origin).unwrap();
@@ -42,16 +27,6 @@ fn init_origin_and_clone(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     git_setup(&local, &["commit", "-m", "initial commit"]);
     git_setup(&local, &["push", "-u", "origin", "main"]);
     (origin, local)
-}
-
-fn assert_no_forbidden_claims(text: &str, label: &str) {
-    let lower = text.to_ascii_lowercase();
-    for phrase in FORBIDDEN_HUMAN_CLAIMS {
-        assert!(
-            !lower.contains(phrase),
-            "{label}: forbidden claim `{phrase}` found in:\n{text}"
-        );
-    }
 }
 
 #[test]
@@ -156,7 +131,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     }
 
     let human = String::from_utf8_lossy(&redacted_out.stdout);
-    assert_no_forbidden_claims(&human, "redacted human");
+    common::assert_no_forbidden_claims(&human, "redacted human");
 
     // 1. The summary counts the same rows as the default view.
     assert!(
@@ -231,7 +206,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     // Unredacted rerun maps the exact same positional IDs to real local paths and branch labels.
     let unredacted = String::from_utf8_lossy(&unredacted_out.stdout);
-    assert_no_forbidden_claims(&unredacted, "unredacted human");
+    common::assert_no_forbidden_claims(&unredacted, "unredacted human");
     assert!(
         !unredacted.contains("Map locally:"),
         "unredacted output should not include redacted guidance:\n{unredacted}"
@@ -319,7 +294,7 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     let out = common::run_cli(&["--redact", "--color=never", ws.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(2));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_no_forbidden_claims(&text, "bare-hub human");
+    common::assert_no_forbidden_claims(&text, "bare-hub human");
 
     // Worktrees sorted by path: 01-hub.git (wt-01, bare), 02-hub-clean (wt-02, clean), 03-hub-stale (wt-03, stale).
     assert!(
@@ -401,7 +376,7 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     let bare_out = common::run_cli(&["--verbose", "--color=never", ws_b.to_str().unwrap()]);
     assert_eq!(bare_out.status.code(), Some(1));
     let bare_text = String::from_utf8_lossy(&bare_out.stdout);
-    assert_no_forbidden_claims(&bare_text, "pure-bare human");
+    common::assert_no_forbidden_claims(&bare_text, "pure-bare human");
     let hub = common::row(&bare_text, "pure-bare.git");
     assert!(
         hub.starts_with("pure-bare.git · bare repo · repo: 1 stash"),
@@ -437,7 +412,7 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     assert_eq!(flt_out.status.code(), Some(2));
     assert!(!canary.exists(), "configured filter executed");
     let flt_text = String::from_utf8_lossy(&flt_out.stdout);
-    assert_no_forbidden_claims(&flt_text, "filtered human");
+    common::assert_no_forbidden_claims(&flt_text, "filtered human");
     assert!(
         common::row(&flt_text, "store-01/wt-01")
             .contains("files not checked (Git filter configured)"),
@@ -488,7 +463,7 @@ fn clean_ok_stores_are_discoverable_with_cached_ref_caveats_and_bare_distinction
     let out = common::run_cli(&["--redact", "--color=never", ws.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_no_forbidden_claims(&text, "all-ok human");
+    common::assert_no_forbidden_claims(&text, "all-ok human");
 
     assert!(text.contains("Straytree · 3 repos, 3 worktrees"));
     assert!(text.contains("Nothing found (3)"));
@@ -579,7 +554,7 @@ fn multi_store_and_unscoped_error_summary_counts_and_squash_caveat() {
 
     assert_eq!(out.status.code(), Some(2));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_no_forbidden_claims(&text, "multi-store human");
+    common::assert_no_forbidden_claims(&text, "multi-store human");
 
     assert!(
         common::row(&text, "br-01").contains("2 commits not on any remote, no upstream set"),
@@ -633,7 +608,7 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     }));
 
     let h_missing = String::from_utf8_lossy(&missing_human.stdout);
-    assert_no_forbidden_claims(&h_missing, "confirmed missing fetch refspec");
+    common::assert_no_forbidden_claims(&h_missing, "confirmed missing fetch refspec");
     assert!(
         h_missing.contains("repo: no fetch refspec configured (remote comparison unknown)"),
         "expected confirmed missing fetch refspec text:\n{h_missing}"
@@ -693,7 +668,7 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     );
 
     let h_failed = String::from_utf8_lossy(&failed_human.stdout);
-    assert_no_forbidden_claims(&h_failed, "failed fetch refspec check");
+    common::assert_no_forbidden_claims(&h_failed, "failed fetch refspec check");
     assert!(
         !h_failed.contains("SECRET_CONFIG_ERR"),
         "redacted output leaked stderr"
@@ -872,7 +847,7 @@ fn dirty_breakdown_handles_overlap_renames_conflicts_ignored_and_untracked_dirs_
     assert_eq!(st2_dirty["count"], 1);
 
     let human = String::from_utf8_lossy(&human_out.stdout);
-    assert_no_forbidden_claims(&human, "dirty breakdown human");
+    common::assert_no_forbidden_claims(&human, "dirty breakdown human");
     assert!(!human.contains("SHOULD_NOT_LEAK"));
 
     // Repo A: 7 unique paths = 2 staged only, 1 unstaged only, 2 both, 2 untracked (1 dir).
@@ -997,7 +972,7 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     };
 
     let red_text = String::from_utf8_lossy(&red_j1.stdout);
-    assert_no_forbidden_claims(&red_text, "branch assoc redacted");
+    common::assert_no_forbidden_claims(&red_text, "branch assoc redacted");
     for secret in [
         "agent/secret-alpha",
         "feat/secret-beta",
@@ -1035,7 +1010,7 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
 
     // Local (unredacted) output names the same rows by branch.
     let local_text = String::from_utf8_lossy(&local_out.stdout);
-    assert_no_forbidden_claims(&local_text, "branch assoc local");
+    common::assert_no_forbidden_claims(&local_text, "branch assoc local");
     let alpha = common::row(&local_text, "agent/secret-alpha");
     assert!(
         alpha.contains("1 commit not on any remote, no upstream set")

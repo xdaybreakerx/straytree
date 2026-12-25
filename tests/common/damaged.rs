@@ -107,10 +107,6 @@ pub fn run_json_with_env(
     (res.code, json)
 }
 
-pub fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 pub fn all_findings(json: &Value) -> Vec<&Value> {
     let mut out = Vec::new();
     if let Some(errs) = json["unscoped_errors"].as_array() {
@@ -176,6 +172,21 @@ pub fn run_json_bounded(ws: &Path, extra_args: &[&str]) -> (i32, Value) {
     (code, json)
 }
 
+/// Makes the bare repository `origin` in a new folder, clones it to `dest`, commits `file` and
+/// pushes `main`.
+pub fn pushed_clone(origin: &Path, dest: &Path, file: &str, content: &str, message: &str) {
+    fs::create_dir_all(origin).unwrap();
+    git(origin, &["init", "--bare", "-b", "main"]);
+    git(
+        origin.parent().unwrap(),
+        &["clone", origin.to_str().unwrap(), dest.to_str().unwrap()],
+    );
+    fs::write(dest.join(file), content).unwrap();
+    git(dest, &["add", file]);
+    git(dest, &["commit", "-m", message]);
+    git(dest, &["push", "-u", "origin", "main"]);
+}
+
 pub struct Fixture {
     _tmp: TempDir,
     pub root: PathBuf,
@@ -193,18 +204,14 @@ impl Fixture {
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("workspace");
         let app = ws.join(name);
-        let origin = root.join("origin.git");
         fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
+        pushed_clone(
+            &root.join("origin.git"),
+            &app,
+            "README.md",
+            "hello\n",
+            "first",
         );
-        fs::write(app.join("README.md"), "hello\n").unwrap();
-        git(&app, &["add", "README.md"]);
-        git(&app, &["commit", "-m", "first"]);
-        git(&app, &["push", "-u", "origin", "main"]);
         Self {
             _tmp: tmp,
             root,
@@ -247,4 +254,40 @@ impl Fixture {
         git(path, &["commit", "-m", "unpushed branch commit"]);
         path.to_path_buf()
     }
+}
+
+/// A bare hub `<ws>/<name>.git`, cloned from an origin that holds one commit on `main`.
+pub fn init_bare_repo_in(root: &Path, ws: &Path, name: &str) -> PathBuf {
+    let origin = root.join(format!("{name}-origin.git"));
+    let seed = root.join(format!("{name}-seed"));
+    let hub = ws.join(format!("{name}.git"));
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(
+        root,
+        &["clone", origin.to_str().unwrap(), seed.to_str().unwrap()],
+    );
+    fs::write(seed.join("README.md"), "seed\n").unwrap();
+    git(&seed, &["add", "README.md"]);
+    git(&seed, &["commit", "-m", "initial"]);
+    git(&seed, &["push", "-u", "origin", "main"]);
+    git(
+        root,
+        &[
+            "clone",
+            "--bare",
+            origin.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    git(
+        &hub,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(&hub, &["fetch", "origin"]);
+    hub
 }

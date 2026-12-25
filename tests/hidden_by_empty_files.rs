@@ -63,41 +63,6 @@ fn mkfifo(path: &Path) {
     );
 }
 
-fn init_bare_repo_in(root: &Path, ws: &Path, name: &str) -> PathBuf {
-    let origin = root.join(format!("{name}-origin.git"));
-    let seed = root.join(format!("{name}-seed"));
-    let hub = ws.join(format!("{name}.git"));
-    fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "--bare", "-b", "main"]);
-    git(
-        root,
-        &["clone", origin.to_str().unwrap(), seed.to_str().unwrap()],
-    );
-    fs::write(seed.join("README.md"), "seed\n").unwrap();
-    git(&seed, &["add", "README.md"]);
-    git(&seed, &["commit", "-m", "initial"]);
-    git(&seed, &["push", "-u", "origin", "main"]);
-    git(
-        root,
-        &[
-            "clone",
-            "--bare",
-            origin.to_str().unwrap(),
-            hub.to_str().unwrap(),
-        ],
-    );
-    git(
-        &hub,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    git(&hub, &["fetch", "origin"]);
-    hub
-}
-
 // =========================================================================
 // PART A: empty or dangling-symlink `packed-refs`
 // =========================================================================
@@ -467,30 +432,37 @@ fn hidden_stash_when_log_empty_missing_unreadable_or_fifo_for_loose_and_packed_r
     }
 }
 
-#[test]
-fn reftable_repo_with_expired_stash_log_reports_stash_check() {
-    let tmp = TempDir::new().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
-    let ws = root.join("workspace");
+/// A clean reftable checkout `rt-app` pushed to an origin, or `None` on a Git without reftable
+/// (older than 2.45).
+fn reftable_app(root: &Path, ws: &Path) -> Option<PathBuf> {
     let origin = root.join("origin.git");
     let app = ws.join("rt-app");
-    fs::create_dir_all(&ws).unwrap();
     fs::create_dir_all(&origin).unwrap();
     git(&origin, &["init", "--bare", "-b", "main"]);
-
     let init = git_output(
-        &ws,
+        ws,
         &["init", "--ref-format=reftable", "-b", "main", "rt-app"],
     );
     if !init.status.success() {
-        // Older Git (e.g. 2.43) does not support reftable.
-        return;
+        return None;
     }
     git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
     fs::write(app.join("README.md"), "reftable\n").unwrap();
     git(&app, &["add", "README.md"]);
     git(&app, &["commit", "-m", "initial"]);
     git(&app, &["push", "-u", "origin", "main"]);
+    Some(app)
+}
+
+#[test]
+fn reftable_repo_with_expired_stash_log_reports_stash_check() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let Some(app) = reftable_app(&root, &ws) else {
+        return;
+    };
 
     fs::write(app.join("README.md"), "stashed\n").unwrap();
     git(&app, &["stash", "push", "-m", "rt stash"]);
@@ -631,20 +603,7 @@ fn submodule_empty_packed_refs_and_empty_stash_log_only_affect_submodule_store()
     let fx = Fixture::new();
     let sub_origin = fx.root.join("sub-origin.git");
     let sub_seed = fx.root.join("sub-seed");
-    fs::create_dir_all(&sub_origin).unwrap();
-    git(&sub_origin, &["init", "--bare", "-b", "main"]);
-    git(
-        &fx.root,
-        &[
-            "clone",
-            sub_origin.to_str().unwrap(),
-            sub_seed.to_str().unwrap(),
-        ],
-    );
-    fs::write(sub_seed.join("lib.txt"), "v1\n").unwrap();
-    git(&sub_seed, &["add", "lib.txt"]);
-    git(&sub_seed, &["commit", "-m", "sub init"]);
-    git(&sub_seed, &["push", "-u", "origin", "main"]);
+    pushed_clone(&sub_origin, &sub_seed, "lib.txt", "v1\n", "sub init");
 
     git(
         &fx.app,
@@ -711,18 +670,9 @@ fn several_repos_only_one_affected_and_deterministic_across_jobs() {
     fs::create_dir_all(&ws).unwrap();
 
     let make_repo = |name: &str| -> PathBuf {
-        let origin = root.join(format!("{name}-origin.git"));
         let repo = ws.join(name);
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
-        );
-        fs::write(repo.join("README.md"), format!("{name}\n")).unwrap();
-        git(&repo, &["add", "README.md"]);
-        git(&repo, &["commit", "-m", "init"]);
-        git(&repo, &["push", "-u", "origin", "main"]);
+        let origin = root.join(format!("{name}-origin.git"));
+        pushed_clone(&origin, &repo, "README.md", &format!("{name}\n"), "init");
         repo
     };
 
@@ -1042,23 +992,8 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
         let tmp = TempDir::new().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("workspace");
-        let origin = root.join("origin.git");
-        let app = ws.join("rt-app");
         fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-
-        let init = git_output(
-            &ws,
-            &["init", "--ref-format=reftable", "-b", "main", "rt-app"],
-        );
-        if init.status.success() {
-            git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
-            fs::write(app.join("README.md"), "reftable\n").unwrap();
-            git(&app, &["add", "README.md"]);
-            git(&app, &["commit", "-m", "initial"]);
-            git(&app, &["push", "-u", "origin", "main"]);
-
+        if let Some(app) = reftable_app(&root, &ws) {
             let (code, json) = run_json(&ws, &[]);
             assert_eq!(code, 0, "clean reftable: {json}");
             assert_eq!(json["collectors"]["git"], "completed");

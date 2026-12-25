@@ -15,13 +15,17 @@ const VS_BASE_CAVEAT: &str =
 const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
 
 fn init_origin_and_clone_at(root: &Path, name: &str, ts: i64) -> (PathBuf, PathBuf) {
+    init_origin_and_clone_in(root, &root.join("workspace"), name, ts)
+}
+
+/// `origin` under `root/remotes`, cloned to `ws/<name>` with one pushed commit.
+fn init_origin_and_clone_in(root: &Path, ws: &Path, name: &str, ts: i64) -> (PathBuf, PathBuf) {
     let origin = root.join("remotes").join(format!("{name}.git"));
     fs::create_dir_all(&origin).unwrap();
     common::git_checked(&origin, &["init", "--bare", "-b", "main"], Some(ts));
 
-    let ws = root.join("workspace");
-    fs::create_dir_all(&ws).unwrap();
-    common::git_checked(&ws, &["clone", origin.to_str().unwrap(), name], Some(ts));
+    fs::create_dir_all(ws).unwrap();
+    common::git_checked(ws, &["clone", origin.to_str().unwrap(), name], Some(ts));
 
     let local = ws.join(name);
     fs::write(local.join("README.md"), format!("# {name}\n")).unwrap();
@@ -543,19 +547,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     let ts = 1_700_000_000i64;
 
     // Build repo-a inside root-a with an in-root sibling and two outside-root worktrees
-    let origin_a = root.join("remotes").join("app.git");
-    fs::create_dir_all(&origin_a).unwrap();
-    common::git_checked(&origin_a, &["init", "--bare", "-b", "main"], Some(ts));
-    common::git_checked(
-        &root_a,
-        &["clone", origin_a.to_str().unwrap(), "app"],
-        Some(ts),
-    );
-    let app = root_a.join("app");
-    fs::write(app.join("README.md"), "# app\n").unwrap();
-    common::git_checked(&app, &["add", "README.md"], Some(ts));
-    common::git_checked(&app, &["commit", "-m", "init"], Some(ts));
-    common::git_checked(&app, &["push", "-u", "origin", "main"], Some(ts));
+    let (_, app) = init_origin_and_clone_in(root, &root_a, "app", ts);
     let app_sib = root_a.join("app-feature");
     common::git_checked(
         &app,
@@ -594,19 +586,16 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     fs::write(app.join("wip.txt"), "wip\n").unwrap();
 
     // Build clean repo-b inside root-b
-    let origin_b = root.join("remotes").join("lib.git");
-    fs::create_dir_all(&origin_b).unwrap();
-    common::git_checked(&origin_b, &["init", "--bare", "-b", "main"], Some(ts));
-    common::git_checked(
-        &root_b,
-        &["clone", origin_b.to_str().unwrap(), "lib"],
-        Some(ts),
-    );
-    let lib = root_b.join("lib");
-    fs::write(lib.join("README.md"), "# lib\n").unwrap();
-    common::git_checked(&lib, &["add", "README.md"], Some(ts));
-    common::git_checked(&lib, &["commit", "-m", "init"], Some(ts));
-    common::git_checked(&lib, &["push", "-u", "origin", "main"], Some(ts));
+    init_origin_and_clone_in(root, &root_b, "lib", ts);
+
+    let run_at_home = |args: &[&str]| {
+        Command::new(BIN)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .env("HOME", &fake_home)
+            .output()
+            .expect("run straytree CLI")
+    };
 
     let root_a_canon = fs::canonicalize(&root_a).unwrap();
     let root_b_canon = fs::canonicalize(&root_b).unwrap();
@@ -617,12 +606,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
 
     // 1. Single root (--verbose) with fake HOME: in-root paths relative, outside under HOME -> ~/...,
     //    outside not under HOME -> absolute canonical path.
-    let single = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--verbose", "--color=never", root_a.to_str().unwrap()])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let single = run_at_home(&["--verbose", "--color=never", root_a.to_str().unwrap()]);
     assert_eq!(single.status.code(), Some(1));
     let single_txt = String::from_utf8_lossy(&single.stdout);
     assert!(
@@ -646,12 +630,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     );
 
     // 2. Single root passed as the repo itself (--verbose): store is `.git`, main wt is `.`, sibling is outside (absolute).
-    let repo_root = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--verbose", "--color=never", app.to_str().unwrap()])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let repo_root = run_at_home(&["--verbose", "--color=never", app.to_str().unwrap()]);
     assert_eq!(repo_root.status.code(), Some(1));
     let repo_root_txt = String::from_utf8_lossy(&repo_root.stdout);
     assert!(repo_root_txt.starts_with(&format!("Straytree · {} · ", app_canon.display())));
@@ -662,17 +641,12 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     );
 
     // 3. Multiple roots (--verbose): numbered Root [1] / Root [2] headers and [1]/ / [2]/ prefixes.
-    let multi = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "--verbose",
-            "--color=never",
-            root_b.to_str().unwrap(),
-            root_a.to_str().unwrap(),
-        ])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let multi = run_at_home(&[
+        "--verbose",
+        "--color=never",
+        root_b.to_str().unwrap(),
+        root_a.to_str().unwrap(),
+    ]);
     assert_eq!(multi.status.code(), Some(1));
     let multi_txt = String::from_utf8_lossy(&multi.stdout);
     assert!(
@@ -692,18 +666,13 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     common::row(&multi_txt, "~/.codex/worktrees/ext-home");
 
     // 4. Redacted --verbose human output omits Root lines and paths completely.
-    let red = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "--verbose",
-            "--redact",
-            "--color=never",
-            root_a.to_str().unwrap(),
-            root_b.to_str().unwrap(),
-        ])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let red = run_at_home(&[
+        "--verbose",
+        "--redact",
+        "--color=never",
+        root_a.to_str().unwrap(),
+        root_b.to_str().unwrap(),
+    ]);
     assert_eq!(red.status.code(), Some(1));
     let red_txt = String::from_utf8_lossy(&red.stdout);
     assert!(!red_txt.contains("Root [1]:"));
@@ -712,12 +681,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     assert!(red_txt.starts_with("Straytree · 2 repos, "), "{red_txt}");
 
     // 5. Unredacted JSON output still preserves full absolute canonical paths (never relative or ~).
-    let json_out = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--json", root_a.to_str().unwrap(), root_b.to_str().unwrap()])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let json_out = run_at_home(&["--json", root_a.to_str().unwrap(), root_b.to_str().unwrap()]);
     assert_eq!(json_out.status.code(), Some(1));
     let j: Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(

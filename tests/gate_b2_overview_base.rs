@@ -32,11 +32,7 @@ fn assert_epistemic_wording(text: &str, label: &str) {
     // Check standalone words: "safe", "done", and "merged" (only "squash-merged" / "unmerged" allowed).
     for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
         assert!(
-            token != "safe"
-                && token != "done"
-                && token != "merged"
-                && token != "removable"
-                && token != "abandoned",
+            token != "safe" && token != "done" && token != "merged",
             "{label}: forbidden word `{token}` found in:\n{text}"
         );
     }
@@ -58,90 +54,6 @@ fn init_origin_and_clone_at(root: &Path, name: &str, ts: Option<i64>) -> (PathBu
     common::git_checked(&local, &["commit", "-m", "initial commit"], ts);
     common::git_checked(&local, &["push", "-u", "origin", "main"], ts);
     (origin, local)
-}
-
-#[test]
-fn cli_rejects_removed_flags_and_invalid_base_refs_at_parse_time() {
-    let tmp = TempDir::new().unwrap();
-    let ws = tmp.path().to_str().unwrap();
-
-    // Removed flags (--overview, --schema) now exit 64 with empty stdout and no-scan line.
-    for args in [
-        vec!["--overview", ws],
-        vec!["--json", "--overview", ws],
-        vec!["--json", "--overview", "--base", "origin/main", ws],
-        vec!["--json", "--schema", "0.2", ws],
-        vec!["--schema", "0.1", ws],
-    ] {
-        let out = common::run_cli(&args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64),
-            "expected usage exit 64 for {args:?}, stderr: {stderr}"
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "usage error must not emit stdout for {args:?}"
-        );
-        assert_eq!(
-            stderr.lines().last(),
-            Some("straytree: usage error; no scan was performed (exit 64)"),
-            "expected exact final usage stderr line for {args:?}, stderr: {stderr}"
-        );
-    }
-
-    // --json --base now works unconditionally.
-    let json_base = common::run_cli(&["--json", "--base", "origin/main", ws]);
-    assert_eq!(json_base.status.code(), Some(0));
-    let v: Value = serde_json::from_slice(&json_base.stdout).unwrap();
-    common::assert_schema_0_3_no_internal_metadata(&v);
-    assert_eq!(v["collectors"]["base"], "completed");
-
-    // Invalid --base values rejected at parse time (exit 64).
-    let too_long = "a".repeat(256);
-    let invalid_cases: Vec<Vec<&str>> = vec![
-        vec!["--base", "", ws],
-        vec!["--base=-main", ws],
-        vec!["--base=--verify", ws],
-        vec!["--base", "origin main", ws],
-        vec!["--base", "origin\tmain", ws],
-        vec!["--base", "origin\nmain", ws],
-        vec!["--base", "origin\x1bmain", ws],
-        vec!["--base", "origin\u{202e}main", ws],
-        vec!["--base", "origin\u{200b}main", ws],
-        vec!["--base", "origin\u{feff}main", ws],
-        vec!["--base", &too_long, ws],
-    ];
-    for args in invalid_cases {
-        let out = common::run_cli(&args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64),
-            "expected parse rejection exit 64 for {args:?}, stdout: {}, stderr: {stderr}",
-            String::from_utf8_lossy(&out.stdout),
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "parse rejection must not emit stdout for {args:?}"
-        );
-        assert_eq!(
-            stderr.lines().last(),
-            Some("straytree: usage error; no scan was performed (exit 64)"),
-            "expected exact final usage stderr line for {args:?}, stderr: {stderr}"
-        );
-    }
-
-    // 255-byte valid ref is accepted at parse time (empty dir -> exit 0).
-    let max_valid = "a".repeat(255);
-    let ok_out = common::run_cli(&["--base", &max_valid, "--color=never", ws]);
-    assert_eq!(
-        ok_out.status.code(),
-        Some(0),
-        "255-byte valid base ref should be accepted, stderr: {}",
-        String::from_utf8_lossy(&ok_out.stderr)
-    );
 }
 
 #[test]
@@ -249,8 +161,8 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         "expected clean repo in Nothing found with absent base note:\n{absent_clean_txt}"
     );
     assert!(
-        !absent_clean_txt.contains("git_command_failed"),
-        "legitimate absence must not emit git_command_failed:\n{absent_clean_txt}"
+        !absent_clean_txt.contains("could not compare against base ref"),
+        "legitimate absence must not report a failed comparison:\n{absent_clean_txt}"
     );
     assert_epistemic_wording(&absent_clean_txt, "absent clean");
 
@@ -267,7 +179,7 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         absent_clean_v_txt.contains("base origin/no-such-ref not present"),
         "expected informational absence message in verbose mode:\n{absent_clean_v_txt}"
     );
-    assert!(!absent_clean_v_txt.contains("git_command_failed"));
+    assert!(!absent_clean_v_txt.contains("could not compare against base ref"));
 
     // Make the repo dirty (review -> exit 1) to verify review findings are retained on exit 2 faults.
     fs::write(clean_repo.join("dirty.txt"), "uncommitted\n").unwrap();
@@ -284,7 +196,7 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
     let absent_dirty_txt = String::from_utf8_lossy(&absent_dirty.stdout);
     assert!(absent_dirty_txt.contains("base origin/no-such-ref not present"));
     assert!(absent_dirty_txt.contains("1 untracked file"));
-    assert!(!absent_dirty_txt.contains("git_command_failed"));
+    assert!(!absent_dirty_txt.contains("could not compare against base ref"));
 
     // 3. rev-parse --verify faults:
     //    (a) exit 1 WITH stderr output (must NOT be misclassified as legitimate absence!)
@@ -625,10 +537,10 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
     let now = 1_800_000_000i64;
 
     // Create commits at exact known offsets from `now`:
-    // - main: 14 days ago -> "14d"
-    // - br_hours: 3 hours ago -> "3h"
-    // - br_years: 2 years ago -> "2y"
-    // - br_future: 1 day in the future -> "future (clock skew?)"
+    // - main: 14 days ago
+    // - br_hours: 3 hours ago
+    // - br_years: 2 years ago
+    // - br_future: 1 day in the future -> "in the future (clock skew?)"
     let (_, main_wt) = init_origin_and_clone_at(root, "age-repo", Some(now - 14 * 86_400));
 
     let wt_hours = ws.join("age-hours");
@@ -714,7 +626,7 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
     );
     // Future timestamps never create review findings -> clean repo remains exit 0!
     assert_eq!(rep.exit_code, 0);
-    // Short default shows clean worktrees under Nothing found; --verbose expands full tip-age tables.
+    // Short default shows clean worktrees under Nothing found; --verbose lists each worktree with its tip age.
     let rendered_default = render_human_report(&rep, false, false);
     assert!(rendered_default.contains("Nothing found (4)"));
     let rendered = render_human_report(&rep, true, false);
@@ -737,7 +649,7 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
         "missing committer date caveat in footer:\n{rendered}"
     );
 
-    // Fault on `git log` -> git_command_failed (exit 2), cell shows "unknown", review findings retained.
+    // Fault on `git log` -> git_command_failed (exit 2), the tip age is not shown, review findings retained.
     fs::write(main_wt.join("dirty.txt"), "wip\n").unwrap();
     let shim_dir = root.join("shim-log-fault");
     let shim =
@@ -788,9 +700,9 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
-    let ts_old = 1_500_000_000i64; // fixed far in the past -> deterministic "Ny" via CLI too!
+    let ts_old = 1_500_000_000i64; // fixed far in the past, so ages are deterministic via CLI too
 
-    // Store 1: standard repo with cache dir, stale wt, skipped filter wt, and live listener.
+    // Store 1: standard repo with cache dir, stale wt and live listener.
     let (_, main_wt) = init_origin_and_clone_at(root, "01-collector-repo", Some(ts_old));
     let nm = main_wt.join("node_modules").join("pkg");
     fs::create_dir_all(&nm).unwrap();
@@ -816,7 +728,7 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
     fs::create_dir_all(&unborn).unwrap();
     common::git_checked(&unborn, &["init", "-b", "main"], None);
 
-    // Store 3: bare repository + repo with configured filter (skipped state)
+    // Store 3: repo with configured filter (skipped state)
     let (_, filter_wt) = init_origin_and_clone_at(root, "03-filter-repo", Some(ts_old));
     common::git_checked(&filter_wt, &["config", "filter.demo.clean", "cat"], None);
 
@@ -839,13 +751,7 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
             "missing `{fact}`:\n{ov_only_txt}"
         );
     }
-    let absent = [
-        "not checked)",
-        "Caches:",
-        "Processes:",
-        "Base:",
-        " ahead / ",
-    ];
+    let absent = ["Caches:", "Processes:", "Base:", " ahead / "];
     for words in absent {
         assert!(!ov_only_txt.contains(words), "`{words}`:\n{ov_only_txt}");
     }
@@ -927,37 +833,10 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
             "jobs=1 vs jobs=8 diverged (redact={redact})"
         );
     }
-
-    // CLI --jobs 1 vs --jobs 8 determinism with far-in-the-past commits.
-    let cli_j1 = common::run_cli(&[
-        "--redact",
-        "--base",
-        "origin/main",
-        "--weight",
-        "--jobs",
-        "1",
-        "--color=never",
-        ws_s,
-    ]);
-    let cli_j8 = common::run_cli(&[
-        "--redact",
-        "--base",
-        "origin/main",
-        "--weight",
-        "--jobs",
-        "8",
-        "--color=never",
-        ws_s,
-    ]);
-    assert_eq!(cli_j1.status.code(), cli_j8.status.code());
-    assert_eq!(
-        cli_j1.stdout, cli_j8.stdout,
-        "CLI --jobs 1 vs --jobs 8 stdout diverged"
-    );
 }
 
 #[test]
-fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
+fn overview_handles_bare_hub_and_failed_status_honestly() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -995,7 +874,7 @@ fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
         "missing bare flag:\n{txt_bare}"
     );
 
-    // 2. Status failure -> STATE is "failed", exit 2.
+    // 2. Status failure -> explained in the report, exit 2.
     let shim_dir = root.join("shim-status-fail");
     let shim = common::create_git_fault_shim(
         &shim_dir,

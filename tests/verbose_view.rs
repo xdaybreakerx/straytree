@@ -78,6 +78,17 @@ impl Fixture {
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .output()
             .expect("run straytree");
+        assert!(
+            matches!(out.status.code(), Some(0..=2)),
+            "exit {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     }
 
@@ -388,6 +399,7 @@ fn filter_advice_appears_only_when_files_were_skipped() {
     let app = fx.pushed_repo("app");
     fs::write(app.join("draft.txt"), "x\n").unwrap();
     let text = fx.verbose();
+    assert!(text.contains("1 untracked file"), "{text}");
     assert!(!text.contains("Git filters are programs"), "{text}");
     assert!(!text.contains("run git status"), "{text}");
 }

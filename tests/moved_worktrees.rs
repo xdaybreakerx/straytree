@@ -508,15 +508,13 @@ fn a_move_is_linked_with_other_repositories_inside_and_around_it() {
 #[test]
 fn second_claimant_spelled_in_another_case_is_counted() {
     let fx = Fixture::new();
-    let (old, new, second) = moved_alpha_with_second_folder(&fx, |line| {
+    let (old, _, second) = moved_alpha_with_second_folder(&fx, |line| {
         line.replace("worktrees/alpha", "worktrees/ALPHA")
     });
     // Only a case-insensitive file system lets Git follow this pointer.
     if git_dir_of(&second).is_none() {
         return;
     }
-    assert!(new.exists());
-
     assert_eq!(entry(&fx.scan(), &old).moved_to, None);
 }
 
@@ -716,7 +714,7 @@ fn pointer_file_of_the_largest_size_git_accepts_is_a_claimant() {
 }
 
 /// Another repository, `workspace/<name>`, with a registered worktree outside the scan root.
-fn other_repository(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
+fn other_repository(fx: &Fixture, name: &str) -> PathBuf {
     let repo = fx.ws.join(name);
     fs::create_dir(&repo).unwrap();
     common::git(&repo, &["init", "-b", "main"]);
@@ -726,7 +724,7 @@ fn other_repository(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
         &repo,
         &["worktree", "add", "-b", "side", outside.to_str().unwrap()],
     );
-    (repo, outside)
+    outside
 }
 
 fn assert_no_link_whatever_the_jobs(roots: &[PathBuf]) {
@@ -751,7 +749,7 @@ fn claim_from_another_repository_outside_the_scan_root_prevents_the_link() {
         let fx = Fixture::new();
         let old = fx.add_worktree("alpha", false);
         let new = fx.mv(&old, "workspace/moved");
-        let (_, outside) = other_repository(&fx, name);
+        let outside = other_repository(&fx, name);
         fs::copy(new.join(".git"), outside.join(".git")).unwrap();
 
         assert_no_link_whatever_the_jobs(std::slice::from_ref(&fx.ws));
@@ -763,7 +761,7 @@ fn claim_from_a_submodule_outside_the_scan_root_prevents_the_link() {
     let fx = Fixture::new();
     let old = fx.add_worktree("alpha", false);
     let new = fx.mv(&old, "workspace/moved");
-    let (repo, outside) = other_repository(&fx, "zzz");
+    let outside = other_repository(&fx, "zzz");
     let source = fx.root.join("source");
     fs::create_dir(&source).unwrap();
     common::git(&source, &["init", "-b", "main"]);
@@ -780,7 +778,6 @@ fn claim_from_a_submodule_outside_the_scan_root_prevents_the_link() {
         ],
     );
     common::git(&outside, &["commit", "-m", "add submodule"]);
-    assert!(repo.exists());
     fs::copy(new.join(".git"), outside.join("sub/.git")).unwrap();
 
     assert_no_link_whatever_the_jobs(std::slice::from_ref(&fx.ws));

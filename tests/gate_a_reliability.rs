@@ -348,15 +348,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
         Some("--get-all"),
         FaultMode::Exit(1),
     );
-    let rep_absent = audit_roots(
-        std::slice::from_ref(&ws),
-        &AuditOptions {
-            timeout: Some(Duration::from_secs(5)),
-            jobs: Some(1),
-            git_bin: Some(git_cfg_absent),
-            ..AuditOptions::default()
-        },
-    );
+    let rep_absent = audit_fault(&ws, git_cfg_absent, FaultMode::Exit(1));
     assert_eq!(rep_absent.exit_code, 2);
     assert!(has_finding(
         &rep_absent.stores[0].findings,

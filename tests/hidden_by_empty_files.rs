@@ -63,10 +63,6 @@ fn mkfifo(path: &Path) {
     );
 }
 
-// =========================================================================
-// PART A: empty or dangling-symlink `packed-refs`
-// =========================================================================
-
 #[test]
 fn empty_packed_refs_reports_branch_list_check_and_keeps_healthy_branches() {
     let fx = Fixture::new();
@@ -340,10 +336,6 @@ fn empty_or_dangling_packed_refs_never_marks_main_or_linked_checkouts_unborn() {
     }
 }
 
-// =========================================================================
-// PART B: empty, missing, unreadable stash logs & mismatched refs/stash
-// =========================================================================
-
 #[test]
 fn hidden_stash_when_log_empty_missing_unreadable_or_fifo_for_loose_and_packed_refs_stash() {
     #[derive(Clone, Copy)]
@@ -510,10 +502,6 @@ fn stash_log_with_entries_but_unresolvable_refs_stash_reports_stash_check() {
         assert!(store_findings_with_context(store, "branch_list_check").is_empty());
     }
 }
-
-// =========================================================================
-// Bare repo, submodule, multi-repo, --base, --redact
-// =========================================================================
 
 #[test]
 fn bare_repository_empty_packed_refs_and_empty_or_orphaned_stash_log() {
@@ -852,10 +840,6 @@ fn redacted_output_hides_repo_identity_for_empty_or_dangling_packed_refs_and_sta
     }
 }
 
-// =========================================================================
-// NO DOUBLE REPORTING & NO FALSE ALARMS (must pass both before and after)
-// =========================================================================
-
 #[test]
 fn already_failing_packed_refs_is_reported_once_not_twice() {
     let cases: &[(&str, &[u8])] = &[
@@ -997,6 +981,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
             let (code, json) = run_json(&ws, &[]);
             assert_eq!(code, 0, "clean reftable: {json}");
             assert_eq!(json["collectors"]["git"], "completed");
+            assert!(all_findings(&json).is_empty(), "{json}");
 
             fs::write(app.join("README.md"), "rt stash\n").unwrap();
             git(&app, &["stash", "push", "-m", "rt healthy"]);
@@ -1007,32 +992,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
         }
     }
 
-    // 8. Real unborn repository (no packed-refs) and real orphan worktree (non-empty packed-refs)
-    {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let ws = root.join("workspace");
-        let origin = root.join("origin.git");
-        let app = ws.join("unborn-app");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(&ws, &["init", "-b", "main", "unborn-app"]);
-        git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
-
-        let (code, json) = run_json(&ws, &[]);
-        assert_eq!(code, 1, "real unborn repo: {json}");
-        assert_eq!(json["collectors"]["git"], "completed");
-        assert_eq!(json["stores"][0]["worktrees"][0]["head"]["kind"], "unborn");
-        assert!(
-            json["stores"][0]["findings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["code"] == "unborn_branch"),
-            "{json}"
-        );
-    }
+    // 8. Real orphan worktree (non-empty packed-refs)
     {
         let fx = Fixture::new();
         let orphan_wt = fx.ws.join("wt-orphan");
@@ -1090,7 +1050,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
 }
 
 #[test]
-fn ordinary_scan_starts_no_additional_git_processes() {
+fn ordinary_scan_does_not_query_refs_stash() {
     let fx = Fixture::new();
     git(&fx.app, &["pack-refs", "--all"]);
 

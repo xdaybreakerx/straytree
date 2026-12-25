@@ -25,8 +25,6 @@ fn init_origin_and_clone(root: &Path, ws: &Path, name: &str) -> (PathBuf, PathBu
     let repo = ws.join(name);
     fs::create_dir_all(&repo).unwrap();
     common::git_setup(&repo, &["init", "-b", "main"]);
-    common::git_setup(&repo, &["config", "user.name", "Fixture"]);
-    common::git_setup(&repo, &["config", "user.email", "fixture@example.invalid"]);
     common::git_setup(
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
@@ -89,11 +87,6 @@ fn assert_usage_error(out: &Output, label: &str) {
         stderr.ends_with(&format!("\n{USAGE_FINAL_LINE}\n")),
         "{label}: expected exact final line on its own line, got:\n{stderr}"
     );
-    assert_eq!(
-        stderr.lines().last(),
-        Some(USAGE_FINAL_LINE),
-        "{label}: unexpected final stderr line:\n{stderr}"
-    );
 }
 
 fn assert_config_error(out: &Output, label: &str, redacted: bool) {
@@ -125,11 +118,6 @@ fn assert_config_error(out: &Output, label: &str, redacted: bool) {
         assert!(
             lines[0].starts_with("config error: "),
             "{label}: expected existing config error prefix, got:\n{stderr}"
-        );
-        assert_eq!(
-            lines.last().copied(),
-            Some(CONFIG_FINAL_LINE),
-            "{label}: unexpected final stderr line:\n{stderr}"
         );
         assert!(
             stderr.ends_with(&format!("\n{CONFIG_FINAL_LINE}\n")),
@@ -371,11 +359,6 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
     let no_remote = ws_unk.join("local-only");
     fs::create_dir_all(&no_remote).unwrap();
     common::git_setup(&no_remote, &["init", "-b", "main"]);
-    common::git_setup(&no_remote, &["config", "user.name", "Fixture"]);
-    common::git_setup(
-        &no_remote,
-        &["config", "user.email", "fixture@example.invalid"],
-    );
     fs::write(no_remote.join("README.md"), "local only\n").unwrap();
     common::git_setup(&no_remote, &["add", "README.md"]);
     common::git_setup(&no_remote, &["commit", "-m", "initial"]);

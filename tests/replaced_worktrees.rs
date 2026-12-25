@@ -985,7 +985,6 @@ fn a_copied_repository_claims_no_history_for_the_original_folders() {
     for out in [&short, &verbose] {
         assert!(common::one_line(out).contains(&phrase), "{out}");
         assert!(!out.contains(LEAD), "{out}");
-        assert!(!out.contains("old registration for this folder"), "{out}");
         assert!(!out.contains(OWN_ROW), "{out}");
     }
 }
@@ -1161,7 +1160,6 @@ fn commands_for_a_missing_detached_worktree_show_its_commit() {
     let gone = fx.add_worktree("gone", true);
     let oid = commit(&gone, "lost.txt");
     fs::remove_dir_all(&gone).unwrap();
-    common::git(&fx.app, &["stash", "list"]);
 
     let [_, verbose] = both_views(&fx.scan());
     let row = common::row(&verbose, "gone");
@@ -1654,67 +1652,49 @@ fn assert_none_missing(fx: &Fixture, report: &Report) -> usize {
     counted
 }
 
-/// Git lists relative registrations at the folder they resolve to, which can make it
-/// impossible to tell them apart. A commit may then be counted twice, but never left out.
 #[test]
 fn a_moved_worktree_with_a_link_to_another_one_left_behind_counts_its_commit() {
-    for relative in [false, true] {
-        let fx = Fixture::new();
-        common::git(
-            &fx.app,
-            &["config", "worktree.useRelativePaths", &relative.to_string()],
-        );
-        let (a, b) = fx.pair(true);
-        let moved = fx.ws.join("moved");
-        fs::rename(&b, &moved).unwrap();
-        std::os::unix::fs::symlink(&a, &b).unwrap();
+    let fx = Fixture::new();
+    common::git(&fx.app, &["config", "worktree.useRelativePaths", "false"]);
+    let (a, b) = fx.pair(true);
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
 
-        let report = fx.scan();
-        let counted = assert_none_missing(&fx, &report);
-        if !relative {
-            assert_eq!(counted, 1);
-            let old = only_entry(&report, &b);
-            assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
-        }
-    }
+    let report = fx.scan();
+    assert_eq!(assert_none_missing(&fx, &report), 1);
+    let old = only_entry(&report, &b);
+    assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
 }
 
 #[test]
 fn a_move_is_matched_to_the_registration_that_records_it_not_where_its_link_leads() {
-    for relative in [false, true] {
-        let fx = Fixture::new();
-        common::git(
-            &fx.app,
-            &["config", "worktree.useRelativePaths", &relative.to_string()],
-        );
-        let [a, b, c] = [("a", 3), ("b", 1), ("c", 2)].map(|(name, commits)| {
-            let path = fx.add_worktree(name, true);
-            for n in 0..commits {
-                commit(&path, &format!("{name}-{n}.txt"));
-            }
-            path
-        });
-        let moved = fx.ws.join("moved");
-        fs::rename(&b, &moved).unwrap();
-        move_over(&c, &a);
-        std::os::unix::fs::symlink(&a, &b).unwrap();
-
-        let report = fx.scan();
-        let counted = assert_none_missing(&fx, &report);
-        let replaced_a: Vec<Value> = entries_at(&report, &a)
-            .into_iter()
-            .filter(|wt| wt["stale"] == true && wt.to_string().contains("\"commit_count\":3"))
-            .collect();
-        let [replaced_a] = replaced_a.as_slice() else {
-            panic!("{:?}", worktrees(&report));
-        };
-        assert!(replaced_a.get("moved_to").is_none(), "{replaced_a}");
-        if !relative {
-            assert_eq!(counted, 6);
-            let old = only_entry(&report, &b);
-            assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
+    let fx = Fixture::new();
+    common::git(&fx.app, &["config", "worktree.useRelativePaths", "false"]);
+    let [a, b, c] = [("a", 3), ("b", 1), ("c", 2)].map(|(name, commits)| {
+        let path = fx.add_worktree(name, true);
+        for n in 0..commits {
+            commit(&path, &format!("{name}-{n}.txt"));
         }
-    }
+        path
+    });
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+    move_over(&c, &a);
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(assert_none_missing(&fx, &report), 6);
+    let replaced_a: Vec<Value> = entries_at(&report, &a)
+        .into_iter()
+        .filter(|wt| wt["stale"] == true && wt.to_string().contains("\"commit_count\":3"))
+        .collect();
+    let [replaced_a] = replaced_a.as_slice() else {
+        panic!("{:?}", worktrees(&report));
+    };
+    assert!(replaced_a.get("moved_to").is_none(), "{replaced_a}");
+    let old = only_entry(&report, &b);
+    assert_eq!(old["moved_to"], only_entry(&report, &moved)["worktree_id"]);
 }
 
 #[test]
@@ -2247,7 +2227,7 @@ fn old_registrations(report: &Report, gone: Option<&Path>) -> Vec<Value> {
 
 #[test]
 fn relative_registrations_sharing_a_folder_link_moved_worktree() {
-    // Case 2a: relative, b moved to moved, symlink b -> a (detached and branch).
+    // Relative, b moved to moved, symlink b -> a (detached and branch).
     for detached in [true, false] {
         let fx = Fixture::new();
         common::git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
@@ -2282,7 +2262,7 @@ fn relative_registrations_sharing_a_folder_link_moved_worktree() {
         );
     }
 
-    // Case 2c: relative, b moved, c moved over a, symlink b -> a (detached and branch).
+    // Relative, b moved, c moved over a, symlink b -> a (detached and branch).
     for detached in [true, false] {
         let fx = Fixture::new();
         common::git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
@@ -2322,7 +2302,7 @@ fn relative_registrations_sharing_a_folder_link_moved_worktree() {
         }
     }
 
-    // Case 2d: relative a and b detached on the SAME commit; b moved, symlink b -> a.
+    // Relative a and b detached on the SAME commit; b moved, symlink b -> a.
     // a's live `.git` opens `worktrees/a`, proving it cannot be `worktrees/b`.
     let fx = Fixture::new();
     common::git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);

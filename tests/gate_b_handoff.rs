@@ -143,28 +143,18 @@ impl HandoffFixture {
                 "main",
             ],
         );
-        // Simulate an interrupted task process that commits on detached HEAD, leaves dirty
-        // files, and exits non-zero before the audit runs.
-        let interrupted_sibling = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf 'detached work\\n' > detached.txt && \
-                 git add detached.txt && \
-                 git commit -m 'PRIVATE_COMMIT_SUBJECT_881 sibling' && \
-                 printf 'unfinished edit\\n' >> README.md && \
-                 printf 'scratch\\n' > wip-notes.txt && \
-                 exit 1",
-            ])
-            .current_dir(&sibling_wt)
-            .env("GIT_AUTHOR_NAME", "Handoff Fixture")
-            .env("GIT_AUTHOR_EMAIL", "handoff@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Handoff Fixture")
-            .env("GIT_COMMITTER_EMAIL", "handoff@example.invalid")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()
-            .expect("simulate interrupted sibling task");
-        assert_eq!(interrupted_sibling.status.code(), Some(1));
+        // Interrupted work: a commit on detached HEAD, then dirty files.
+        fs::write(sibling_wt.join("detached.txt"), "detached work\n").unwrap();
+        common::git_setup(&sibling_wt, &["add", "detached.txt"]);
+        common::git_setup(
+            &sibling_wt,
+            &["commit", "-m", "PRIVATE_COMMIT_SUBJECT_881 sibling"],
+        );
+        let readme = sibling_wt.join("README.md");
+        let mut text = fs::read_to_string(&readme).unwrap();
+        text.push_str("unfinished edit\n");
+        fs::write(&readme, text).unwrap();
+        fs::write(sibling_wt.join("wip-notes.txt"), "scratch\n").unwrap();
 
         let sibling_target = sibling_wt.join("target").join("debug");
         fs::create_dir_all(&sibling_target).unwrap();
@@ -187,28 +177,20 @@ impl HandoffFixture {
                 "main",
             ],
         );
-        let interrupted_external = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf 'ext 1\\n' > ext1.txt && \
-                 git add ext1.txt && \
-                 git commit -m 'PRIVATE_COMMIT_SUBJECT_881 ext 1' && \
-                 printf 'ext 2\\n' > ext2.txt && \
-                 git add ext2.txt && \
-                 git commit -m 'PRIVATE_COMMIT_SUBJECT_881 ext 2' && \
-                 printf 'untracked draft\\n' > draft.txt && \
-                 exit 1",
-            ])
-            .current_dir(&external_wt)
-            .env("GIT_AUTHOR_NAME", "Handoff Fixture")
-            .env("GIT_AUTHOR_EMAIL", "handoff@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Handoff Fixture")
-            .env("GIT_COMMITTER_EMAIL", "handoff@example.invalid")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()
-            .expect("simulate interrupted external task");
-        assert_eq!(interrupted_external.status.code(), Some(1));
+        for n in [1, 2] {
+            let file = format!("ext{n}.txt");
+            fs::write(external_wt.join(&file), format!("ext {n}\n")).unwrap();
+            common::git_setup(&external_wt, &["add", &file]);
+            common::git_setup(
+                &external_wt,
+                &[
+                    "commit",
+                    "-m",
+                    &format!("PRIVATE_COMMIT_SUBJECT_881 ext {n}"),
+                ],
+            );
+        }
+        fs::write(external_wt.join("draft.txt"), "untracked draft\n").unwrap();
 
         let external_venv = external_wt.join(".venv").join("lib");
         fs::create_dir_all(&external_venv).unwrap();

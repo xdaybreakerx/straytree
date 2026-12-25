@@ -1073,12 +1073,10 @@ fn inspect_unlisted_checkout(
 /// The stores, by common Git directory, with the discovered directories that lead to each.
 type StorePairs = Vec<(PathBuf, Vec<PathBuf>)>;
 
-/// Audits every store that the discovered directories and removed submodules belong to.
-#[allow(clippy::too_many_arguments)]
+/// Audits every store that the discovered directories and their removed submodules belong to.
 fn audit_discovered(
     runner: &GitRunner,
     discovered_set: &BTreeSet<PathBuf>,
-    removed_submodules: &BTreeSet<PathBuf>,
     canon_roots: &[PathBuf],
     jobs: usize,
     opts: &AuditOptions,
@@ -1150,22 +1148,30 @@ fn audit_discovered(
         }
     }
 
-    let mut override_stores: BTreeSet<PathBuf> = BTreeSet::new();
-    for sub_common in removed_submodules {
-        if !stores_map.contains_key(sub_common) {
-            stores_map.insert(sub_common.clone(), vec![sub_common.clone()]);
-            override_stores.insert(sub_common.clone());
-        }
+    let mut sub_expansion =
+        crate::submodules::expand_stores_with_removed_submodules(runner, &mut stores_map, jobs);
+    if sub_expansion.nesting_overflow {
+        unscoped_errors.push(Finding::simple(
+            EvidenceCode::InaccessiblePath,
+            Severity::Unknown,
+            Certainty::Unavailable,
+        ));
     }
+    let override_stores = &sub_expansion.override_stores;
+    let submodule_stores = &sub_expansion.submodule_stores;
 
     let store_pairs: StorePairs = stores_map.into_iter().collect();
 
     // Audit unique stores concurrently into pre-indexed deterministic slots.
-    let stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
+    let mut stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
         store_pairs
             .iter()
             .enumerate()
             .map(|(idx, (common_dir, store_dirs))| {
+                let needs_override = override_stores.contains(common_dir);
+                let is_submodule = needs_override
+                    || submodule_stores.contains(common_dir)
+                    || crate::submodules::is_submodule_git_dir(common_dir);
                 audit_store(
                     runner,
                     common_dir,
@@ -1175,7 +1181,8 @@ fn audit_discovered(
                     idx + 1,
                     opts,
                     rebuildable,
-                    override_stores.contains(common_dir),
+                    needs_override,
+                    is_submodule,
                 )
             })
             .collect()
@@ -1192,6 +1199,10 @@ fn audit_discovered(
                             break;
                         }
                         let (ref common_dir, ref store_dirs) = store_pairs[i];
+                        let needs_override = override_stores.contains(common_dir);
+                        let is_submodule = needs_override
+                            || submodule_stores.contains(common_dir)
+                            || crate::submodules::is_submodule_git_dir(common_dir);
                         let st = audit_store(
                             runner,
                             common_dir,
@@ -1201,7 +1212,8 @@ fn audit_discovered(
                             i + 1,
                             opts,
                             rebuildable,
-                            override_stores.contains(common_dir),
+                            needs_override,
+                            is_submodule,
                         );
                         if let Ok(mut guard) = slots.lock() {
                             guard[i] = Some(st);
@@ -1217,6 +1229,13 @@ fn audit_discovered(
             .flatten()
             .collect()
     };
+
+    for ((common_dir, _), st) in store_pairs.iter().zip(stores.iter_mut()) {
+        if let Some(errs) = sub_expansion.store_errors.remove(common_dir) {
+            st.findings.extend(errs);
+            st.status = compute_store_status(st);
+        }
+    }
 
     (store_pairs, stores)
 }
@@ -1333,17 +1352,13 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
     }
 
     // A clone or another repository's worktree can take a registered folder outside the
-    // scan roots, and removed submodules live under `<common_dir>/modules` and
-    // `<common_dir>/worktrees/*/modules`. Both are followed until no new repositories appear.
+    // scan roots. It is followed like that folder was, so another pass audits it too.
     let discovery_errors = unscoped_errors.len();
-    let mut removed_submodules: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut pass = 0usize;
     let (store_pairs, stores) = loop {
         unscoped_errors.truncate(discovery_errors);
-        let (store_pairs, mut stores) = audit_discovered(
+        let (store_pairs, stores) = audit_discovered(
             &runner,
             &discovered_set,
-            &removed_submodules,
             &canon_roots,
             jobs,
             opts,
@@ -1357,37 +1372,10 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
             .filter_map(|wt| wt.canon_path.clone())
             .filter(|dir| !discovered_set.contains(dir) && has_git_entry(dir))
             .collect();
-        let known_common_dirs: BTreeSet<PathBuf> = store_pairs
-            .iter()
-            .map(|(common_dir, _)| common_dir.clone())
-            .collect();
-        let mut sub_discovery = crate::submodules::discover_removed_submodules(
-            &runner,
-            &known_common_dirs,
-            &removed_submodules,
-            jobs,
-        );
-        if (newcomers.is_empty() && sub_discovery.new_submodules.is_empty())
-            || pass >= crate::submodules::MAX_SUBMODULE_NESTING + 2
-        {
-            if !sub_discovery.new_submodules.is_empty() {
-                unscoped_errors.push(Finding::simple(
-                    EvidenceCode::InaccessiblePath,
-                    Severity::Unknown,
-                    Certainty::Unavailable,
-                ));
-            }
-            for ((common_dir, _), st) in store_pairs.iter().zip(stores.iter_mut()) {
-                if let Some(errs) = sub_discovery.store_errors.remove(common_dir) {
-                    st.findings.extend(errs);
-                    st.status = compute_store_status(st);
-                }
-            }
+        if newcomers.is_empty() {
             break (store_pairs, stores);
         }
-        pass += 1;
         discovered_set.extend(newcomers);
-        removed_submodules.extend(sub_discovery.new_submodules);
     };
 
     let mut paired: Vec<(&Path, StoreReport)> = store_pairs
@@ -3092,6 +3080,7 @@ fn audit_store(
     opts: &AuditOptions,
     rebuildable: &BTreeSet<String>,
     needs_worktree_override: bool,
+    is_submodule_store: bool,
 ) -> StoreReport {
     let override_runner;
     let runner = if needs_worktree_override {
@@ -3374,11 +3363,13 @@ fn audit_store(
                     ),
                 }
             }
-            // If the main entry is still the Git directory itself (for example a removed
-            // submodule, or a submodule reached only via its linked worktree), check whether
-            // `core.worktree` still holds a live checkout outside the scan roots; otherwise
-            // treat it as a repository without a checkout folder.
-            if let Some(first) = wts.first_mut()
+            // For a submodule Git directory under a `modules` folder whose main entry is
+            // still the Git directory itself, check whether `core.worktree` holds a live
+            // checkout outside the scan roots; otherwise treat it as a submodule without a
+            // checkout. Non-submodule stores (such as `git init --separate-git-dir`) are
+            // left untouched so their unknown main checkout is never silently hidden.
+            if is_submodule_store
+                && let Some(first) = wts.first_mut()
                 && !first.bare
                 && is_same_dir(&first.path, common_dir)
             {

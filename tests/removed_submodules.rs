@@ -325,6 +325,7 @@ fn deinit_and_git_rm_report_branch_detached_and_stash_and_commands_work() {
     let (scode, short, _) = fx.run_cli(&fx.ws, &[]);
     assert_eq!(scode, 1);
     assert!(short.contains("app/.git/modules/sub"), "{short}");
+    assert!(short.contains("submodule without a checkout"), "{short}");
 
     let (vcode, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
     assert_eq!(vcode, 1);
@@ -717,6 +718,12 @@ fn redaction_identity_keys_and_jobs_determinism_on_removed_submodules() {
                 "redacted verbose printed command:\n{out}"
             );
         }
+        if !extra.contains(&"--json") {
+            assert!(
+                out.contains("submodule without a checkout"),
+                "redacted human output should identify removed submodule:\n{out}"
+            );
+        }
     }
 }
 
@@ -784,7 +791,7 @@ fn submodule_with_linked_worktree_after_deinit_and_git_rm() {
 }
 
 #[test]
-fn removed_submodule_blocks_repo_programs_and_ignores_module_symlinks() {
+fn removed_submodule_blocks_repo_programs_in_config() {
     let fx = Fixture::new();
     let app = fx.ws.join("app");
     fx.clone_with_origin("app", &app);
@@ -831,24 +838,12 @@ fn removed_submodule_blocks_repo_programs_and_ignores_module_symlinks() {
     git(&app, &["push"]);
     let _ = fs::remove_file(fx.canary());
 
-    // Plant a symlink loop and an escaping symlink inside `app/.git/modules`.
-    let outside_repo = fx.root.join("outside-secret");
-    fx.clone_with_origin("outside-secret", &outside_repo);
-    commit_file(&outside_repo, "outside.txt", "outside unpushed\n");
-    let modules = app.join(".git/modules");
-    symlink(&modules, modules.join("loop")).unwrap();
-    symlink(outside_repo.join(".git"), modules.join("escape")).unwrap();
-
     let (code, json) = fx.run_json(&fx.ws, &[]);
     assert!(
         !fx.canary().exists(),
         "scan ran a program from removed submodule config"
     );
     assert_eq!(code, 1, "{json}");
-    assert!(
-        find_store(&json, "outside-secret/.git").is_none(),
-        "symlink escape was followed: {json}"
-    );
     let sub_store = find_store(&json, "app/.git/modules/sub").expect("sub store");
     assert_eq!(sub_store["stashes"], 1);
     assert!(
@@ -856,6 +851,113 @@ fn removed_submodule_blocks_repo_programs_and_ignores_module_symlinks() {
             .iter()
             .any(|c| c == "detached_tip_outside_cached_refs"),
         "{sub_store}"
+    );
+}
+
+#[test]
+fn symlinked_modules_folder_and_entries_are_followed_without_duplication_or_loops() {
+    // 1. Move `.git/modules` elsewhere after `deinit` and leave a symlink to it.
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    let sub = fx.add_submodule(&app, "sub", "sub");
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&sub, "moved-modules.txt", "unpushed behind symlink\n");
+    let expected_oid = git(&sub, &["rev-parse", "HEAD"]);
+    git(&app, &["submodule", "deinit", "-f", "sub"]);
+
+    let moved_modules = fx.root.join("saved-modules");
+    fs::rename(app.join(".git/modules"), &moved_modules).unwrap();
+    symlink(&moved_modules, app.join(".git/modules")).unwrap();
+
+    // Also place a sibling repo in `ws`, and add symlinks inside `moved_modules`:
+    // - a duplicate symlink to `sub`
+    // - a symlink to the already-scanned sibling repo
+    // - a symlink loop to `.` and a symlink to `app/.git`
+    let sibling = fx.ws.join("sibling");
+    fx.clone_with_origin("sibling", &sibling);
+    symlink(moved_modules.join("sub"), moved_modules.join("sub-dup")).unwrap();
+    symlink(sibling.join(".git"), moved_modules.join("sibling-link")).unwrap();
+    symlink(&moved_modules, moved_modules.join("loop")).unwrap();
+    symlink(app.join(".git"), moved_modules.join("parent-link")).unwrap();
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    assert_eq!(json["collectors"]["git"], "completed");
+    // Exactly 3 stores: `app`, `sibling`, and `saved-modules/sub` (no duplicates!).
+    assert_eq!(json["summary"]["stores_scanned"], 3, "{json}");
+    let sub_store = find_store(&json, "saved-modules/sub").expect("symlinked submodule store");
+    assert_eq!(sub_store["status"], "review");
+    assert!(
+        all_store_codes(sub_store)
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{sub_store}"
+    );
+    let (vcode, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+    assert_eq!(vcode, 1);
+    let ran = fx.verify_verbose_commands(&verbose);
+    assert!(
+        ran.iter().any(|(_, out)| out.contains(&expected_oid[..7])),
+        "{ran:?}\n{verbose}"
+    );
+
+    // 2. Dangling symlink inside `modules/` -> exit 2 while keeping confirmed findings.
+    symlink(
+        fx.root.join("does-not-exist"),
+        moved_modules.join("dangling"),
+    )
+    .unwrap();
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(json["collectors"]["git"], "incomplete");
+    let app_store = find_store(&json, "app/.git").expect("app store");
+    assert!(
+        all_store_codes(app_store)
+            .iter()
+            .any(|c| c == "inaccessible_path"),
+        "{app_store}"
+    );
+    assert_eq!(
+        find_store(&json, "saved-modules/sub").unwrap()["status"],
+        "review"
+    );
+    fs::remove_file(moved_modules.join("dangling")).unwrap();
+
+    // 3. Symlink inside `modules/` pointing to an unreadable directory -> exit 2.
+    let locked_target = fx.root.join("locked-target");
+    fs::create_dir_all(&locked_target).unwrap();
+    symlink(&locked_target, moved_modules.join("locked-link")).unwrap();
+    let _guard = PermissionGuard::set(&locked_target, 0o000, 0o755);
+    if fs::read_dir(&locked_target).is_err() {
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 2, "{json}");
+        assert_eq!(json["collectors"]["git"], "incomplete");
+        let app_store = find_store(&json, "app/.git").expect("app store");
+        assert!(
+            all_store_codes(app_store)
+                .iter()
+                .any(|c| c == "inaccessible_path"),
+            "{app_store}"
+        );
+    }
+    drop(_guard);
+    fs::remove_file(moved_modules.join("locked-link")).unwrap();
+
+    // 4. Dangling symlink at `.git/modules` itself -> exit 2.
+    let fx2 = Fixture::new();
+    let app2 = fx2.ws.join("app2");
+    fx2.clone_with_origin("app2", &app2);
+    symlink(fx2.root.join("missing-modules"), app2.join(".git/modules")).unwrap();
+    let (code, json) = fx2.run_json(&fx2.ws, &[]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(json["collectors"]["git"], "incomplete");
+    let app2_store = find_store(&json, "app2/.git").expect("app2 store");
+    assert!(
+        all_store_codes(app2_store)
+            .iter()
+            .any(|c| c == "inaccessible_path"),
+        "{app2_store}"
     );
 }
 
@@ -1111,5 +1213,167 @@ fn base_comparison_and_replaced_submodule_folder_work_on_removed_submodule() {
     assert!(
         find_store(&json, "app/sub/.git").is_some(),
         "replacement repo at app/sub must also be reported: {json}"
+    );
+}
+
+#[test]
+fn separate_git_dir_moved_main_checkout_keeps_main_behavior() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+
+    let store = fx.root.join("store");
+    git(
+        &fx.root,
+        &[
+            "init",
+            "--separate-git-dir",
+            store.to_str().unwrap(),
+            app.to_str().unwrap(),
+        ],
+    );
+
+    let real_app = fx.root.join("real/app");
+    fs::create_dir_all(real_app.parent().unwrap()).unwrap();
+    fs::rename(&app, &real_app).unwrap();
+    fs::write(real_app.join("README.md"), "uncommitted change\n").unwrap();
+
+    let wt_x = fx.ws.join("x");
+    git(
+        &real_app,
+        &["worktree", "add", "-b", "x", wt_x.to_str().unwrap()],
+    );
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(
+        code, 2,
+        "must not hide unknown separate-git-dir checkout: {json}"
+    );
+    assert_eq!(json["collectors"]["git"], "incomplete");
+    let st = find_store(&json, "store").expect("separate git dir store");
+    assert_eq!(st["status"], "unknown");
+    let store_wt = st["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|wt| wt["path"].as_str().is_some_and(|p| p.ends_with("/store")))
+        .expect("main store entry");
+    assert!(
+        store_wt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "git_command_failed" && f["failure_context"] == "status_check"),
+        "{st}"
+    );
+    assert!(
+        st["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "git_command_failed" && f["failure_context"] == "stash_check"),
+        "{st}"
+    );
+
+    let (scode, short, _) = fx.run_cli(&fx.ws, &[]);
+    assert_eq!(scode, 2);
+    assert!(short.contains("git status failed"), "{short}");
+    assert!(short.contains("could not read stashes"), "{short}");
+    assert!(!short.contains("submodule without a checkout"), "{short}");
+}
+
+#[test]
+fn one_removed_submodule_does_not_re_audit_other_repositories() {
+    let fx = Fixture::new();
+    let mut others = Vec::new();
+    for i in 0..8 {
+        let name = format!("other-{i:02}");
+        let repo = fx.ws.join(&name);
+        fx.clone_with_origin(&name, &repo);
+        others.push(repo);
+    }
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    let sub = fx.add_submodule(&app, "sub", "sub");
+
+    let log_file = fx.root.join("per-repo-git.log");
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let real_git = real_git.trim();
+    let shim = fx.root.join("counting-git");
+    common::write_script(
+        &shim,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nexec '{}' \"$@\"\n",
+            log_file.display(),
+            real_git
+        ),
+    );
+    common::warm_up(&shim);
+
+    let count_by_dir = |log: &str, dir: &Path| -> usize {
+        let target = dir.to_str().unwrap();
+        log.lines().filter(|line| *line == target).count()
+    };
+
+    // Baseline: `app/sub` is in place.
+    fs::write(&log_file, "").unwrap();
+    let before = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            git_bin: Some(shim.clone()),
+            jobs: Some(1),
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(before.exit_code, 0);
+    let before_log = fs::read_to_string(&log_file).unwrap();
+    let before_counts: Vec<usize> = others
+        .iter()
+        .map(|repo| count_by_dir(&before_log, repo))
+        .collect();
+    let before_app = count_by_dir(&before_log, &app);
+    assert!(before_counts.iter().all(|&c| c > 0));
+
+    // Commit in `sub` without pushing and deinit it.
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&sub, "unpushed.txt", "unpushed\n");
+    git(&app, &["submodule", "deinit", "-f", "sub"]);
+
+    fs::write(&log_file, "").unwrap();
+    let after = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            git_bin: Some(shim),
+            jobs: Some(1),
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(after.exit_code, 1);
+    assert!(after.stores.iter().any(|st| {
+        st.path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("app/.git/modules/sub"))
+    }));
+    let after_log = fs::read_to_string(&log_file).unwrap();
+    let after_counts: Vec<usize> = others
+        .iter()
+        .map(|repo| count_by_dir(&after_log, repo))
+        .collect();
+    let after_app = count_by_dir(&after_log, &app);
+
+    assert_eq!(
+        before_counts, after_counts,
+        "other repositories were audited more than once when a removed submodule was present"
+    );
+    assert_eq!(
+        before_app, after_app,
+        "parent repository was audited more than once when its submodule was removed"
     );
 }

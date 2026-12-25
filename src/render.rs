@@ -1353,7 +1353,7 @@ fn worktree_row<'a>(
         row.tags.push("bare repo".to_owned());
     }
     if wt.inspection == WorktreeInspection::SkippedNoCheckout {
-        row.tags.push("no checkout".to_owned());
+        row.tags.push("submodule without a checkout".to_owned());
     }
     if wt.outside_scan_root {
         row.tags.push("outside scan root".to_owned());

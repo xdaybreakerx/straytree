@@ -294,6 +294,15 @@ impl GitRunner {
         self.record(dir);
         let mut excludes_file = None;
         if args.first() == Some(&"status") {
+            if self
+                .worktree_override_dir
+                .as_deref()
+                .is_some_and(|ov| ov == dir)
+            {
+                return Err(GitError::MalformedOutput(
+                    "git status refused on checkoutless git directory",
+                ));
+            }
             let config = self.status_config(dir)?;
             if config.has_filter {
                 return Err(GitError::UnsafeFilter);
@@ -941,6 +950,17 @@ pub fn parse_rev_list_count(out: &[u8]) -> Result<usize, GitError> {
         .map_err(|_| GitError::MalformedOutput("rev-list count overflow"))
 }
 
+/// Pre-resolved checkout override applied to a `PorcelainWorktree` entry before auditing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutOverride {
+    /// Submodule without a checkout folder (`core.worktree` unset, missing, or pointing elsewhere).
+    NoCheckout,
+    /// Checkout folder or its `.git` entry could not be read due to permissions or I/O error.
+    Unreadable,
+    /// Checkout folder and `.git` are readable, but `.git` does not lead to a valid Git directory.
+    Unconfirmed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PorcelainWorktree {
     pub path: PathBuf,
@@ -967,9 +987,9 @@ pub struct PorcelainWorktree {
     /// Never set by the parser: path of the damaged record file matched on disk, for
     /// unredacted reporting.
     pub damaged_record_path: Option<PathBuf>,
-    /// Never set by the parser: this entry is a Git directory (such as a removed submodule)
-    /// without a checkout folder on disk.
-    pub no_checkout: bool,
+    /// Never set by the parser: pre-resolved checkout override when the folder is absent,
+    /// unreadable (permission/I/O error), or unconfirmed (malformed/dangling `.git`).
+    pub checkout_override: Option<CheckoutOverride>,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -1033,7 +1053,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 head_damaged: false,
                 branch_damaged: false,
                 damaged_record_path: None,
-                no_checkout: false,
+                checkout_override: None,
             });
             continue;
         }

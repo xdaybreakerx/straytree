@@ -865,9 +865,12 @@ fn store_anchor_worktree_index(st: &StoreReport) -> Option<usize> {
     if let Some(idx) = st.worktrees.iter().position(|w| w.folder_confirmed()) {
         return Some(idx);
     }
-    st.worktrees
-        .iter()
-        .position(|w| w.inspection == WorktreeInspection::SkippedNoCheckout)
+    st.worktrees.iter().position(|w| {
+        matches!(
+            w.inspection,
+            WorktreeInspection::SkippedNoCheckout | WorktreeInspection::SkippedUnreadableCheckout
+        ) || (st.needs_worktree_override && w.inspection == WorktreeInspection::Unconfirmed)
+    })
 }
 
 fn render_aligned_rows(out: &mut String, rows: &[(String, String)]) {
@@ -2389,15 +2392,26 @@ fn write_repo(
             .iter()
             .any(|f| f.failure_context == Some(FailureContext::StatusSkippedRepoFilter))
     });
-    let target = |dir: Option<&str>, wt: Option<&WorktreeReport>| Target {
-        dir: dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
-        bare: wt.is_none_or(|wt| wt.bare),
-        no_checkout: wt.map_or(st.needs_worktree_override, |w| {
-            w.inspection == WorktreeInspection::SkippedNoCheckout
-        }),
-        filtered,
-        unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
-        redacted: report.redacted,
+    let target = |dir: Option<&str>, wt: Option<&WorktreeReport>| {
+        let no_checkout = wt.map_or(st.needs_worktree_override, |w| {
+            matches!(
+                w.inspection,
+                WorktreeInspection::SkippedNoCheckout
+                    | WorktreeInspection::SkippedUnreadableCheckout
+            ) || (st.needs_worktree_override && w.inspection == WorktreeInspection::Unconfirmed)
+        });
+        // Commands with `--git-dir=.` must run inside the store's Git directory itself:
+        // `git worktree list` drops a trailing `/.git` from `wt.path` when a symlinked
+        // module's Git directory is named `.git`.
+        let cmd_dir = if no_checkout { st.path.as_deref() } else { dir };
+        Target {
+            dir: cmd_dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
+            bare: wt.is_none_or(|wt| wt.bare),
+            no_checkout,
+            filtered,
+            unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
+            redacted: report.redacted,
+        }
     };
     let repo_target = || match anchor {
         Some(wt) => target(wt.path.as_deref(), Some(wt)),
@@ -2479,7 +2493,14 @@ fn write_repo(
     let head_width = column_width(heads.iter().map(String::as_str), 24);
     for ((row, label), head) in repo.worktrees.iter().zip(&labels).zip(&heads) {
         let own = match row.worktree {
-            Some(wt) if wt.inspection == WorktreeInspection::SkippedNoCheckout => {
+            Some(wt)
+                if matches!(
+                    wt.inspection,
+                    WorktreeInspection::SkippedNoCheckout
+                        | WorktreeInspection::SkippedUnreadableCheckout
+                ) || (st.needs_worktree_override
+                    && wt.inspection == WorktreeInspection::Unconfirmed) =>
+            {
                 if anchor.is_some_and(|a| a.folder_confirmed()) {
                     repo_target()
                 } else {

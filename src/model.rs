@@ -447,6 +447,7 @@ pub enum WorktreeInspection {
     Inspected,
     SkippedBare,
     SkippedNoCheckout,
+    SkippedUnreadableCheckout,
     SkippedStale,
     SkippedRepoFilter,
     StatusFailed,
@@ -514,7 +515,9 @@ impl WorktreeReport {
         !self.stale
             && !matches!(
                 self.inspection,
-                WorktreeInspection::Unconfirmed | WorktreeInspection::SkippedNoCheckout
+                WorktreeInspection::Unconfirmed
+                    | WorktreeInspection::SkippedNoCheckout
+                    | WorktreeInspection::SkippedUnreadableCheckout
             )
     }
 }

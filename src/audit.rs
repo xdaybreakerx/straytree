@@ -20,11 +20,12 @@ use crate::collectors::{
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, MIN_GIT_VERSION_STR, PorcelainWorktree,
-    bytes_to_pathbuf, parse_absolute_dir, parse_bare_stash_ref, parse_commit_oid,
-    parse_commit_timestamps, parse_fetch_refspecs, parse_for_each_ref_branches_with_committer,
-    parse_inside_work_tree, parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count,
-    parse_stash_list, parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
+    CheckoutOverride, GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, MIN_GIT_VERSION_STR,
+    PorcelainWorktree, bytes_to_pathbuf, parse_absolute_dir, parse_bare_stash_ref,
+    parse_commit_oid, parse_commit_timestamps, parse_fetch_refspecs,
+    parse_for_each_ref_branches_with_committer, parse_inside_work_tree, parse_remotes,
+    parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
+    parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
 };
 use crate::identity::{
     IDENTITY_ALGORITHM, IdentityKey, keyless_config_digest, serialize_normalized_config,
@@ -71,7 +72,7 @@ fn is_bare_repo_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-fn is_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn is_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| is_within_root(path, r))
 }
 
@@ -193,7 +194,7 @@ pub(crate) fn resolve_common_dir(runner: &GitRunner, dir: &Path) -> Result<PathB
     parse_absolute_dir(&out)
 }
 
-fn has_git_entry(dir: &Path) -> bool {
+pub(crate) fn has_git_entry(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join(".git")).is_ok()
 }
 
@@ -363,14 +364,14 @@ pub(crate) fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 const MAX_POINTER_BYTES: u64 = 1 << 20;
 
 /// The longest registered checkout path that is resolved.
-const MAX_RECORDED_PATH: usize = 4096;
+pub(crate) const MAX_RECORDED_PATH: usize = 4096;
 
 /// Reads a small regular file from a repository, which may be hostile: the open cannot
 /// block, and the type and size are those of the file that was opened.
 ///
 /// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
 /// error, and anything else that is not a stable regular file is an error too.
-fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     // Checked first so that a device is not opened at all, and again once open.
     let regular = |meta: fs::Metadata| {
         if meta.is_file() {
@@ -407,7 +408,7 @@ fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// The path in the contents of a Git pointer file, which Git reads as a C string.
-fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
+pub(crate) fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
     let end = bytes.iter().rposition(|b| !trailing.contains(b))? + 1;
     let path = bytes[..end].split(|&b| b == 0).next()?;
     bytes_to_pathbuf(path).ok()
@@ -417,7 +418,7 @@ fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
 /// so that `..` after one means what it means to Git, and every other component keeps the
 /// spelling it has here, there or not. Canonicalizing would take the spelling on disk, which
 /// can differ on a case-insensitive filesystem.
-fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
     let owned = |path: &Path| -> Vec<OsString> {
         path.components()
             .map(|part| part.as_os_str().to_owned())
@@ -449,7 +450,7 @@ fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
 }
 
 /// The path in the contents of a `.git` file.
-fn gitdir_line(bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn gitdir_line(bytes: &[u8]) -> Option<PathBuf> {
     pointer_path(bytes.strip_prefix(b"gitdir: ")?, b"\r\n")
 }
 
@@ -1148,8 +1149,15 @@ fn audit_discovered(
         }
     }
 
-    let mut sub_expansion =
-        crate::submodules::expand_stores_with_removed_submodules(runner, &mut stores_map, jobs);
+    let mut sub_expansion = crate::submodules::expand_stores_with_submodules(
+        runner,
+        &mut stores_map,
+        discovered_set,
+        canon_roots,
+        rebuildable,
+        &opts.config.exclude_dirs,
+        jobs,
+    );
     if sub_expansion.nesting_overflow {
         unscoped_errors.push(Finding::simple(
             EvidenceCode::InaccessiblePath,
@@ -1159,6 +1167,9 @@ fn audit_discovered(
     }
     let override_stores = &sub_expansion.override_stores;
     let submodule_stores = &sub_expansion.submodule_stores;
+    let store_checkouts = &sub_expansion.store_checkouts;
+    let all_checkouts = &sub_expansion.known_checkouts;
+    let default_checkouts = crate::submodules::StoreCheckouts::default();
 
     let store_pairs: StorePairs = stores_map.into_iter().collect();
 
@@ -1169,20 +1180,22 @@ fn audit_discovered(
             .enumerate()
             .map(|(idx, (common_dir, store_dirs))| {
                 let needs_override = override_stores.contains(common_dir);
-                let is_submodule = needs_override
-                    || submodule_stores.contains(common_dir)
-                    || crate::submodules::is_submodule_git_dir(common_dir);
+                let is_submodule = needs_override || submodule_stores.contains(common_dir);
+                let checkouts = store_checkouts
+                    .get(common_dir)
+                    .unwrap_or(&default_checkouts);
                 audit_store(
                     runner,
                     common_dir,
                     store_dirs,
-                    discovered_set,
+                    all_checkouts,
                     canon_roots,
                     idx + 1,
                     opts,
                     rebuildable,
                     needs_override,
                     is_submodule,
+                    checkouts,
                 )
             })
             .collect()
@@ -1200,20 +1213,22 @@ fn audit_discovered(
                         }
                         let (ref common_dir, ref store_dirs) = store_pairs[i];
                         let needs_override = override_stores.contains(common_dir);
-                        let is_submodule = needs_override
-                            || submodule_stores.contains(common_dir)
-                            || crate::submodules::is_submodule_git_dir(common_dir);
+                        let is_submodule = needs_override || submodule_stores.contains(common_dir);
+                        let checkouts = store_checkouts
+                            .get(common_dir)
+                            .unwrap_or(&default_checkouts);
                         let st = audit_store(
                             runner,
                             common_dir,
                             store_dirs,
-                            discovered_set,
+                            all_checkouts,
                             canon_roots,
                             i + 1,
                             opts,
                             rebuildable,
                             needs_override,
                             is_submodule,
+                            checkouts,
                         );
                         if let Ok(mut guard) = slots.lock() {
                             guard[i] = Some(st);
@@ -1391,7 +1406,12 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         for wt in &st.worktrees {
             if !wt.bare
                 && !wt.stale
-                && wt.inspection != WorktreeInspection::SkippedNoCheckout
+                && !matches!(
+                    wt.inspection,
+                    WorktreeInspection::SkippedNoCheckout
+                        | WorktreeInspection::SkippedUnreadableCheckout
+                )
+                && !(st.needs_worktree_override && wt.inspection == WorktreeInspection::Unconfirmed)
                 && let Some(ref cp) = wt.canon_path
             {
                 active_wt_roots.push(cp.clone());
@@ -3081,6 +3101,7 @@ fn audit_store(
     rebuildable: &BTreeSet<String>,
     needs_worktree_override: bool,
     is_submodule_store: bool,
+    store_checkouts: &crate::submodules::StoreCheckouts,
 ) -> StoreReport {
     let override_runner;
     let runner = if needs_worktree_override {
@@ -3217,9 +3238,21 @@ fn audit_store(
             } else {
                 None
             };
+            // Never run working-tree checks (status, ignored files, cache size) when
+            // `needs_worktree_override` is set: `entry_dir` is the Git directory itself.
+            if matches!(
+                store_checkouts.main,
+                crate::submodules::CheckoutState::Unreadable(_)
+            ) {
+                findings.push(Finding::simple(
+                    EvidenceCode::InaccessiblePath,
+                    Severity::Unknown,
+                    Certainty::Unavailable,
+                ));
+            }
             // Retain confirmed working-tree findings on the discovered non-bare entry even when
             // full worktree enumeration fails.
-            if !is_bare_repo_dir(entry_dir) {
+            if !needs_worktree_override && !is_bare_repo_dir(entry_dir) {
                 let wt_canon = canonical_path(entry_dir);
                 let wt_key_path = canonical_or_ancestor_path(entry_dir);
                 let outside = !is_within_any_root(&wt_canon, canon_roots);
@@ -3363,35 +3396,68 @@ fn audit_store(
                     ),
                 }
             }
-            // For a submodule Git directory under a `modules` folder whose main entry is
-            // still the Git directory itself, check whether `core.worktree` holds a live
-            // checkout outside the scan roots; otherwise treat it as a submodule without a
-            // checkout. Non-submodule stores (such as `git init --separate-git-dir`) are
-            // left untouched so their unknown main checkout is never silently hidden.
-            if is_submodule_store
+            // Apply pre-resolved main checkout state for submodule stores (and stores
+            // audited with `needs_worktree_override`). Non-submodule stores keep `main`'s
+            // behavior when their main checkout is unknown.
+            if (needs_worktree_override || is_submodule_store)
                 && let Some(first) = wts.first_mut()
                 && !first.bare
-                && is_same_dir(&first.path, common_dir)
             {
-                let live = if needs_worktree_override {
-                    Ok(None)
-                } else {
-                    crate::submodules::live_checkout_dir(runner, common_dir)
-                };
-                match live {
-                    Ok(Some(live_wt)) => first.path = live_wt,
-                    Ok(None) => first.no_checkout = true,
-                    Err(_) => {
-                        first.no_checkout = true;
-                        findings.push(
-                            Finding::simple(
-                                EvidenceCode::GitCommandFailed,
-                                Severity::Unknown,
-                                Certainty::Unavailable,
-                            )
-                            .with_failure(FailureContext::CommonDirCheck),
-                        );
+                let git_dir_listed = needs_worktree_override
+                    || is_same_dir(&first.path, common_dir)
+                    || (common_dir.file_name().is_some_and(|n| n == ".git")
+                        && common_dir
+                            .parent()
+                            .is_some_and(|p| is_same_dir(&first.path, p)));
+                if git_dir_listed {
+                    match &store_checkouts.main {
+                        crate::submodules::CheckoutState::Live(live_wt) => {
+                            let confirmed = runner
+                                .run_bytes(live_wt, &["rev-parse", "--show-toplevel"])
+                                .and_then(|b| parse_absolute_dir(&b))
+                                .is_ok_and(|top| is_same_dir(&top, live_wt));
+                            if confirmed {
+                                first.path = live_wt.clone();
+                            } else {
+                                first.checkout_override = Some(CheckoutOverride::Unconfirmed);
+                                first.path = common_dir.to_path_buf();
+                            }
+                        }
+                        crate::submodules::CheckoutState::Gone(_) => {
+                            first.checkout_override = Some(CheckoutOverride::NoCheckout);
+                            first.path = common_dir.to_path_buf();
+                        }
+                        crate::submodules::CheckoutState::Unreadable(_) => {
+                            first.checkout_override = Some(CheckoutOverride::Unreadable);
+                            first.path = common_dir.to_path_buf();
+                        }
+                        crate::submodules::CheckoutState::Unconfirmed(_) => {
+                            first.checkout_override = Some(CheckoutOverride::Unconfirmed);
+                            first.path = common_dir.to_path_buf();
+                        }
+                        crate::submodules::CheckoutState::Unknown => {
+                            if needs_worktree_override {
+                                first.checkout_override = Some(CheckoutOverride::NoCheckout);
+                                first.path = common_dir.to_path_buf();
+                            }
+                        }
                     }
+                }
+            }
+            // Apply pre-resolved unreadable state for linked worktrees ONLY when the folder
+            // or its `.git` cannot be read due to permissions/I/O error (never for moved,
+            // malformed, or dangling `.git` entries, which stay on `main`'s exact path).
+            for wt in wts.iter_mut().skip(1) {
+                if wt.bare {
+                    continue;
+                }
+                let wt_canon = canonical_or_ancestor_path(&wt.path);
+                let unreadable = store_checkouts.linked.iter().any(|(listed, state)| {
+                    matches!(state, crate::submodules::CheckoutState::Unreadable(_))
+                        && (listed == &wt.path || canonical_or_ancestor_path(listed) == wt_canon)
+                });
+                if unreadable {
+                    wt.checkout_override = Some(CheckoutOverride::Unreadable);
                 }
             }
             // A listed folder may no longer hold the registration's checkout: a worktree
@@ -3410,8 +3476,9 @@ fn audit_store(
             };
             let mut occupants: Vec<Option<io::Result<Occupant>>> = Vec::with_capacity(listed);
             for (index, wt) in wts[..listed].iter().enumerate() {
-                // A missing folder is stale in any case; a bare or checkoutless repo has no folder.
-                if wt.bare || wt.no_checkout || !wt.path.exists() {
+                // A missing folder is stale in any case; a bare, checkoutless, unreadable, or
+                // unconfirmed-submodule entry has no confirmed checkout folder to inspect.
+                if wt.bare || wt.checkout_override.is_some() || !wt.path.exists() {
                     occupants.push(None);
                     continue;
                 }
@@ -3503,7 +3570,7 @@ fn audit_store(
             }
             main_worktree_path = wts
                 .first()
-                .filter(|wt| !wt.bare && !wt.no_checkout)
+                .filter(|wt| !wt.bare && wt.checkout_override.is_none())
                 .map(|wt| canonical_path(&wt.path));
             wts.extend(replaced);
             // A replaced registration follows the checkout now in its folder.
@@ -3569,7 +3636,7 @@ fn audit_store(
             let kept = wts
                 .iter()
                 .zip(&wt_canons)
-                .filter(|(wt, _)| wt.replaced.is_none() && !wt.no_checkout)
+                .filter(|(wt, _)| wt.replaced.is_none() && wt.checkout_override.is_none())
                 .map(|(_, canon)| canon);
             let checkouts: BTreeSet<PathBuf> = discovered.iter().chain(kept).cloned().collect();
             let batch_tips: Option<BTreeMap<String, i64>> = {
@@ -3681,8 +3748,29 @@ fn audit_store(
                     wt_branch_refs.push((None, false, false));
                     continue;
                 }
-                if wt.no_checkout {
-                    wtr.inspection = WorktreeInspection::SkippedNoCheckout;
+                if let Some(override_kind) = wt.checkout_override {
+                    wtr.inspection = match override_kind {
+                        CheckoutOverride::NoCheckout => WorktreeInspection::SkippedNoCheckout,
+                        CheckoutOverride::Unreadable => {
+                            wtr.findings.push(Finding::simple(
+                                EvidenceCode::InaccessiblePath,
+                                Severity::Unknown,
+                                Certainty::Unavailable,
+                            ));
+                            WorktreeInspection::SkippedUnreadableCheckout
+                        }
+                        CheckoutOverride::Unconfirmed => {
+                            wtr.findings.push(
+                                Finding::simple(
+                                    EvidenceCode::GitCommandFailed,
+                                    Severity::Unknown,
+                                    Certainty::Unavailable,
+                                )
+                                .with_failure(FailureContext::StatusCheck),
+                            );
+                            WorktreeInspection::Unconfirmed
+                        }
+                    };
                     if let Some(ref br_ref) = wt.branch {
                         active_branch_to_wt
                             .entry(br_ref.clone())
@@ -3974,7 +4062,18 @@ fn audit_store(
                 }
             }
 
-            if rows.is_empty() && disk_scan.damaged_refs.is_empty() && !branch_list_failed {
+            let has_bare = worktrees.iter().any(|w| w.bare);
+            let has_detached_commit = worktrees
+                .iter()
+                .any(|w| w.detached && w.recorded_oid.is_some());
+            let has_unborn_worktree = worktrees
+                .iter()
+                .any(|w| matches!(w.head, WorktreeHead::Unborn));
+            if rows.is_empty()
+                && disk_scan.damaged_refs.is_empty()
+                && !branch_list_failed
+                && (has_bare || !has_detached_commit || has_unborn_worktree)
+            {
                 findings.push(Finding::simple(
                     EvidenceCode::UnbornBranch,
                     Severity::Review,

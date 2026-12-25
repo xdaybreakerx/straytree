@@ -738,3 +738,71 @@ fn outside_submodule_does_not_re_audit_other_repos_and_in_root_scans_cost_no_ext
         "other repositories must not be re-audited when an outside submodule is followed"
     );
 }
+
+#[test]
+fn live_nested_submodule_found_when_enclosing_submodule_lost_checkout_or_failed() {
+    let fx = Fixture::new();
+    let app = fx.root.join("app");
+    fx.clone_with_origin("app", &app);
+    commit_file(&app, "src/lib.rs", "pub fn f() {}\n");
+    git(&app, &["push"]);
+
+    let outer = fx.add_submodule(&app, "outer", "outer");
+    let deep = fx.add_submodule(&outer, "deep", "deep");
+    git(&outer, &["push"]);
+    git(&app, &["commit", "-am", "add outer and deep"]);
+    git(&app, &["push"]);
+
+    // Make an unpushed detached commit in `app/outer/deep`, then delete ONLY `app/outer/.git`
+    // so `outer` has lost its checkout while `app/outer/deep` is still a live checkout.
+    git(&deep, &["checkout", "--detach", "HEAD"]);
+    commit_file(&deep, "deep-work.txt", "unpushed deep commit\n");
+    fs::write(deep.join("deep-draft.txt"), "untracked deep work\n").unwrap();
+    fs::remove_file(outer.join(".git")).unwrap();
+
+    // 1. Scan `app/src` (so `app` is outside the scan root): `outer` is reported as a
+    //    submodule without a checkout, AND `app/outer/deep` must be reported as a live
+    //    submodule checkout outside the scan root.
+    let scan_root = app.join("src");
+    let (code, json) = fx.run_json(&scan_root, &[]);
+    assert_eq!(code, 1, "{json}");
+    let (deep_store, deep_wt) =
+        find_worktree(&json, "app/outer/deep").expect("live nested submodule below lost outer");
+    assert_eq!(deep_wt["outside_scan_root"], true, "{deep_wt}");
+    let deep_codes = all_store_codes(deep_store);
+    assert!(
+        deep_codes
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{deep_store}"
+    );
+    assert!(
+        deep_codes.iter().any(|c| c == "dirty_worktree"),
+        "{deep_store}"
+    );
+    let (scode, short, _) = fx.run_cli(&scan_root, &[]);
+    assert_eq!(scode, 1);
+    assert!(short.contains("submodule without a checkout"), "{short}");
+    assert!(short.contains("app/outer/deep"), "{short}");
+
+    // 2. Also break `app/.git/modules/outer` so it cannot be opened (`ProbeOutcome::Failed`):
+    //    scan must exit 2 AND STILL report the live nested checkout `app/outer/deep`.
+    fs::remove_file(app.join(".git/modules/outer/HEAD")).unwrap();
+    let (code, json) = fx.run_json(&scan_root, &[]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(json["collectors"]["git"], "incomplete");
+    let (deep_store, deep_wt) =
+        find_worktree(&json, "app/outer/deep").expect("live nested submodule below broken outer");
+    assert_eq!(deep_wt["outside_scan_root"], true, "{deep_wt}");
+    let deep_codes = all_store_codes(deep_store);
+    assert!(
+        deep_codes
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{deep_store}"
+    );
+    assert!(
+        deep_codes.iter().any(|c| c == "dirty_worktree"),
+        "{deep_store}"
+    );
+}

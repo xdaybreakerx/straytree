@@ -342,9 +342,16 @@ impl<'a> WalkBudget<'a> {
         }
     }
 
-    fn walk_store_roots(&mut self, common_dir: &Path, store_dirs: &[PathBuf], nesting: usize) {
+    fn walk_store_roots(
+        &mut self,
+        common_dir: &Path,
+        store_dirs: &[PathBuf],
+        inherited_outside: Option<&Path>,
+        nesting: usize,
+    ) {
         let main_outside =
-            outside_only(main_checkout_dir(common_dir, store_dirs), self.canon_roots);
+            outside_only(main_checkout_dir(common_dir, store_dirs), self.canon_roots)
+                .or_else(|| inherited_outside.map(Path::to_path_buf));
         self.walk_modules_root(
             &common_dir.join("modules"),
             nesting,
@@ -513,17 +520,21 @@ fn probe_candidate(
 ) -> ProbeOutcome {
     let mod_dir = &cand.git_dir;
     let mod_runner = runner.with_worktree_override(mod_dir);
+    let walk_nested_on_failure = |dir: &Path| {
+        let mut nested_budget =
+            WalkBudget::new(owner_common_dir, known_common_dirs, known_ids, canon_roots);
+        if nesting < MAX_SUBMODULE_NESTING {
+            nested_budget.walk_store_roots(dir, &[], cand.outside_checkout.as_deref(), nesting + 1);
+        }
+        (nested_budget.out.candidates, nested_budget.out.inaccessible)
+    };
     match resolve_common_dir(&mod_runner, mod_dir) {
         Err(ref err) => {
-            let mut nested_budget =
-                WalkBudget::new(owner_common_dir, known_common_dirs, known_ids, canon_roots);
-            if nesting < MAX_SUBMODULE_NESTING {
-                nested_budget.walk_store_roots(mod_dir, &[], nesting + 1);
-            }
+            let (nested_candidates, nested_inaccessible) = walk_nested_on_failure(mod_dir);
             ProbeOutcome::Failed {
                 maybe_old_git: maybe_old_git_error(err),
-                nested_candidates: nested_budget.out.candidates,
-                nested_inaccessible: nested_budget.out.inaccessible,
+                nested_candidates,
+                nested_inaccessible,
             }
         }
         Ok(sub_common_dir) => {
@@ -559,11 +570,15 @@ fn probe_candidate(
                         ProbeOutcome::Skip
                     }
                 }
-                Err(ref err) => ProbeOutcome::Failed {
-                    maybe_old_git: maybe_old_git_error(err),
-                    nested_candidates: Vec::new(),
-                    nested_inaccessible: 0,
-                },
+                Err(ref err) => {
+                    let (nested_candidates, nested_inaccessible) =
+                        walk_nested_on_failure(&sub_common_dir);
+                    ProbeOutcome::Failed {
+                        maybe_old_git: maybe_old_git_error(err),
+                        nested_candidates,
+                        nested_inaccessible,
+                    }
+                }
             }
         }
     }
@@ -611,19 +626,24 @@ pub(crate) fn expand_stores_with_submodules(
     let mut seen_candidate_ids: BTreeSet<FolderId> = BTreeSet::new();
     let mut nesting_overflow = false;
 
-    let mut frontier: Vec<(PathBuf, usize)> = known_common_dirs
+    let mut frontier: Vec<(PathBuf, Option<PathBuf>, usize)> = known_common_dirs
         .iter()
         .cloned()
-        .map(|dir| (dir, 0usize))
+        .map(|dir| (dir, None, 0usize))
         .collect();
 
     while !frontier.is_empty() {
         let mut pending: Vec<(ModuleCandidate, PathBuf, usize)> = Vec::new();
-        for (common_dir, nesting) in std::mem::take(&mut frontier) {
+        for (common_dir, inherited_outside, nesting) in std::mem::take(&mut frontier) {
             let store_dirs = stores_map.get(&common_dir).cloned().unwrap_or_default();
             let mut budget =
                 WalkBudget::new(&common_dir, &known_common_dirs, &known_ids, canon_roots);
-            budget.walk_store_roots(&common_dir, &store_dirs, nesting);
+            budget.walk_store_roots(
+                &common_dir,
+                &store_dirs,
+                inherited_outside.as_deref(),
+                nesting,
+            );
             if budget.out.inaccessible > 0 {
                 let errs = store_errors.entry(common_dir.clone()).or_default();
                 for _ in 0..budget.out.inaccessible {
@@ -646,7 +666,7 @@ pub(crate) fn expand_stores_with_submodules(
             }
         }
 
-        let mut next_frontier: Vec<(PathBuf, usize)> = Vec::new();
+        let mut next_frontier: Vec<(PathBuf, Option<PathBuf>, usize)> = Vec::new();
         while !pending.is_empty() {
             let batch = std::mem::take(&mut pending);
             let outcomes: Vec<ProbeOutcome> = if jobs <= 1 || batch.len() <= 1 {
@@ -702,7 +722,7 @@ pub(crate) fn expand_stores_with_submodules(
                     .collect()
             };
 
-            for ((_cand, owner, nesting), outcome) in batch.into_iter().zip(outcomes) {
+            for ((cand, owner, nesting), outcome) in batch.into_iter().zip(outcomes) {
                 match outcome {
                     ProbeOutcome::Skip => {}
                     ProbeOutcome::LiveOutside {
@@ -712,10 +732,10 @@ pub(crate) fn expand_stores_with_submodules(
                         let id_new = folder_id(&sub_common).is_none_or(|id| known_ids.insert(id));
                         if id_new && known_common_dirs.insert(sub_common.clone()) {
                             followed_checkouts.insert(worktree_dir.clone());
-                            stores_map.insert(sub_common.clone(), vec![worktree_dir]);
+                            stores_map.insert(sub_common.clone(), vec![worktree_dir.clone()]);
                             submodule_stores.insert(sub_common.clone());
                             if nesting < MAX_SUBMODULE_NESTING {
-                                next_frontier.push((sub_common, nesting + 1));
+                                next_frontier.push((sub_common, Some(worktree_dir), nesting + 1));
                             } else {
                                 nesting_overflow = true;
                             }
@@ -728,7 +748,11 @@ pub(crate) fn expand_stores_with_submodules(
                             override_stores.insert(sub_common.clone());
                             submodule_stores.insert(sub_common.clone());
                             if nesting < MAX_SUBMODULE_NESTING {
-                                next_frontier.push((sub_common, nesting + 1));
+                                next_frontier.push((
+                                    sub_common,
+                                    cand.outside_checkout,
+                                    nesting + 1,
+                                ));
                             } else {
                                 nesting_overflow = true;
                             }
@@ -749,7 +773,11 @@ pub(crate) fn expand_stores_with_submodules(
                             override_stores.insert(sub_common.clone());
                             submodule_stores.insert(sub_common.clone());
                             if nesting < MAX_SUBMODULE_NESTING {
-                                next_frontier.push((sub_common, nesting + 1));
+                                next_frontier.push((
+                                    sub_common,
+                                    cand.outside_checkout,
+                                    nesting + 1,
+                                ));
                             } else {
                                 nesting_overflow = true;
                             }

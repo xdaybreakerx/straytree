@@ -465,6 +465,24 @@ struct Claim {
     folder: PathBuf,
 }
 
+/// The folder a registration's `gitdir` file records, as Git lists it and as it resolves, for
+/// the registration directory `base`.
+fn listed_folder(base: &Path, recorded: PathBuf) -> (PathBuf, PathBuf) {
+    // Drop the `.git` before resolving: it may be a symlink, and the question is which
+    // folder it is in, not where it points.
+    let folder = match recorded.parent() {
+        Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
+        _ => recorded,
+    };
+    let resolved = resolve_forgiving(base, &folder);
+    // Git lists an absolute path as written, and resolves a relative one.
+    if folder.is_absolute() {
+        (folder, resolved)
+    } else {
+        (resolved.clone(), resolved)
+    }
+}
+
 /// This follows how Git itself reads `.git`, so that a folder Git treats as a checkout of
 /// a registration is never missed. `Ok(None)` means `dir` is certainly not one, and an
 /// error means that cannot be told.
@@ -508,24 +526,13 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Clai
     if recorded.as_os_str().len() > MAX_RECORDED_PATH {
         return Err(ErrorKind::InvalidData.into());
     }
-    // Drop the `.git` before resolving: it may be a symlink, and the question is which
-    // folder it is in, not where it points.
-    let folder = match recorded.parent() {
-        Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
-        _ => recorded,
-    };
     let Some(id) = git_dir.file_name() else {
         return Ok(None);
     };
-    let resolved = resolve_forgiving(&common_dir.join("worktrees").join(id), &folder);
+    let (listed_as, resolved) = listed_folder(&common_dir.join("worktrees").join(id), recorded);
     Ok(Some(Claim {
         git_dir,
-        // Git lists an absolute path as written, and resolves a relative one.
-        listed_as: if folder.is_absolute() {
-            folder
-        } else {
-            resolved.clone()
-        },
+        listed_as,
         folder: canonical_or_ancestor_path(&resolved),
     }))
 }
@@ -2853,17 +2860,9 @@ fn scan_worktree_records_on_disk(common_dir: &Path) -> io::Result<Vec<DiskWorktr
             Some(_) => match read_pointer_file(&gitdir_path) {
                 Ok(Some(bytes)) => match pointer_path(&bytes, b" \t\r\n") {
                     Some(recorded) if recorded.as_os_str().len() <= MAX_RECORDED_PATH => {
-                        let folder = match recorded.parent() {
-                            Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
-                            _ => recorded,
-                        };
-                        let resolved = resolve_forgiving(&entry_path, &folder);
-                        let listed_as = if folder.is_absolute() {
-                            folder
-                        } else {
-                            resolved
-                        };
-                        GitdirState::Valid { listed_as }
+                        GitdirState::Valid {
+                            listed_as: listed_folder(&entry_path, recorded).0,
+                        }
                     }
                     _ => GitdirState::Damaged,
                 },
@@ -2918,16 +2917,7 @@ fn read_disk_registrations(common_dir: &Path) -> Vec<DiskRegistration> {
         if recorded.as_os_str().len() > MAX_RECORDED_PATH {
             continue;
         }
-        let folder = match recorded.parent() {
-            Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
-            _ => recorded,
-        };
-        let resolved = resolve_forgiving(&worktrees_dir.join(&id), &folder);
-        let listed_as = if folder.is_absolute() {
-            folder
-        } else {
-            resolved
-        };
+        let (listed_as, _) = listed_folder(&worktrees_dir.join(&id), recorded);
         let (head_branch, head_oid) = match read_pointer_file(&git_dir.join("HEAD")) {
             Ok(Some(head_bytes)) => {
                 let end = head_bytes

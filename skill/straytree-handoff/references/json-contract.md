@@ -43,7 +43,7 @@ Every field below was verified against the Straytree Rust release binary (`targe
 
 ## Stores and nested repositories
 
-Clones and submodules inside a checkout are separate `stores[]` entries. A submodule with uncommitted changes appears in its own store and as a changed path in its parent. The README lists the folders discovery does not enter. Absence from `stores[]` is not evidence that no repository exists there.
+Clones and submodules inside a checkout are separate `stores[]` entries. A submodule with uncommitted changes appears in its own store and as a changed path in its parent. A submodule whose checkout folder was removed (kept under `<common_dir>/modules` or `<common_dir>/worktrees/*/modules`) also appears as its own store at its Git directory, reporting its branches, detached commits and stashes without `stale` or file findings; a clean leftover submodule stays `"ok"`. The README lists the folders discovery does not enter. Absence from `stores[]` is not evidence that no repository exists there.
 
 ## `summary` object (`Summary`)
 

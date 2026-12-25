@@ -446,6 +446,7 @@ pub enum WorktreeInspection {
     #[default]
     Inspected,
     SkippedBare,
+    SkippedNoCheckout,
     SkippedStale,
     SkippedRepoFilter,
     StatusFailed,
@@ -510,7 +511,11 @@ impl WorktreeReport {
     /// Whether this is known to be the registration's own checkout. Without that, nothing
     /// reported for it may come from running Git in the folder.
     pub fn folder_confirmed(&self) -> bool {
-        !self.stale && self.inspection != WorktreeInspection::Unconfirmed
+        !self.stale
+            && !matches!(
+                self.inspection,
+                WorktreeInspection::Unconfirmed | WorktreeInspection::SkippedNoCheckout
+            )
     }
 }
 
@@ -531,6 +536,9 @@ pub struct StoreReport {
     /// Whether comparisons may have used cached remote refs. Refs can outlive their remote.
     pub may_have_cached_remote_refs: bool,
     pub main_worktree_path: Option<std::path::PathBuf>,
+    /// True for a submodule Git directory without a checkout, whose `core.worktree` may point
+    /// to a missing folder so `--verbose` commands must override `--git-dir` and `--work-tree`.
+    pub needs_worktree_override: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

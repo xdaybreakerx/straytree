@@ -862,7 +862,12 @@ fn store_anchor_worktree_index(st: &StoreReport) -> Option<usize> {
     if let Some(idx) = st.worktrees.iter().position(|w| w.bare) {
         return Some(idx);
     }
-    st.worktrees.iter().position(|w| w.folder_confirmed())
+    if let Some(idx) = st.worktrees.iter().position(|w| w.folder_confirmed()) {
+        return Some(idx);
+    }
+    st.worktrees
+        .iter()
+        .position(|w| w.inspection == WorktreeInspection::SkippedNoCheckout)
 }
 
 fn render_aligned_rows(out: &mut String, rows: &[(String, String)]) {
@@ -1347,6 +1352,9 @@ fn worktree_row<'a>(
     if wt.bare {
         row.tags.push("bare repo".to_owned());
     }
+    if wt.inspection == WorktreeInspection::SkippedNoCheckout {
+        row.tags.push("submodule without a checkout".to_owned());
+    }
     if wt.outside_scan_root {
         row.tags.push("outside scan root".to_owned());
     }
@@ -1449,7 +1457,11 @@ fn repo_overview<'a>(
         }
         if let Some(br) = &f.branch {
             if let Some(&idx) = br.worktree_id.as_deref().and_then(|id| index_of.get(id)) {
-                let rev = Some("HEAD".to_owned());
+                let rev = if st.worktrees[idx].folder_confirmed() {
+                    Some("HEAD".to_owned())
+                } else {
+                    branch_rev(br)
+                };
                 worktrees[idx]
                     .facts
                     .push(finding_fact(report, st, f, rev, false, false, path_ctx));
@@ -1515,10 +1527,17 @@ fn repo_overview<'a>(
                     ));
                     branch_commits_shared_on_target[idx] = true;
                 } else {
+                    let rev = if wt.folder_confirmed() {
+                        Some("HEAD".to_owned())
+                    } else if let WorktreeHead::Branch(meta) = &wt.head {
+                        branch_rev(meta)
+                    } else {
+                        None
+                    };
                     worktrees[idx].facts.push(Fact::new(
                         Severity::Review,
                         format!("{n} {} not on any remote", plural(n, "commit", "commits")),
-                        Some(Inspect::Unpushed("HEAD".to_owned())),
+                        rev.map(Inspect::Unpushed),
                     ));
                 }
             }
@@ -2080,6 +2099,9 @@ fn shell_path(raw: &str, home_dirs: &[PathBuf]) -> Option<String> {
 struct Target {
     dir: Option<String>,
     bare: bool,
+    /// Repository without a checkout folder (e.g. a removed submodule), whose `core.worktree`
+    /// may point to a missing folder and must be overridden per command.
+    no_checkout: bool,
     /// A Git filter kept files from being checked somewhere in this repository, so no
     /// command here may run one.
     filtered: bool,
@@ -2109,7 +2131,9 @@ fn inspection_commands(target: &Target, facts: &[&Fact]) -> Vec<String> {
         };
         let args = match inspect {
             // `--no-optional-locks` keeps status from rewriting the index.
-            Inspect::Status | Inspect::Ignored if !target.filtered && !target.bare => {
+            Inspect::Status | Inspect::Ignored
+                if !target.filtered && !target.bare && !target.no_checkout =>
+            {
                 // As the scan counts, whatever the person's own settings are.
                 let mut status =
                     "--no-optional-locks status --short --untracked-files=normal".to_owned();
@@ -2121,7 +2145,9 @@ fn inspection_commands(target: &Target, facts: &[&Fact]) -> Vec<String> {
                 }
                 status
             }
-            Inspect::Status if target.bare => "for-each-ref refs/heads".to_owned(),
+            Inspect::Status if target.bare || target.no_checkout => {
+                "for-each-ref refs/heads".to_owned()
+            }
             Inspect::Status | Inspect::Ignored => continue,
             Inspect::Unpushed(rev) => {
                 format!("log --oneline {} --not --remotes --", shell_quote(rev))
@@ -2138,7 +2164,11 @@ fn inspection_commands(target: &Target, facts: &[&Fact]) -> Vec<String> {
             Inspect::Worktrees => "worktree list --verbose".to_owned(),
             Inspect::Processes(_) => continue,
         };
-        commands.push(format!("git -C {dir} {args}"));
+        if target.no_checkout {
+            commands.push(format!("git -C {dir} --git-dir=. --work-tree=. {args}"));
+        } else {
+            commands.push(format!("git -C {dir} {args}"));
+        }
     }
     let mut seen = BTreeSet::new();
     commands.retain(|c| seen.insert(c.clone()));
@@ -2211,8 +2241,10 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
         }
     }
     if parts.is_empty() {
-        let bare = row.worktree.is_some_and(|wt| wt.bare);
-        parts.push(if bare {
+        let no_files = row
+            .worktree
+            .is_some_and(|wt| wt.bare || wt.inspection == WorktreeInspection::SkippedNoCheckout);
+        parts.push(if no_files {
             "no files to check".to_owned()
         } else {
             "nothing found".to_owned()
@@ -2360,6 +2392,9 @@ fn write_repo(
     let target = |dir: Option<&str>, wt: Option<&WorktreeReport>| Target {
         dir: dir.and_then(|d| shell_path(d, &path_ctx.home_dirs)),
         bare: wt.is_none_or(|wt| wt.bare),
+        no_checkout: wt.map_or(st.needs_worktree_override, |w| {
+            w.inspection == WorktreeInspection::SkippedNoCheckout
+        }),
         filtered,
         unborn: wt.is_some_and(|wt| matches!(wt.head, WorktreeHead::Unborn)),
         redacted: report.redacted,
@@ -2444,6 +2479,13 @@ fn write_repo(
     let head_width = column_width(heads.iter().map(String::as_str), 24);
     for ((row, label), head) in repo.worktrees.iter().zip(&labels).zip(&heads) {
         let own = match row.worktree {
+            Some(wt) if wt.inspection == WorktreeInspection::SkippedNoCheckout => {
+                if anchor.is_some_and(|a| a.folder_confirmed()) {
+                    repo_target()
+                } else {
+                    target(wt.path.as_deref(), Some(wt))
+                }
+            }
             // Missing, or Git there may answer for a different repository.
             Some(wt) if !wt.folder_confirmed() => repo_target(),
             Some(wt) => target(wt.path.as_deref(), Some(wt)),
@@ -2658,6 +2700,7 @@ mod tests {
             base_status: BaseStoreStatus::NotRequested,
             may_have_cached_remote_refs: true,
             main_worktree_path: Some(PathBuf::from(dirty_root)),
+            needs_worktree_override: false,
         };
         let wt = WorktreeReport {
             worktree_id: "wt-01".to_owned(),
@@ -2856,6 +2899,7 @@ mod tests {
             base_status: BaseStoreStatus::NotRequested,
             may_have_cached_remote_refs: true,
             main_worktree_path: None,
+            needs_worktree_override: false,
         };
         let phrase = |st: &StoreReport| format_short_missing_upstream(st, &meta, true, false);
         let zero = "no upstream set, no unpushed commits";

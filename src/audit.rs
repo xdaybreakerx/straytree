@@ -2199,44 +2199,15 @@ fn inspect_store_stashes(
         })
         .and_then(|wt| wt.canon_path.as_deref());
 
-    let list_stashes = || -> Result<usize, GitError> {
-        if let Some(dir) = stash_wt {
+    // The stash count, and whether `refs/stash` was seen where the count did not come from
+    // `git stash list` alone.
+    let list_stashes = || -> Result<(usize, bool), GitError> {
+        if let Some(dir) = stash_wt
+            && !reftable
+        {
             let out = runner.run_bytes(dir, &["stash", "list"])?;
-            parse_stash_list(&out)
-        } else {
-            let ref_out = runner.run_bytes(
-                entry_dir,
-                &["for-each-ref", "--format=%(refname)", "refs/stash"],
-            )?;
-            if !parse_bare_stash_ref(&ref_out)? {
-                Ok(0)
-            } else {
-                let cnt_out = runner.run_bytes(
-                    entry_dir,
-                    &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
-                )?;
-                parse_rev_list_count(&cnt_out)
-            }
+            return Ok((parse_stash_list(&out)?, false));
         }
-    };
-
-    let (count, saw_stash_ref) = if let Some(dir) = stash_wt {
-        if reftable {
-            let ref_out = runner.run_bytes(
-                entry_dir,
-                &["for-each-ref", "--format=%(refname)", "refs/stash"],
-            )?;
-            if !parse_bare_stash_ref(&ref_out)? {
-                (0, false)
-            } else {
-                let out = runner.run_bytes(dir, &["stash", "list"])?;
-                (parse_stash_list(&out)?, true)
-            }
-        } else {
-            let out = runner.run_bytes(dir, &["stash", "list"])?;
-            (parse_stash_list(&out)?, false)
-        }
-    } else {
         // No checkout to run in: `git stash list` requires a worktree,
         // so inspect `refs/stash` directly using read-only plumbing commands.
         let ref_out = runner.run_bytes(
@@ -2244,15 +2215,23 @@ fn inspect_store_stashes(
             &["for-each-ref", "--format=%(refname)", "refs/stash"],
         )?;
         if !parse_bare_stash_ref(&ref_out)? {
-            (0, false)
+            return Ok((0, false));
+        }
+        let count = if let Some(dir) = stash_wt {
+            let out = runner.run_bytes(dir, &["stash", "list"])?;
+            parse_stash_list(&out)?
         } else {
             let cnt_out = runner.run_bytes(
                 entry_dir,
                 &["rev-list", "--walk-reflogs", "--count", "refs/stash", "--"],
             )?;
-            (parse_rev_list_count(&cnt_out)?, true)
-        }
+            parse_rev_list_count(&cnt_out)?
+        };
+        Ok((count, true))
     };
+    let stash_count = || list_stashes().map(|(count, _)| count);
+
+    let (count, saw_stash_ref) = list_stashes()?;
 
     if count > 0 {
         return Ok(count);
@@ -2261,7 +2240,7 @@ fn inspect_store_stashes(
     if saw_stash_ref {
         // `for-each-ref refs/stash` saw `refs/stash`, yet no stash was listed.
         // Look again before reporting in case of a concurrent stash change.
-        let retry = list_stashes()?;
+        let retry = stash_count()?;
         if retry > 0 {
             return Ok(retry);
         }
@@ -2274,7 +2253,7 @@ fn inspect_store_stashes(
 
     if !reftable
         && let Some(retry) =
-            verify_no_damaged_stash_ref(runner, entry_dir, common_dir, &list_stashes)?
+            verify_no_damaged_stash_ref(runner, entry_dir, common_dir, &stash_count)?
     {
         return Ok(retry);
     }

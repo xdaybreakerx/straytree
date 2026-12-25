@@ -437,6 +437,11 @@ pub struct WorktreeReport {
     pub replaced: Option<Replacement>,
     /// `worktree_id` in the same store of the checkout now in this registration's folder.
     pub replaced_by: Option<String>,
+    /// `worktree_id` in the same store that stands for the same Git directory / registration.
+    pub shares_registration_with: Option<String>,
+    /// Whether `detached_tip_outside_cached_refs` was dropped from this entry because
+    /// `shares_registration_with` carries it for the same commit ID. Never serialised.
+    pub detached_commit_deduplicated: bool,
     /// The path the linked registration this entry stands for records, before any link in it
     /// is followed. Never serialised.
     pub registered: Option<std::path::PathBuf>,
@@ -624,6 +629,8 @@ struct SerializedWorktree<'a> {
     moved_to: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced_by: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares_registration_with: Option<&'a str>,
     reclaimable_cache_bytes: u64,
     live_process_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -783,6 +790,7 @@ fn serialize_worktree(wt: &WorktreeReport, redacted: bool) -> SerializedWorktree
         stale: wt.stale,
         moved_to: wt.moved_to.as_deref(),
         replaced_by: wt.replaced_by.as_deref(),
+        shares_registration_with: wt.shares_registration_with.as_deref(),
         reclaimable_cache_bytes: wt.reclaimable_cache_bytes,
         live_process_count: wt.live_process_count,
         live_processes: &wt.live_processes,

@@ -590,6 +590,7 @@ fn replaced_registration_phrase(
     own_row: bool,
     now_id: Option<&str>,
     name: &str,
+    shared_target: Option<&str>,
 ) -> String {
     let unpushed = wt
         .findings
@@ -601,11 +602,28 @@ fn replaced_registration_phrase(
         WorktreeHead::Branch(br) => Some(branch_display_name(br, redacted)),
         _ => None,
     };
+    let shared_note = |target: &str| {
+        if wt.detached_commit_deduplicated {
+            format!("same Git registration as {target}; commits reported there")
+        } else {
+            format!("same Git registration as {target}")
+        }
+    };
     let now = match wt.replaced {
         // Nothing shows that another repository's checkout ever took over: a copied
         // repository lists folders that never held its own.
         Some(Replacement::OtherRepository) => {
             let lead = "this registration points to another repository's checkout";
+            if let Some(target) = shared_target {
+                let note = shared_note(target);
+                return if wt.detached_commit_deduplicated {
+                    format!("{lead}; {note} (detached, stale registration)")
+                } else if let Some(br) = branch {
+                    format!("{lead}; it records branch {br}; {note} (stale registration)")
+                } else {
+                    format!("{lead}; {note} (stale registration)")
+                };
+            }
             return match (unpushed, branch) {
                 (Some(commits), _) => {
                     format!("{lead}; it records {commits} (detached, stale registration)")
@@ -621,17 +639,37 @@ fn replaced_registration_phrase(
         _ => "now holds a different checkout",
     };
     if own_row {
+        let id = now_id.map(|id| format!(" ({id})")).unwrap_or_default();
+        if let Some(target) = shared_target
+            && wt.detached_commit_deduplicated
+        {
+            return format!(
+                "the folder {now}{id}; this registration shares its Git registration with {target} (commits reported there)"
+            );
+        }
         let holds = match unpushed {
             Some(commits) => format!("still records {commits}"),
             None => "is still recorded".to_owned(),
         };
-        let id = now_id.map(|id| format!(" ({id})")).unwrap_or_default();
-        return format!("the folder {now}{id}; this registration {holds}");
+        let suffix = shared_target
+            .map(|target| format!(" ({})", shared_note(target)))
+            .unwrap_or_default();
+        return format!("the folder {now}{id}; this registration {holds}{suffix}");
     }
-    let records = match (&unpushed, branch) {
-        (Some(commits), _) => format!("still records {commits} (detached)"),
-        (None, Some(br)) => format!("still records branch {br}"),
-        (None, None) => "is still recorded".to_owned(),
+    let records = if let Some(target) = shared_target
+        && wt.detached_commit_deduplicated
+    {
+        format!("shares its Git registration with {target}; commits reported there (detached)")
+    } else {
+        let base = match (&unpushed, branch) {
+            (Some(commits), _) => format!("still records {commits} (detached)"),
+            (None, Some(br)) => format!("still records branch {br}"),
+            (None, None) => "is still recorded".to_owned(),
+        };
+        match shared_target {
+            Some(target) => format!("{base} ({})", shared_note(target)),
+            None => base,
+        }
     };
     if wt.replaced == Some(Replacement::NotACheckout) {
         format!("this folder is no longer a checkout; its registration {records}")
@@ -1141,17 +1179,30 @@ fn worktree_row<'a>(
             .as_deref()
             .filter(|_| report.redacted)
             .map(|id| format!("{}/{id}", st.store_id));
+        let shared_target = wt
+            .shares_registration_with
+            .as_deref()
+            .and_then(|id| st.worktrees.iter().find(|w| w.worktree_id == id))
+            .map(|target| short_worktree_name(st, target, path_ctx, report.redacted));
         row.facts.insert(
             0,
             Fact {
                 severity: Severity::Review,
-                short: replaced_registration_phrase(wt, report.redacted, false, None, &row.label),
+                short: replaced_registration_phrase(
+                    wt,
+                    report.redacted,
+                    false,
+                    None,
+                    &row.label,
+                    shared_target.as_deref(),
+                ),
                 full: replaced_registration_phrase(
                     wt,
                     report.redacted,
                     true,
                     now_id.as_deref(),
                     &row.label,
+                    shared_target.as_deref(),
                 ),
                 inspect: Some(inspect),
                 from_old: false,
@@ -1305,24 +1356,44 @@ fn repo_overview<'a>(
 
     // A branch's findings name one checkout. Any other checkout of it, or one whose branch
     // is unknown, must still not read as having nothing to report.
+    let mut branch_commits_shared_on_target = vec![false; st.worktrees.len()];
     for (idx, wt) in st.worktrees.iter().enumerate() {
         if wt.bare || wt.stale || wt.detached {
             continue;
         }
-        let shared = match &wt.head {
+        let shared_owner = match &wt.head {
             WorktreeHead::Branch(meta) => meta
                 .worktree_id
                 .as_deref()
-                .is_some_and(|id| id != wt.worktree_id),
-            _ => false,
+                .filter(|&id| id != wt.worktree_id),
+            _ => None,
         };
+        let shared = shared_owner.is_some();
         match wt.outside_cached {
             OutsideCachedCount::Count(n) if shared && n > 0 => {
-                worktrees[idx].facts.push(Fact::new(
-                    Severity::Review,
-                    format!("{n} {} not on any remote", plural(n, "commit", "commits")),
-                    Some(Inspect::Unpushed("HEAD".to_owned())),
-                ));
+                if let Some(target_id) = wt.shares_registration_with.as_deref()
+                    && shared_owner == Some(target_id)
+                    && let Some(&target_idx) = index_of.get(target_id)
+                {
+                    let target_name = short_worktree_name(
+                        st,
+                        &st.worktrees[target_idx],
+                        path_ctx,
+                        report.redacted,
+                    );
+                    worktrees[idx].facts.push(Fact::new(
+                        Severity::Review,
+                        format!("same Git registration as {target_name}; commits reported there"),
+                        Some(Inspect::Worktrees),
+                    ));
+                    branch_commits_shared_on_target[idx] = true;
+                } else {
+                    worktrees[idx].facts.push(Fact::new(
+                        Severity::Review,
+                        format!("{n} {} not on any remote", plural(n, "commit", "commits")),
+                        Some(Inspect::Unpushed("HEAD".to_owned())),
+                    ));
+                }
             }
             OutsideCachedCount::Unknown
                 if shared || (st.branch_list_failed && anchor != Some(idx)) =>
@@ -1334,6 +1405,45 @@ fn repo_overview<'a>(
                 ));
             }
             _ => {}
+        }
+    }
+
+    // Note entries that share a Git registration with another entry in this store.
+    // An entry whose detached commit finding was deduplicated onto the target must not
+    // look clean, so it carries a Review fact naming that entry.
+    for (idx, wt) in st.worktrees.iter().enumerate() {
+        let Some(target_id) = wt.shares_registration_with.as_deref() else {
+            continue;
+        };
+        if is_replaced(wt) || branch_commits_shared_on_target[idx] {
+            continue;
+        }
+        let Some(&target_idx) = index_of.get(target_id) else {
+            continue;
+        };
+        let target_name =
+            short_worktree_name(st, &st.worktrees[target_idx], path_ctx, report.redacted);
+        if wt.detached_commit_deduplicated {
+            worktrees[idx].facts.push(Fact {
+                severity: Severity::Review,
+                short: format!(
+                    "same Git registration as {target_name}; commits reported there (detached)"
+                ),
+                full: format!("same Git registration as {target_name}; commits reported there"),
+                inspect: Some(Inspect::Worktrees),
+                from_old: false,
+            });
+            worktrees[idx].tags.retain(|t| t != "detached");
+        } else if wt.stale {
+            worktrees[idx].facts.push(Fact::new(
+                Severity::Review,
+                format!("same Git registration as {target_name}"),
+                Some(Inspect::Worktrees),
+            ));
+        } else {
+            worktrees[idx]
+                .tags
+                .push(format!("same Git registration as {target_name}"));
         }
     }
 
@@ -1998,7 +2108,7 @@ fn row_details(report: &Report, st: &StoreReport, row: &Row) -> Vec<String> {
     parts.extend(
         row.tags
             .iter()
-            .filter(|t| *t == "outside scan root")
+            .filter(|t| *t != "bare repo" && *t != "detached")
             .cloned(),
     );
     parts.extend(row.collected.iter().cloned());
@@ -2444,6 +2554,8 @@ mod tests {
             moved_to: None,
             replaced: None,
             replaced_by: None,
+            shares_registration_with: None,
+            detached_commit_deduplicated: false,
             registered: None,
             linked: false,
             recorded_oid: None,

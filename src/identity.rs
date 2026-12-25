@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -203,6 +204,63 @@ impl IdentityKey {
         )
     }
 
+    /// `worktrees[].worktree_key` when several registrations share both path and role (for
+    /// example relative registrations resolving to one folder), distinguished by registration ID:
+    /// HMAC-SHA256-128 over `"wt-reg\0" || canon_common_dir || "\0" || role || "\0" || canon_wt_path || "\0" || reg_id`.
+    pub fn registration_worktree_key(
+        &self,
+        canon_common_dir: &Path,
+        canon_wt_path: &Path,
+        replaced: bool,
+        reg_id: &OsStr,
+    ) -> String {
+        let common_bytes = path_bytes(canon_common_dir);
+        let wt_bytes = path_bytes(canon_wt_path);
+        let role: &[u8] = if replaced { b"replaced" } else { b"listed" };
+        let id_bytes = os_str_bytes(reg_id);
+        hmac_sha256_128_hex(
+            &self.bytes,
+            &[
+                b"wt-reg\0",
+                common_bytes.as_ref(),
+                b"\0",
+                role,
+                b"\0",
+                wt_bytes.as_ref(),
+                b"\0",
+                id_bytes.as_ref(),
+            ],
+        )
+    }
+
+    /// Deterministic fallback `worktrees[].worktree_key` when colliding entries cannot be
+    /// matched to distinct on-disk registration IDs:
+    /// HMAC-SHA256-128 over `"wt-dup\0" || canon_common_dir || "\0" || role || "\0" || canon_wt_path || "\0" || discriminator`.
+    pub fn disambiguated_worktree_key(
+        &self,
+        canon_common_dir: &Path,
+        canon_wt_path: &Path,
+        replaced: bool,
+        discriminator: &[u8],
+    ) -> String {
+        let common_bytes = path_bytes(canon_common_dir);
+        let wt_bytes = path_bytes(canon_wt_path);
+        let role: &[u8] = if replaced { b"replaced" } else { b"listed" };
+        hmac_sha256_128_hex(
+            &self.bytes,
+            &[
+                b"wt-dup\0",
+                common_bytes.as_ref(),
+                b"\0",
+                role,
+                b"\0",
+                wt_bytes.as_ref(),
+                b"\0",
+                discriminator,
+            ],
+        )
+    }
+
     /// `branches[].branch_key` and `findings[].branch.branch_key`:
     /// HMAC-SHA256-128 over `"branch\0" || canon_common_dir || "\0" || raw_refname`.
     pub fn branch_key(&self, canon_common_dir: &Path, raw_refname: &str) -> String {
@@ -220,16 +278,20 @@ impl IdentityKey {
 }
 
 fn path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
+    os_str_bytes(p.as_os_str())
+}
+
+fn os_str_bytes(s: &OsStr) -> std::borrow::Cow<'_, [u8]> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        std::borrow::Cow::Borrowed(p.as_os_str().as_bytes())
+        std::borrow::Cow::Borrowed(s.as_bytes())
     }
     #[cfg(not(unix))]
     {
-        match p.to_string_lossy() {
-            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
-            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.into_bytes()),
+        match s.to_string_lossy() {
+            std::borrow::Cow::Borrowed(text) => std::borrow::Cow::Borrowed(text.as_bytes()),
+            std::borrow::Cow::Owned(text) => std::borrow::Cow::Owned(text.into_bytes()),
         }
     }
 }
@@ -463,9 +525,18 @@ mod tests {
         let root_k = key.root_key(same_path);
         let store_k = key.store_key(same_path);
         let base_k = key.base_ref_key("/tmp/same");
+        let wt_k = key.worktree_key(same_path, same_path);
+        let repl_k = key.replaced_worktree_key(same_path, same_path);
+        let reg_k_a = key.registration_worktree_key(same_path, same_path, true, OsStr::new("a"));
+        let reg_k_b = key.registration_worktree_key(same_path, same_path, true, OsStr::new("b"));
+        let dup_k = key.disambiguated_worktree_key(same_path, same_path, true, b"a");
         assert_ne!(root_k, store_k);
         assert_ne!(root_k, base_k);
         assert_ne!(store_k, base_k);
+        assert_ne!(wt_k, repl_k);
+        assert_ne!(repl_k, reg_k_a);
+        assert_ne!(reg_k_a, reg_k_b);
+        assert_ne!(reg_k_a, dup_k);
         assert_eq!(root_k.len(), 32);
     }
 

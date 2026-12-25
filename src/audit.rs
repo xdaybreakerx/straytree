@@ -77,16 +77,7 @@ pub(crate) fn is_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 fn is_unsafe_terminal_char(c: char) -> bool {
-    c.is_control()
-        || c.is_whitespace()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    c == ' ' || crate::render::is_unprintable(c)
 }
 
 /// Sanitizes a local branch label for safe terminal output by escaping control,
@@ -897,9 +888,7 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
                 ) else {
                     continue;
                 };
-                if registration_is_gone(&st.worktrees[old])
-                    && !heads_differ(&st.worktrees[old], &st.worktrees[new])
-                {
+                if registration_is_gone(&st.worktrees[old]) {
                     st.worktrees[old].moved_to = Some(st.worktrees[new].worktree_id.clone());
                     // One worktree's commits are reported once, where its folder is now.
                     drop_duplicate_detached_commit(&mut st.worktrees, old, new);
@@ -1832,23 +1821,10 @@ enum StashLogState {
 /// Checks `<common_dir>/logs/refs/stash` using metadata only (never reads huge logs or opens FIFOs).
 fn inspect_stash_log(common_dir: &Path) -> StashLogState {
     let log_path = common_dir.join("logs").join("refs").join("stash");
-    let lmeta = match fs::symlink_metadata(&log_path) {
-        Ok(m) => m,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return StashLogState::Missing;
-        }
+    let meta = match if_present(fs::metadata(&log_path)) {
+        Ok(Some(m)) => m,
+        Ok(None) => return StashLogState::Missing,
         Err(_) => return StashLogState::UnreadableOrSpecial,
-    };
-    let meta = if lmeta.is_symlink() {
-        match fs::metadata(&log_path) {
-            Ok(m) => m,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return StashLogState::Missing;
-            }
-            Err(_) => return StashLogState::UnreadableOrSpecial,
-        }
-    } else {
-        lmeta
     };
     if !meta.is_file() {
         return StashLogState::UnreadableOrSpecial;
@@ -1998,25 +1974,12 @@ fn packed_refs_may_contain_stash(path: &Path) -> bool {
             rel += end_off + 1;
         }
         let Some((line_start, line_end, name)) = found_ref else {
-            if mid + n as u64 >= hi {
-                break;
-            }
             return true;
         };
         match name.cmp(TARGET) {
             std::cmp::Ordering::Equal => return true,
-            std::cmp::Ordering::Less => {
-                if line_end <= lo {
-                    return true;
-                }
-                lo = line_end;
-            }
-            std::cmp::Ordering::Greater => {
-                if line_start >= hi {
-                    break;
-                }
-                hi = line_start;
-            }
+            std::cmp::Ordering::Less => lo = line_end,
+            std::cmp::Ordering::Greater => hi = line_start,
         }
     }
 
@@ -2239,16 +2202,7 @@ fn is_valid_branch_component(component: &str) -> bool {
 
 /// Whether `short` (relative to `refs/heads/`) obeys `git-check-ref-format(1)`.
 fn is_valid_branch_name(short: &str) -> bool {
-    if short.is_empty()
-        || short.starts_with('/')
-        || short.ends_with('/')
-        || short.ends_with('.')
-        || short.contains("..")
-        || short.contains("@{")
-    {
-        return false;
-    }
-    short.split('/').all(is_valid_branch_component)
+    !short.ends_with('.') && short.split('/').all(is_valid_branch_component)
 }
 
 /// Parses a single-line Git textual symbolic ref (`ref: <target>`).
@@ -2327,20 +2281,7 @@ fn same_disk_file(a: &Path, b: &Path) -> bool {
 
 /// Whether Git currently resolves `rev` to a valid commit object.
 fn git_resolves_commit(runner: &GitRunner, dir: &Path, rev: &str) -> bool {
-    let spec = format!("{rev}^{{commit}}");
-    runner
-        .run_output(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &spec,
-            ],
-        )
-        .ok()
-        .is_some_and(|out| out.status.success() && parse_commit_oid(&out.stdout).is_ok())
+    matches!(resolve_base_commit(runner, dir, rev), Ok(Some(_)))
 }
 
 /// Whether Git currently recognizes `rev` as a valid symbolic ref (including a dangling one).

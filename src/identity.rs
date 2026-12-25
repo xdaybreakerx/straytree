@@ -346,19 +346,12 @@ pub fn hmac_sha256_128_hex(key: &[u8], parts: &[&[u8]]) -> String {
     encode_lower_hex(&full[..16])
 }
 
-/// Computes plain SHA-256 over the concatenation of `parts` as 64 lowercase hex characters.
-pub fn sha256_hex(parts: &[&[u8]]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(part);
-    }
-    let digest = hasher.finalize();
-    encode_lower_hex(&digest)
-}
-
 /// Computes keyless unredacted `scan_scope.config_digest` (plain SHA-256, 64 lowercase hex chars).
 pub fn keyless_config_digest(normalized_config_bytes: &[u8]) -> String {
-    sha256_hex(&[b"config\0", normalized_config_bytes])
+    let mut hasher = Sha256::new();
+    hasher.update(b"config\0");
+    hasher.update(normalized_config_bytes);
+    encode_lower_hex(&hasher.finalize())
 }
 
 /// Normalized effective config for `scan_scope.config_digest`.
@@ -400,24 +393,16 @@ pub fn serialize_normalized_config(
     processes: bool,
     base_ref: Option<&str>,
 ) -> Vec<u8> {
-    let exclude_dirs: BTreeSet<&str> = config
-        .exclude_dirs
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let extra_rebuildable_dirs: BTreeSet<&str> = config
-        .extra_rebuildable_dirs
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let extra_local_config_patterns: BTreeSet<&str> = config
-        .extra_local_config_patterns
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
+    fn non_empty_set(values: &[String]) -> BTreeSet<&str> {
+        values
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+    let exclude_dirs = non_empty_set(&config.exclude_dirs);
+    let extra_rebuildable_dirs = non_empty_set(&config.extra_rebuildable_dirs);
+    let extra_local_config_patterns = non_empty_set(&config.extra_local_config_patterns);
 
     let payload = NormalizedEffectiveConfig {
         v: 1,

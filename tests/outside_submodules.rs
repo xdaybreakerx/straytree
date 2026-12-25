@@ -2147,4 +2147,62 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
             "separate-git-dir parent solo {mode} must not claim no checkout:\n{verbose}"
         );
     }
+
+    // 11. Damaged `.git` entries on a submodule (truncated gitdir pointer to a non-Git dir,
+    //     pointer to a regular file, or an empty `.git` dir) must exit 2 (unconfirmed), never
+    //     falsely claim "submodule without a checkout".
+    for mode in ["truncated_dir", "regular_file", "empty_dot_git_dir"] {
+        let fx = Fixture::new();
+        let sub_seed = fx.root.join("seed-badgit-sub");
+        let sub_origin = fx.clone_with_origin("badgit-sub", &sub_seed);
+        let simple = fx.root.join("simple-badgit");
+        git(&fx.root, &["init", "-b", "main", simple.to_str().unwrap()]);
+        git(
+            &simple,
+            &["submodule", "add", sub_origin.to_str().unwrap(), "sub"],
+        );
+        git(&simple, &["commit", "-m", "add"]);
+
+        let solo = fx.ws.join("solo");
+        let simple_sub = simple.join("sub");
+        git(
+            &simple_sub,
+            &["worktree", "add", "--detach", solo.to_str().unwrap()],
+        );
+        let exclude = simple.join(".git/modules/sub/info/exclude");
+        fs::write(&exclude, ".env\n").unwrap();
+        fs::write(simple_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+
+        let dot_git = simple_sub.join(".git");
+        match mode {
+            "truncated_dir" => {
+                fs::write(&dot_git, "gitdir: ../.git/modules\n").unwrap();
+            }
+            "regular_file" => {
+                fs::write(simple_sub.join("plain.txt"), "not a git dir\n").unwrap();
+                fs::write(&dot_git, "gitdir: plain.txt\n").unwrap();
+            }
+            "empty_dot_git_dir" => {
+                fs::remove_file(&dot_git).unwrap();
+                fs::create_dir(&dot_git).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 2, "damaged .git ({mode}) must exit 2: {json}");
+        let (sub_store, _) =
+            find_worktree(&json, "simple-badgit/.git/modules/sub").expect("unconfirmed sub");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "git_command_failed"),
+            "damaged .git ({mode}) must emit status_check: {sub_store}"
+        );
+        let (_, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "damaged .git ({mode}) must not claim no checkout:\n{verbose}"
+        );
+    }
 }

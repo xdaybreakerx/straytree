@@ -346,12 +346,25 @@ fn classify_io_err(err: &io::Error, path: PathBuf) -> CheckoutState {
     }
 }
 
+fn classify_other_git_target(pointed: &Path, canon_wt: PathBuf) -> CheckoutState {
+    match fs::metadata(pointed) {
+        Ok(meta) if meta.is_dir() => match is_git_dir_candidate(pointed) {
+            Ok(true) => CheckoutState::Gone(Some(canon_wt)),
+            Ok(false) => CheckoutState::Unconfirmed(canon_wt),
+            Err(ref e) => classify_io_err(e, canon_wt),
+        },
+        Ok(_) => CheckoutState::Unconfirmed(canon_wt),
+        Err(ref e) => classify_io_err(e, canon_wt),
+    }
+}
+
 /// Verifies whether `wt_path` is a live checkout whose `.git` points back to `expected_git_dir`.
 ///
-/// Only a missing folder, missing `.git`, or a readable `.git` pointing elsewhere returns
-/// `CheckoutState::Gone`. Permission/I/O errors return `Unreadable`; readable entries that
-/// fail to resolve to a Git directory (malformed/oversized `.git`, FIFO, dangling pointer,
-/// symlink loop) return `Unconfirmed`.
+/// Only a missing folder, missing `.git`, or a readable `.git` resolving to another valid Git
+/// directory returns `CheckoutState::Gone`. Permission/I/O errors return `Unreadable`; readable
+/// entries that fail to resolve to a Git directory (malformed/oversized `.git`, FIFO, empty
+/// `.git` directory, pointer to a non-Git file/directory, dangling pointer, symlink loop)
+/// return `Unconfirmed`.
 fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path) -> CheckoutState {
     let normalized = || canonical_or_ancestor_path(&resolve_forgiving(norm_base, wt_path));
 
@@ -382,7 +395,7 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
     if dot_meta.is_dir() {
         return match fs::canonicalize(&dot_git) {
             Ok(pointed) if is_same_dir(&pointed, expected_git_dir) => CheckoutState::Live(canon_wt),
-            Ok(_) => CheckoutState::Gone(Some(canon_wt)),
+            Ok(pointed) => classify_other_git_target(&pointed, canon_wt),
             Err(ref e) => classify_io_err(e, canon_wt),
         };
     }
@@ -400,7 +413,7 @@ fn verify_checkout_dir(wt_path: &Path, expected_git_dir: &Path, norm_base: &Path
     };
     match fs::canonicalize(canon_wt.join(rel_or_abs)) {
         Ok(pointed) if is_same_dir(&pointed, expected_git_dir) => CheckoutState::Live(canon_wt),
-        Ok(_) => CheckoutState::Gone(Some(canon_wt)),
+        Ok(pointed) => classify_other_git_target(&pointed, canon_wt),
         Err(ref e) => classify_io_err(e, canon_wt),
     }
 }

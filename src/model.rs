@@ -317,20 +317,8 @@ impl Finding {
         count: usize,
     ) -> Self {
         Self {
-            code,
-            severity,
-            certainty,
             count: Some(count),
-            commit_count: None,
-            next_check: code.next_check_hint(),
-            dirty_breakdown: None,
-            branch: None,
-            failure_context: None,
-            worktree_record: None,
-            local_config_names: Vec::new(),
-            ref_unreadable: false,
-            unreadable_branch_dir: None,
-            packed_refs_issue: None,
+            ..Self::simple(code, severity, certainty)
         }
     }
 
@@ -341,20 +329,8 @@ impl Finding {
         commit_count: usize,
     ) -> Self {
         Self {
-            code,
-            severity,
-            certainty,
-            count: None,
             commit_count: Some(commit_count),
-            next_check: code.next_check_hint(),
-            dirty_breakdown: None,
-            branch: None,
-            failure_context: None,
-            worktree_record: None,
-            local_config_names: Vec::new(),
-            ref_unreadable: false,
-            unreadable_branch_dir: None,
-            packed_refs_issue: None,
+            ..Self::simple(code, severity, certainty)
         }
     }
 

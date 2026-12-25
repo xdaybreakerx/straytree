@@ -35,6 +35,7 @@ Every field below was verified against the Straytree Rust release binary (`targe
 | `redacted` | bool | yes | `true` when invoked with `--redact`, else `false` |
 | `exit_code` | int | yes | `0` (`ok`), `1` (`review`), or `2` (`unknown`); matches process exit code |
 | `collectors` | object | yes | `{ git, weight, processes, base }` |
+| `unsupported_git_version` | object | no | `{installed, minimum_required}`, present only when a Git check failed in a way an older Git explains and the installed Git is older than `2.36` |
 | `base` | object | no | Comparison summary when `--base` is requested |
 | `summary` | object | yes | Aggregate counters across the scan |
 | `stores` | array | yes | Deduplicated Git stores (`StoreReport[]`), deterministically sorted by canonical path |

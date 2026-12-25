@@ -1625,6 +1625,13 @@ fn write_footer(
 ) {
     let printed_git = out.lines().any(|l| l.trim_start().starts_with("git -C "));
     let _ = writeln!(out);
+    if let Some(ref git) = report.unsupported_git_version {
+        let _ = writeln!(
+            out,
+            "Git {} is installed; Straytree needs Git {} or newer. Upgrade Git and run the scan again.",
+            git.installed, git.minimum_required
+        );
+    }
     if printed_git {
         let _ = writeln!(
             out,

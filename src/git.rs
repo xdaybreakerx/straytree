@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -127,6 +129,33 @@ pub fn run_output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Ou
     })
 }
 
+/// Minimum Git version required for `git worktree list --porcelain -z` and
+/// `git rev-parse --path-format=absolute`.
+pub const MIN_GIT_VERSION: (u32, u32) = (2, 36);
+pub const MIN_GIT_VERSION_STR: &str = "2.36";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: Option<u32>,
+}
+
+impl GitVersion {
+    pub fn is_supported(self) -> bool {
+        (self.major, self.minor) >= MIN_GIT_VERSION
+    }
+}
+
+impl fmt::Display for GitVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.patch {
+            Some(patch) => write!(f, "{}.{}.{}", self.major, self.minor, patch),
+            None => write!(f, "{}.{}", self.major, self.minor),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GitRunner {
     pub timeout: Duration,
@@ -134,6 +163,8 @@ pub struct GitRunner {
     /// The user's own `core.excludesFile`, applied to `git status`.
     user_excludes_file: Option<OsString>,
     inspected: Arc<Mutex<BTreeSet<PathBuf>>>,
+    possible_old_git: Arc<AtomicBool>,
+    git_version: Arc<OnceLock<Option<GitVersion>>>,
 }
 
 /// Settings in one repository's config that change how `git status` may be run.
@@ -150,6 +181,8 @@ impl GitRunner {
             git_bin: PathBuf::from("git"),
             user_excludes_file: None,
             inspected: Arc::default(),
+            possible_old_git: Arc::default(),
+            git_version: Arc::default(),
         }
     }
 
@@ -159,7 +192,48 @@ impl GitRunner {
             git_bin,
             user_excludes_file: None,
             inspected: Arc::default(),
+            possible_old_git: Arc::default(),
+            git_version: Arc::default(),
         }
+    }
+
+    /// Marks that a check failed in a way an older Git version could explain.
+    pub fn note_possible_old_git(&self) {
+        self.possible_old_git.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether any check failed in a way an older Git version could explain.
+    pub fn should_check_git_version(&self) -> bool {
+        self.possible_old_git.load(Ordering::Relaxed)
+    }
+
+    /// Runs `git --version` at most once per `GitRunner`, outside any scanned repository,
+    /// using this runner's hardened flags, sanitized environment, binary, and timeout.
+    pub fn git_version(&self) -> Option<GitVersion> {
+        *self.git_version.get_or_init(|| {
+            #[cfg(unix)]
+            let safe_dir = PathBuf::from("/");
+            #[cfg(not(unix))]
+            let safe_dir = std::env::temp_dir();
+
+            let mut cmd = self.base_command(&safe_dir, false);
+            // Omit `--no-optional-locks` (Git 2.15+) so even older Git binaries can answer
+            // `--version`; `GIT_OPTIONAL_LOCKS=0` is still set in the environment and
+            // `GIT_DIR=/dev/null` keeps any repository out of this lookup.
+            cmd.args(
+                HARDENED_GIT_ARGS
+                    .iter()
+                    .copied()
+                    .filter(|&arg| arg != "--no-optional-locks"),
+            )
+            .env("GIT_DIR", "/dev/null")
+            .arg("--version");
+            let output = run_output_with_timeout(cmd, self.timeout).ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            parse_git_version(&output.stdout).ok()
+        })
     }
 
     fn record(&self, dir: &Path) {
@@ -232,9 +306,14 @@ impl GitRunner {
     /// `git` with hardened flags and a sanitized environment. System and user config stay
     /// out unless `with_user_config` is set.
     fn command(&self, dir: &Path, with_user_config: bool) -> Command {
+        let mut cmd = self.base_command(dir, with_user_config);
+        cmd.args(HARDENED_GIT_ARGS);
+        cmd
+    }
+
+    fn base_command(&self, dir: &Path, with_user_config: bool) -> Command {
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(dir)
-            .args(HARDENED_GIT_ARGS)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -356,6 +435,69 @@ pub(crate) fn bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, GitError> {
             std::str::from_utf8(bytes).map_err(|_| GitError::MalformedOutput("non-UTF-8 path"))?;
         Ok(PathBuf::from(s))
     }
+}
+
+/// Parses `git --version` output, such as `git version 2.39.5 (Apple Git-154)`,
+/// `git version 2.35.1.windows.2`, or `git version 2.36.0-rc1`.
+pub fn parse_git_version(out: &[u8]) -> Result<GitVersion, GitError> {
+    if out.contains(&0) {
+        return Err(GitError::MalformedOutput("NUL byte in git version"));
+    }
+    let text =
+        std::str::from_utf8(out).map_err(|_| GitError::MalformedOutput("non-UTF-8 git version"))?;
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if line.chars().any(char::is_control) {
+        return Err(GitError::MalformedOutput("control char in git version"));
+    }
+    let Some(rest) = line.strip_prefix("git version ") else {
+        return Err(GitError::MalformedOutput("missing git version prefix"));
+    };
+    let token = rest
+        .split_whitespace()
+        .next()
+        .filter(|tok| !tok.is_empty() && rest.starts_with(tok))
+        .ok_or(GitError::MalformedOutput("empty git version token"))?;
+
+    fn take_digits(s: &str) -> Result<(u32, &str), GitError> {
+        let len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if len == 0 {
+            return Err(GitError::MalformedOutput("missing git version number"));
+        }
+        let num = s[..len]
+            .parse::<u32>()
+            .map_err(|_| GitError::MalformedOutput("git version number overflow"))?;
+        Ok((num, &s[len..]))
+    }
+
+    let (major, after_major) = take_digits(token)?;
+    let Some(from_minor) = after_major.strip_prefix('.') else {
+        return Err(GitError::MalformedOutput("missing minor git version"));
+    };
+    let (minor, after_minor) = take_digits(from_minor)?;
+    let patch = if let Some(from_patch) = after_minor.strip_prefix('.') {
+        let (patch_num, after_patch) = take_digits(from_patch)?;
+        if !after_patch.is_empty()
+            && !(after_patch.starts_with(['.', '-', '+']) && after_patch.len() > 1)
+        {
+            return Err(GitError::MalformedOutput("malformed git patch version"));
+        }
+        Some(patch_num)
+    } else if after_minor.is_empty()
+        || (after_minor.starts_with(['-', '+']) && after_minor.len() > 1)
+    {
+        None
+    } else {
+        return Err(GitError::MalformedOutput("malformed git minor version"));
+    };
+
+    Ok(GitVersion {
+        major,
+        minor,
+        patch,
+    })
 }
 
 /// Parses `git ls-files --stage -z` and returns the paths of gitlinks (submodules).
@@ -1029,6 +1171,67 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::process::Command;
+
+    #[test]
+    fn parse_git_version_real_formats_numeric_ordering_and_malformed() {
+        let apple = parse_git_version(b"git version 2.39.5 (Apple Git-154)\n").unwrap();
+        assert_eq!(apple.to_string(), "2.39.5");
+        assert!(apple.is_supported());
+
+        let windows = parse_git_version(b"git version 2.35.1.windows.2\r\n").unwrap();
+        assert_eq!(windows.to_string(), "2.35.1");
+        assert!(!windows.is_supported());
+
+        let rc = parse_git_version(b"git version 2.36.0-rc1\n").unwrap();
+        assert_eq!(rc.to_string(), "2.36.0");
+        assert!(rc.is_supported());
+
+        let dot_rc = parse_git_version(b"git version 2.36.0.rc1\n").unwrap();
+        assert_eq!(dot_rc.to_string(), "2.36.0");
+        assert!(dot_rc.is_supported());
+
+        // Numeric comparison: 2.9 is older than 2.36 even though "9" > "3".
+        let two_nine = parse_git_version(b"git version 2.9\n").unwrap();
+        assert_eq!(two_nine.to_string(), "2.9");
+        assert!(!two_nine.is_supported());
+
+        let two_nine_five = parse_git_version(b"git version 2.9.5\n").unwrap();
+        assert_eq!(two_nine_five.to_string(), "2.9.5");
+        assert!(!two_nine_five.is_supported());
+
+        let ancient = parse_git_version(b"git version 1.8.3.1\n").unwrap();
+        assert_eq!(ancient.to_string(), "1.8.3");
+        assert!(!ancient.is_supported());
+
+        let future = parse_git_version(b"git version 3.0.0\n").unwrap();
+        assert_eq!(future.to_string(), "3.0.0");
+        assert!(future.is_supported());
+
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"2.35.1\n",
+            b"git version\n",
+            b"git version \n",
+            b"git version  2.35.1\n",
+            b"git version unknown\n",
+            b"git version 2\n",
+            b"git version 2.\n",
+            b"git version 2.abc\n",
+            b"git version 2.35abc\n",
+            b"git version 2.35.\n",
+            b"git version 2.35-\n",
+            b"git version 2.35.1abc\n",
+            b"git version 2.35.1.\n",
+            b"git version 2.35.1\nextra\n",
+            b"git version 2.35.1\0",
+            b"git version 2.35.1 \x1b[31m\n",
+            b"git version 99999999999999999999.0.0\n",
+            b"git version \xff\xfe\n",
+        ] {
+            assert!(parse_git_version(bad).is_err(), "accepted {bad:?}");
+        }
+    }
 
     #[test]
     fn parse_absolute_dir_valid_and_malformed() {

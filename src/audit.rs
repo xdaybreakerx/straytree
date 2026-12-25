@@ -20,11 +20,11 @@ use crate::collectors::{
 };
 use crate::config::UserConfig;
 use crate::git::{
-    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, PorcelainWorktree, bytes_to_pathbuf,
-    parse_absolute_dir, parse_bare_stash_ref, parse_commit_oid, parse_commit_timestamps,
-    parse_fetch_refspecs, parse_for_each_ref_branches_with_committer, parse_inside_work_tree,
-    parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count, parse_stash_list,
-    parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
+    GitError, GitRunner, IGNORE_SUBMODULE_CONTENTS, MIN_GIT_VERSION_STR, PorcelainWorktree,
+    bytes_to_pathbuf, parse_absolute_dir, parse_bare_stash_ref, parse_commit_oid,
+    parse_commit_timestamps, parse_fetch_refspecs, parse_for_each_ref_branches_with_committer,
+    parse_inside_work_tree, parse_remotes, parse_rev_list_count, parse_rev_list_left_right_count,
+    parse_stash_list, parse_status_porcelain_z, parse_symbolic_ref, parse_worktree_porcelain_z,
 };
 use crate::identity::{
     IDENTITY_ALGORITHM, IdentityKey, keyless_config_digest, serialize_normalized_config,
@@ -33,7 +33,8 @@ use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, Certainty,
     CollectorStatus, CollectorSummary, EvidenceCode, FailureContext, Finding, GeneratorInfo,
     IdentityInfo, OutsideCachedCount, Replacement, Report, SCHEMA_VERSION, ScanScope, Severity,
-    StoreReport, Summary, TipTimestamp, WorktreeHead, WorktreeInspection, WorktreeReport,
+    StoreReport, Summary, TipTimestamp, UnsupportedGitVersion, WorktreeHead, WorktreeInspection,
+    WorktreeReport,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -180,6 +181,10 @@ fn compare_against_base(
     parse_rev_list_left_right_count(&out)
 }
 
+fn maybe_old_git_error(err: &GitError) -> bool {
+    matches!(err, GitError::NonZero(_) | GitError::MalformedOutput(_))
+}
+
 fn resolve_common_dir(runner: &GitRunner, dir: &Path) -> Result<PathBuf, GitError> {
     let out = runner.run_bytes(
         dir,
@@ -317,7 +322,12 @@ fn join_enclosing_checkout(
         .filter(|dir| !has_git_entry(dir) && is_bare_repo_dir(dir) && tracked_below(dir))
         .cloned()
         .collect();
-    if !carried.is_empty() && tracked.is_err() {
+    if !carried.is_empty()
+        && let Err(ref err) = tracked
+    {
+        if maybe_old_git_error(err) {
+            runner.note_possible_old_git();
+        }
         errors.push(
             Finding::simple(
                 EvidenceCode::GitCommandFailed,
@@ -903,7 +913,10 @@ fn audit_discovered(
             Ok(common) => {
                 stores_map.entry(common).or_default().push(dir);
             }
-            Err(_) => {
+            Err(ref err) => {
+                if maybe_old_git_error(err) {
+                    runner.note_possible_old_git();
+                }
                 unscoped_errors.push(
                     Finding::simple(
                         EvidenceCode::GitCommandFailed,
@@ -1278,6 +1291,18 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         0
     };
 
+    let unsupported_git_version = if runner.should_check_git_version() {
+        runner
+            .git_version()
+            .filter(|v| !v.is_supported())
+            .map(|v| UnsupportedGitVersion {
+                installed: v.to_string(),
+                minimum_required: MIN_GIT_VERSION_STR,
+            })
+    } else {
+        None
+    };
+
     Report {
         schema_version: SCHEMA_VERSION,
         generator: GeneratorInfo::default(),
@@ -1287,6 +1312,7 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
         redacted: opts.redact,
         exit_code,
         collectors,
+        unsupported_git_version,
         summary,
         stores,
         unscoped_errors,
@@ -1738,7 +1764,10 @@ fn audit_store(
         .run_bytes(entry_dir, &["worktree", "list", "--porcelain", "-z"])
         .and_then(|bytes| parse_worktree_porcelain_z(&bytes))
     {
-        Err(_) => {
+        Err(ref err) => {
+            if maybe_old_git_error(err) {
+                runner.note_possible_old_git();
+            }
             worktree_list_failed = true;
             main_worktree_path = if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
             {

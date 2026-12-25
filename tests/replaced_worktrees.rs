@@ -1982,6 +1982,16 @@ const LAYOUTS: &[&[Change]] = {
         &[Delete("b"), Copy("a", "b")],
         &[Move("b", "moved"), Copy("moved", "copy")],
         &[Move("a", "spare"), Move("b", "a"), Move("spare", "b")],
+        &[Copy("b", "b-copy")],
+        &[Delete("b"), Delete("c"), Link("a", "b"), Link("a", "c")],
+        &[Move("b", "copy1"), Copy("copy1", "copy2"), Link("a", "b")],
+        &[Delete("b"), Copy("a", "b"), Copy("a", "a-copy")],
+        &[
+            Move("a", "moved-a"),
+            Move("b", "moved-b"),
+            Move("c", "a"),
+            Link("a", "b"),
+        ],
     ]
 };
 
@@ -2094,4 +2104,564 @@ fn a_head_that_moves_during_the_scan_hides_no_commit() {
     assert_eq!(codes(&now), [UNPUSHED], "{now}");
     assert_eq!(now["findings"][0]["commit_count"], 1, "{now}");
     assert_eq!(now["vs_base"]["ahead"], 1, "{now}");
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    let status = Command::new("cp")
+        .arg("-R")
+        .args([from, to])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn copy_of_a_present_worktree_reports_unpushed_commit_once() {
+    for relative in [false, true] {
+        for detached in [true, false] {
+            for copy_name in ["a-copy", "0-copy"] {
+                let fx = Fixture::new();
+                git(
+                    &fx.app,
+                    &["config", "worktree.useRelativePaths", &relative.to_string()],
+                );
+                let orig = fx.add_worktree("a", detached);
+                commit(&orig, "only-in-a.txt");
+                let copy = fx.ws.join(copy_name);
+                copy_dir(&orig, &copy);
+
+                // Clean copy: must still not look clean in human views, and must link in JSON.
+                let clean = fx.scan();
+                assert_eq!(clean.exit_code, 1);
+                for wt in worktrees(&clean) {
+                    assert!(wt.get("moved_to").is_none(), "{wt}");
+                }
+                let orig_entry = only_entry(&clean, &orig);
+                let copy_entry = only_entry(&clean, &copy);
+                assert!(orig_entry.get("shares_registration_with").is_none());
+                assert_eq!(
+                    copy_entry["shares_registration_with"],
+                    orig_entry["worktree_id"]
+                );
+                if detached {
+                    assert_eq!(assert_none_missing(&fx, &clean), 1);
+                    assert_eq!(codes(&orig_entry), [UNPUSHED]);
+                    assert!(codes(&copy_entry).is_empty(), "{copy_entry}");
+                }
+                let [short, verbose] = both_views(&clean);
+                assert_eq!(counts(&short), (3, 0, 3), "{short}");
+                assert_eq!(counts(&verbose), (3, 0, 3), "{verbose}");
+                assert!(
+                    row(&short, copy_name)
+                        .contains("same Git registration as a; commits reported there"),
+                    "{short}"
+                );
+                assert!(
+                    !row(&short, copy_name).contains("commit not on any remote"),
+                    "{short}"
+                );
+                assert!(
+                    short.contains("2 need a look · 0 couldn't check · 1 nothing found (exit 1)"),
+                    "{short}"
+                );
+                let copy_verbose = common::row(&verbose, copy_name);
+                assert!(
+                    copy_verbose.contains("same Git registration as a; commits reported there"),
+                    "{verbose}"
+                );
+                assert!(!copy_verbose.contains("nothing found"), "{verbose}");
+
+                // Dirty copy with an ignored local-config file: per-copy findings stay on copy.
+                fs::write(fx.app.join(".git/info/exclude"), ".env\n").unwrap();
+                fs::write(copy.join("draft.txt"), "draft\n").unwrap();
+                fs::write(copy.join(".env"), "SECRET=1\n").unwrap();
+                let dirty = fx.scan();
+                let orig_entry = only_entry(&dirty, &orig);
+                let copy_entry = only_entry(&dirty, &copy);
+                assert_eq!(
+                    copy_entry["shares_registration_with"],
+                    orig_entry["worktree_id"]
+                );
+                let copy_codes = codes(&copy_entry);
+                assert!(copy_codes.contains(&"dirty_worktree"), "{copy_entry}");
+                assert!(
+                    copy_codes.contains(&"ignored_possible_local_config"),
+                    "{copy_entry}"
+                );
+                assert!(!copy_codes.contains(&UNPUSHED), "{copy_entry}");
+                assert!(!codes(&orig_entry).contains(&"dirty_worktree"));
+                if detached {
+                    assert_eq!(assert_none_missing(&fx, &dirty), 1);
+                }
+                let [short, verbose] = both_views(&dirty);
+                assert!(
+                    row(&short, copy_name).contains("1 untracked file"),
+                    "{short}"
+                );
+                assert!(row(&short, copy_name).contains(".env"), "{short}");
+                assert!(
+                    common::row(&verbose, copy_name).contains("1 untracked file"),
+                    "{verbose}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_copies_of_a_missing_worktree_report_unpushed_commit_once() {
+    for relative in [false, true] {
+        for detached in [true, false] {
+            let fx = Fixture::new();
+            git(
+                &fx.app,
+                &["config", "worktree.useRelativePaths", &relative.to_string()],
+            );
+            let old = fx.add_worktree("a", detached);
+            commit(&old, "only-in-a.txt");
+            let copy1 = fx.ws.join("copy1");
+            let copy2 = fx.ws.join("copy2");
+            fs::rename(&old, &copy1).unwrap();
+            copy_dir(&copy1, &copy2);
+            fs::write(copy2.join("draft.txt"), "draft\n").unwrap();
+
+            let report = fx.scan();
+            assert_eq!(report.exit_code, 1);
+            for wt in worktrees(&report) {
+                assert!(wt.get("moved_to").is_none(), "{wt}");
+            }
+            let old_entry = only_entry(&report, &old);
+            let c1 = only_entry(&report, &copy1);
+            let c2 = only_entry(&report, &copy2);
+            assert_eq!(old_entry["stale"], true);
+            assert!(c1.get("shares_registration_with").is_none());
+            assert_eq!(old_entry["shares_registration_with"], c1["worktree_id"]);
+            assert_eq!(c2["shares_registration_with"], c1["worktree_id"]);
+            assert_eq!(codes(&old_entry), [STALE]);
+            assert!(codes(&c2).contains(&"dirty_worktree"));
+            assert!(!codes(&c2).contains(&UNPUSHED));
+            if detached {
+                assert_eq!(assert_none_missing(&fx, &report), 1);
+                assert_eq!(codes(&c1), [UNPUSHED]);
+            }
+
+            let [short, verbose] = both_views(&report);
+            assert_eq!(counts(&short), (4, 0, 4), "{short}");
+            assert_eq!(counts(&verbose), (4, 0, 4), "{verbose}");
+            assert!(
+                short.contains("3 need a look · 0 couldn't check · 1 nothing found (exit 1)"),
+                "{short}"
+            );
+            assert!(
+                row(&short, "copy2")
+                    .contains("same Git registration as copy1; commits reported there"),
+                "{short}"
+            );
+            assert!(row(&short, "copy2").contains("1 untracked file"), "{short}");
+            assert!(
+                !row(&short, "copy2").contains("commit not on any remote"),
+                "{short}"
+            );
+            assert!(
+                row(&short, "a").contains("same Git registration as copy1"),
+                "{short}"
+            );
+            assert!(
+                !row(&short, "a").contains("commit not on any remote"),
+                "{short}"
+            );
+            if detached {
+                assert!(
+                    row(&short, "a").contains("commits reported there"),
+                    "{short}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_copies_of_a_replaced_worktree_report_unpushed_commit_once() {
+    let fx = Fixture::new();
+    let (a, b) = fx.pair(true);
+    commit(&a, "only-in-a.txt");
+    let copy1 = fx.ws.join("copy1");
+    let copy2 = fx.ws.join("copy2");
+    fs::rename(&a, &copy1).unwrap();
+    copy_dir(&copy1, &copy2);
+    fs::rename(&b, &a).unwrap();
+
+    let report = fx.scan();
+    assert_eq!(assert_none_missing(&fx, &report), 2);
+    let (_, old_a) = replaced_pair(&report, &a);
+    let c1 = only_entry(&report, &copy1);
+    let c2 = only_entry(&report, &copy2);
+    assert!(old_a.get("moved_to").is_none(), "{old_a}");
+    assert_eq!(old_a["shares_registration_with"], c1["worktree_id"]);
+    assert_eq!(c2["shares_registration_with"], c1["worktree_id"]);
+    assert_eq!(codes(&old_a), [STALE]);
+    assert_eq!(codes(&c1), [UNPUSHED]);
+    assert!(codes(&c2).is_empty(), "{c2}");
+    let [short, verbose] = both_views(&report);
+    assert!(
+        row(&short, "a").contains("shares its Git registration with copy1; commits reported there"),
+        "{short}"
+    );
+    assert!(
+        unwrapped(&verbose)
+            .contains("shares its Git registration with copy1 (commits reported there)"),
+        "{verbose}"
+    );
+}
+
+/// If HEAD moves during the scan so two copies report different commit IDs, neither commit
+/// is dropped.
+#[test]
+fn copies_with_different_reported_commits_keep_both() {
+    let fx = Fixture::new();
+    let a = fx.add_worktree("a", true);
+    let oid_a = commit(&a, "only-in-a.txt");
+    let other = fx.add_worktree("other", true);
+    commit(&other, "one.txt");
+    let oid_other = commit(&other, "two.txt");
+    let copy = fx.ws.join("a-copy");
+    copy_dir(&a, &copy);
+
+    let report = fx.scan_with(AuditOptions {
+        git_bin: Some(fx.fake_git(
+            "*/a-copy\\ *rev-parse\\ --verify*HEAD*",
+            &format!("echo {oid_other}; exit 0"),
+        )),
+        ..AuditOptions::default()
+    });
+    let orig_entry = only_entry(&report, &a);
+    let copy_entry = only_entry(&report, &copy);
+    assert_eq!(codes(&orig_entry), [UNPUSHED], "{orig_entry}");
+    assert_eq!(orig_entry["findings"][0]["commit_count"], 1, "{orig_entry}");
+    assert_eq!(codes(&copy_entry), [UNPUSHED], "{copy_entry}");
+    assert_eq!(copy_entry["findings"][0]["commit_count"], 2, "{copy_entry}");
+    // Confirm the original commit wasn't lost either.
+    assert!(reported_commits(&fx, &report).contains(&oid_a));
+    assert!(reported_commits(&fx, &report).contains(&oid_other));
+}
+
+#[test]
+fn relative_registrations_sharing_a_folder_link_moved_worktree() {
+    // Case 2a: relative, b moved to moved, symlink b -> a (detached and branch).
+    for detached in [true, false] {
+        let fx = Fixture::new();
+        git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+        let (a, b) = fx.pair(detached);
+        let moved = fx.ws.join("moved");
+        fs::rename(&b, &moved).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+
+        let report = fx.scan();
+        let moved_entry = only_entry(&report, &moved);
+        let stale: Vec<Value> = entries_at(&report, &a)
+            .into_iter()
+            .filter(|wt| wt["stale"] == true)
+            .collect();
+        let [old_b] = stale.as_slice() else {
+            panic!("expected one stale entry at a: {stale:?}");
+        };
+        assert_eq!(old_b["moved_to"], moved_entry["worktree_id"], "{old_b}");
+        if detached {
+            assert_eq!(assert_none_missing(&fx, &report), 1);
+            assert_eq!(codes(old_b), [STALE]);
+            assert_eq!(codes(&moved_entry), [UNPUSHED]);
+        }
+        let [short, verbose] = both_views(&report);
+        assert_eq!(counts(&short), (3, 1, 3), "{short}");
+        assert_eq!(counts(&verbose), (3, 1, 3), "{verbose}");
+        assert!(
+            row(&short, "moved").contains("folder moved here from a (old registration)"),
+            "{short}"
+        );
+    }
+
+    // Case 2c: relative, b moved, c moved over a, symlink b -> a (detached and branch).
+    for detached in [true, false] {
+        let fx = Fixture::new();
+        git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+        let [a, b, c] = [("a", 3), ("b", 1), ("c", 2)].map(|(name, commits)| {
+            let path = fx.add_worktree(name, detached);
+            for n in 0..commits {
+                commit(&path, &format!("{name}-{n}.txt"));
+            }
+            path
+        });
+        let moved = fx.ws.join("moved");
+        fs::rename(&b, &moved).unwrap();
+        move_over(&c, &a);
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+
+        let report = fx.scan();
+        if detached {
+            assert_eq!(assert_none_missing(&fx, &report), 6);
+        }
+        let moved_entry = only_entry(&report, &moved);
+        let old_entries: Vec<Value> = entries_at(&report, &a)
+            .into_iter()
+            .filter(|wt| wt["stale"] == true)
+            .collect();
+        assert_eq!(old_entries.len(), 2, "{old_entries:?}");
+        let linked: Vec<&Value> = old_entries
+            .iter()
+            .filter(|wt| wt.get("moved_to").is_some())
+            .collect();
+        let unlinked: Vec<&Value> = old_entries
+            .iter()
+            .filter(|wt| wt.get("moved_to").is_none())
+            .collect();
+        assert_eq!(linked.len(), 1, "{old_entries:?}");
+        assert_eq!(unlinked.len(), 1, "{old_entries:?}");
+        assert_eq!(linked[0]["moved_to"], moved_entry["worktree_id"]);
+        if detached {
+            assert_eq!(codes(linked[0]), [STALE]);
+            assert_eq!(unlinked[0]["findings"][1]["commit_count"], 3);
+        }
+    }
+
+    // Case 2d: relative a and b detached on the SAME commit; b moved, symlink b -> a.
+    // a's live `.git` opens `worktrees/a`, proving it cannot be `worktrees/b`.
+    let fx = Fixture::new();
+    git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+    let a = fx.add_worktree("a", true);
+    let shared_oid = commit(&a, "shared.txt");
+    let b = fx.ws.join("b");
+    git(
+        &fx.app,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            b.to_str().unwrap(),
+            &shared_oid,
+        ],
+    );
+    let moved = fx.ws.join("moved");
+    fs::rename(&b, &moved).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+
+    let report = fx.scan();
+    let moved_entry = only_entry(&report, &moved);
+    let stale: Vec<Value> = entries_at(&report, &a)
+        .into_iter()
+        .filter(|wt| wt["stale"] == true)
+        .collect();
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(stale[0]["moved_to"], moved_entry["worktree_id"]);
+    assert_eq!(codes(&stale[0]), [STALE]);
+    // Both a and moved are separate registrations on the same commit, so each reports it once.
+    assert_eq!(unpushed_findings(&report), 2);
+}
+
+/// A `git` wrapper that reverses the linked-worktree stanzas of `git worktree list --porcelain -z`.
+fn git_reversing_worktree_list(fx: &Fixture) -> PathBuf {
+    let wrapper = fx.root.join("git-reverse-wt");
+    let script = r#"#!/bin/sh
+case "$*" in
+  *"worktree list --porcelain -z"*)
+    exec python3 -c '
+import subprocess, sys
+out = subprocess.check_output(["git", *sys.argv[1:]])
+stanzas = [s for s in out.split(b"\0\0") if s]
+if len(stanzas) > 2:
+    stanzas = [stanzas[0], *reversed(stanzas[1:])]
+sys.stdout.buffer.write(b"\0\0".join(stanzas) + b"\0\0")
+' "$@"
+    ;;
+esac
+exec git "$@"
+"#;
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[test]
+fn relative_registrations_sharing_a_folder_have_unique_stable_keys() {
+    let key = IdentityKey::from_bytes(vec![42; 32]).unwrap();
+    for detached in [true, false] {
+        let fx = Fixture::new();
+        git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+        let (a, b) = fx.pair(detached);
+        let c = fx.add_worktree("c", detached);
+        commit(&c, "only-in-c.txt");
+
+        let scan = |redact, jobs, git_bin| {
+            fx.scan_with(AuditOptions {
+                redact,
+                jobs: Some(jobs),
+                identity_key: Some(key.clone()),
+                git_bin,
+                now_unix: Some(2_000_000_000),
+                ..AuditOptions::default()
+            })
+        };
+
+        let before = scan(false, 1, None);
+        let a_key_before = only_entry(&before, &a)["worktree_key"].clone();
+        let app_key_before = only_entry(&before, &fx.app)["worktree_key"].clone();
+
+        link_over(&a, &b);
+        link_over(&a, &c);
+
+        let r1 = scan(false, 1, None);
+        let r8 = scan(false, 8, None);
+        let r_redacted = scan(true, 1, None);
+        let r_reversed = scan(false, 1, Some(git_reversing_worktree_list(&fx)));
+
+        let keys = |r: &Report| -> Vec<String> {
+            worktrees(r)
+                .iter()
+                .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let first = keys(&r1);
+        assert_eq!(first.len(), 4);
+        assert_eq!(
+            first.iter().collect::<BTreeSet<_>>().len(),
+            4,
+            "every entry must have a unique key: {first:?}"
+        );
+        // Non-colliding entries keep their exact pre-existing keys.
+        assert_eq!(only_live(&r1, &a)["worktree_key"], a_key_before);
+        assert_eq!(only_entry(&r1, &fx.app)["worktree_key"], app_key_before);
+        // Identical across jobs, redaction, and reversed `git worktree list` order.
+        assert_eq!(keys(&r8), first);
+        assert_eq!(keys(&r_redacted), first);
+        assert_eq!(keys(&r_reversed), first);
+        assert_eq!(
+            serde_json::to_value(&r1).unwrap(),
+            serde_json::to_value(&r_reversed).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&r1).unwrap(),
+            serde_json::to_value(&r8).unwrap()
+        );
+    }
+
+    // Also test multiple relative registrations pointing to a plain (non-checkout) folder.
+    let fx = Fixture::new();
+    git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+    let b = fx.add_worktree("b", true);
+    let c = fx.add_worktree("c", true);
+    commit(&b, "b.txt");
+    commit(&c, "c.txt");
+    let plain = fx.ws.join("plain");
+    fs::create_dir(&plain).unwrap();
+    link_over(&plain, &b);
+    link_over(&plain, &c);
+
+    let r1 = fx.scan_with(AuditOptions {
+        identity_key: Some(key.clone()),
+        now_unix: Some(2_000_000_000),
+        ..AuditOptions::default()
+    });
+    let r_rev = fx.scan_with(AuditOptions {
+        identity_key: Some(key),
+        git_bin: Some(git_reversing_worktree_list(&fx)),
+        now_unix: Some(2_000_000_000),
+        ..AuditOptions::default()
+    });
+    let keys: Vec<String> = worktrees(&r1)
+        .iter()
+        .map(|wt| wt["worktree_key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 3, "{keys:?}");
+    assert_eq!(
+        serde_json::to_value(&r1).unwrap(),
+        serde_json::to_value(&r_rev).unwrap()
+    );
+}
+
+#[test]
+fn copied_and_relative_worktrees_do_not_depend_on_jobs() {
+    let fx = Fixture::new();
+    git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+    let a = fx.add_worktree("a", true);
+    let b = fx.add_worktree("b", true);
+    let c = fx.add_worktree("c", true);
+    commit(&a, "a.txt");
+    commit(&b, "b.txt");
+    commit(&c, "c.txt");
+    copy_dir(&a, &fx.ws.join("a-copy"));
+    fs::rename(&b, fx.ws.join("b-moved")).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    fs::rename(&c, fx.ws.join("c-copy1")).unwrap();
+    copy_dir(&fx.ws.join("c-copy1"), &fx.ws.join("c-copy2"));
+
+    let other = fx.ws.join("other");
+    init_with_work(&other);
+    let key = IdentityKey::from_bytes(vec![99; 32]).unwrap();
+
+    let scan = |jobs| {
+        serde_json::to_value(fx.scan_with(AuditOptions {
+            jobs: Some(jobs),
+            identity_key: Some(key.clone()),
+            now_unix: Some(2_000_000_000),
+            ..AuditOptions::default()
+        }))
+        .unwrap()
+    };
+    let one = scan(1);
+    assert_eq!(one["summary"]["stores_scanned"], 2);
+    assert_eq!(scan(8), one);
+}
+
+#[test]
+fn redacted_shared_registration_and_relative_reports_name_nothing() {
+    let fx = Fixture::new();
+    git(&fx.app, &["config", "worktree.useRelativePaths", "true"]);
+    let a = fx.add_worktree("private-alpha", true);
+    let oid_a = commit(&a, "private-file-a.txt");
+    copy_dir(&a, &fx.ws.join("private-alpha-copy"));
+
+    let b = fx.add_worktree("private-beta", false);
+    let oid_b = commit(&b, "private-file-b.txt");
+    let b1 = fx.ws.join("private-beta-one");
+    let b2 = fx.ws.join("private-beta-two");
+    fs::rename(&b, &b1).unwrap();
+    copy_dir(&b1, &b2);
+
+    let c = fx.add_worktree("private-gamma", true);
+    let oid_c = commit(&c, "private-file-c.txt");
+    fs::rename(&c, fx.ws.join("private-gamma-moved")).unwrap();
+    std::os::unix::fs::symlink(&a, &c).unwrap();
+
+    let report = fx.scan_with(AuditOptions {
+        redact: true,
+        identity_key: Some(IdentityKey::from_bytes(vec![11; 32]).unwrap()),
+        ..AuditOptions::default()
+    });
+    assert_eq!(report.exit_code, 1);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(
+        json.contains("\"shares_registration_with\":\"wt-"),
+        "{json}"
+    );
+    assert!(json.contains("\"moved_to\":\"wt-"), "{json}");
+    let [short, verbose] = both_views(&report);
+    assert!(
+        short.contains("same Git registration as store-01/wt-"),
+        "{short}"
+    );
+    assert!(
+        verbose.contains("same Git registration as store-01/wt-"),
+        "{verbose}"
+    );
+    for output in [&json, &short, &verbose] {
+        for secret in [
+            "private-",
+            fx.root.to_str().unwrap(),
+            &oid_a[..7],
+            &oid_b[..7],
+            &oid_c[..7],
+        ] {
+            assert!(!output.contains(secret), "{secret} leaked: {output}");
+        }
+    }
 }

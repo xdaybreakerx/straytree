@@ -446,6 +446,8 @@ fn gitdir_line(bytes: &[u8]) -> Option<PathBuf> {
 /// The registration of this store that `dir/.git` leads to, as the checkout folder it
 /// records.
 struct Claim {
+    /// The canonical registration directory under `<common_dir>/worktrees/<id>`.
+    git_dir: PathBuf,
     /// The path Git lists the registration at, before any link in it is followed.
     listed_as: PathBuf,
     /// The folder that path leads to on disk.
@@ -506,6 +508,7 @@ fn claimed_registration(dir: &Path, common_dir: &Path) -> io::Result<Option<Clai
     };
     let resolved = resolve_forgiving(&common_dir.join("worktrees").join(id), &folder);
     Ok(Some(Claim {
+        git_dir,
         // Git lists an absolute path as written, and resolves a relative one.
         listed_as: if folder.is_absolute() {
             folder
@@ -713,11 +716,118 @@ fn heads_differ(a: &WorktreeReport, b: &WorktreeReport) -> bool {
             .is_some_and(|(a, b)| a != b)
 }
 
-/// Sets `moved_to` where a missing registration has certainly moved to another entry.
+/// Returns the commit count reported by `detached_tip_outside_cached_refs` on `wt`, if any.
+fn detached_finding_count(wt: &WorktreeReport) -> Option<usize> {
+    wt.findings
+        .iter()
+        .find(|f| f.code == EvidenceCode::DetachedTipOutsideCachedRefs)
+        .and_then(|f| f.commit_count)
+}
+
+/// Drops `detached_tip_outside_cached_refs` from `from` only when `to` carries the same
+/// finding (same commit count) for the same non-empty commit ID.
+fn drop_duplicate_detached_commit(
+    worktrees: &mut [WorktreeReport],
+    from: usize,
+    to: usize,
+) -> bool {
+    if from == to {
+        return false;
+    }
+    let same_oid = worktrees[from].recorded_oid.is_some()
+        && worktrees[from].recorded_oid == worktrees[to].recorded_oid;
+    let from_count = detached_finding_count(&worktrees[from]);
+    let to_count = detached_finding_count(&worktrees[to]);
+    if same_oid && from_count.is_some() && from_count == to_count {
+        worktrees[from]
+            .findings
+            .retain(|f| f.code != EvidenceCode::DetachedTipOutsideCachedRefs);
+        worktrees[from].outside_cached = OutsideCachedCount::NotApplicable;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether `wt` is a missing or replaced registration that can be linked as moved or shared.
+fn registration_is_gone(wt: &WorktreeReport) -> bool {
+    wt.replaced.is_some()
+        || wt.stale
+            && wt.canon_path.as_deref().is_some_and(|path| {
+                fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            })
+}
+
+/// Whether `wt` is a live confirmed checkout whose `.git` leads to a different registration
+/// directory than `git_dir`, proving it cannot be the registration `git_dir`.
+fn confirmed_different_git_dir(wt: &WorktreeReport, common_dir: &Path, git_dir: &Path) -> bool {
+    if !wt.folder_confirmed() || wt.bare {
+        return false;
+    }
+    let Some(dir) = wt.canon_path.as_deref() else {
+        return false;
+    };
+    matches!(
+        claimed_registration(dir, common_dir),
+        Ok(Some(own)) if !is_same_dir(&own.git_dir, git_dir)
+    )
+}
+
+/// Foreign claimants grouped by canonical registration directory (`common_dir/worktrees/<id>`).
+struct RegistrationClaims<'a> {
+    listed_as: PathBuf,
+    claimants: Vec<&'a PathBuf>,
+}
+
+/// Finds the unique registration entry in `st.worktrees` that matches `(git_dir, listed_as)`
+/// and `target` (the live folder claiming it), excluding entries whose `HEAD` differs from
+/// `target` or live folders that open a different registration directory, and ensuring no
+/// other registration claiming `listed_as` could also match that entry.
+fn unique_registration_entry(
+    st: &StoreReport,
+    common_dir: &Path,
+    git_dir: &Path,
+    listed_as: &Path,
+    target: usize,
+    all_claims: &BTreeMap<PathBuf, RegistrationClaims<'_>>,
+) -> Option<usize> {
+    let entries: Vec<usize> = (0..st.worktrees.len())
+        .filter(|&i| {
+            st.worktrees[i].registered.as_deref() == Some(listed_as)
+                && !confirmed_different_git_dir(&st.worktrees[i], common_dir, git_dir)
+                && !heads_differ(&st.worktrees[i], &st.worktrees[target])
+        })
+        .collect();
+    let &[old] = entries.as_slice() else {
+        return None;
+    };
+    // If another registration directory also records `listed_as` and has a claimant whose
+    // HEAD is unknown or does not differ from `old`, we cannot be sure which registration
+    // `old` is.
+    let contested = all_claims.iter().any(|(other_git_dir, other)| {
+        !is_same_dir(other_git_dir, git_dir)
+            && other.listed_as == listed_as
+            && other.claimants.iter().any(|other_dir| {
+                match st.worktrees.iter().find(|wt| {
+                    wt.canon_path
+                        .as_deref()
+                        .is_some_and(|path| is_same_dir(path, other_dir))
+                }) {
+                    Some(other_wt) => !heads_differ(&st.worktrees[old], other_wt),
+                    None => true,
+                }
+            })
+    });
+    if contested { None } else { Some(old) }
+}
+
+/// Sets `moved_to` where a missing or replaced registration has certainly moved to another
+/// entry, and `shares_registration_with` where multiple entries certainly share one Git
+/// directory / registration.
 ///
 /// Runs once every store is audited, because a folder that any store led the scan into may
 /// claim another store's registration. `inspected` holds every directory the scan looked in.
-/// Anything short of one missing entry and one claimant among them all stays unlinked.
+/// Anything short of certainty stays unlinked.
 fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet<PathBuf>) {
     let listed = stores
         .iter()
@@ -739,62 +849,149 @@ fn link_moved_worktrees(stores: &mut [(&Path, StoreReport)], inspected: BTreeSet
         if st.worktree_list_failed {
             continue;
         }
-        let mut claims: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
+        let mut claims: BTreeMap<PathBuf, RegistrationClaims<'_>> = BTreeMap::new();
         let mut claims_complete = true;
         for dir in &folders {
             match foreign_registration(dir, common_dir) {
                 Ok(None) => {}
                 Ok(Some(claim)) => {
-                    let claimants = claims.entry(claim.listed_as).or_default();
-                    if !claimants.iter().any(|other| is_same_dir(other, dir)) {
-                        claimants.push(dir);
+                    let entry = claims
+                        .entry(claim.git_dir)
+                        .or_insert_with(|| RegistrationClaims {
+                            listed_as: claim.listed_as,
+                            claimants: Vec::new(),
+                        });
+                    if !entry.claimants.iter().any(|other| is_same_dir(other, dir)) {
+                        entry.claimants.push(dir);
                     }
                 }
                 // This folder could be a second claimant of any registration.
                 Err(_) => claims_complete = false,
             }
         }
-        if !claims_complete {
-            continue;
+
+        // Pass 1: link genuine single-claimant moves (`moved_to`).
+        if claims_complete {
+            for (git_dir, reg_claims) in &claims {
+                let [claimant] = reg_claims.claimants.as_slice() else {
+                    continue;
+                };
+                let Some(new) = st.worktrees.iter().position(|wt| {
+                    wt.canon_path
+                        .as_deref()
+                        .is_some_and(|path| is_same_dir(path, claimant))
+                }) else {
+                    continue;
+                };
+                let Some(old) = unique_registration_entry(
+                    st,
+                    common_dir,
+                    git_dir,
+                    &reg_claims.listed_as,
+                    new,
+                    &claims,
+                ) else {
+                    continue;
+                };
+                if registration_is_gone(&st.worktrees[old])
+                    && !heads_differ(&st.worktrees[old], &st.worktrees[new])
+                {
+                    st.worktrees[old].moved_to = Some(st.worktrees[new].worktree_id.clone());
+                    // One worktree's commits are reported once, where its folder is now.
+                    drop_duplicate_detached_commit(&mut st.worktrees, old, new);
+                }
+            }
         }
 
-        for (listed_as, claimants) in claims {
-            let [claimant] = claimants.as_slice() else {
+        // Pass 2: link entries that certainly share one Git directory / registration
+        // (for example a copied worktree folder, or a missing/replaced registration claimed
+        // by multiple copies). Never sets `moved_to`.
+        let mut live_groups: BTreeMap<PathBuf, (Option<PathBuf>, Vec<usize>)> = BTreeMap::new();
+        for (idx, wt) in st.worktrees.iter().enumerate() {
+            if wt.bare || !wt.folder_confirmed() {
+                continue;
+            }
+            let Some(dir) = wt.canon_path.as_deref() else {
                 continue;
             };
-            // Where links lead plays no part: only the registration that records this path
-            // is the one claimed, and two that record it cannot be told apart.
-            let entries: Vec<usize> = (0..st.worktrees.len())
-                .filter(|&i| st.worktrees[i].registered.as_ref() == Some(&listed_as))
-                .collect();
-            let &[old] = entries.as_slice() else {
-                continue;
+            let resolved = match claimed_registration(dir, common_dir) {
+                Ok(Some(claim)) => Some((claim.git_dir, Some(claim.listed_as))),
+                _ => match named_git_dir(dir) {
+                    Ok(gd) if is_same_dir(&gd, common_dir) => Some((gd, None)),
+                    _ => None,
+                },
             };
-            let wt = &st.worktrees[old];
-            // The old folder must verifiably hold something else or be gone, not merely
-            // be unreadable.
-            let gone = wt.replaced.is_some()
-                || wt.stale
-                    && wt.canon_path.as_deref().is_some_and(|path| {
-                        fs::symlink_metadata(path)
-                            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-                    });
-            let new = st.worktrees.iter().position(|wt| {
-                wt.canon_path
-                    .as_deref()
-                    .is_some_and(|path| is_same_dir(path, claimant))
-            });
-            if let (true, Some(new)) = (gone, new)
-                // Only ever rejects a match, so that folding cannot hide a commit.
-                && !heads_differ(&st.worktrees[old], &st.worktrees[new])
-            {
-                st.worktrees[old].moved_to = Some(st.worktrees[new].worktree_id.clone());
-                // One worktree's commits are reported once, where its folder is now.
-                let detached = |f: &Finding| f.code == EvidenceCode::DetachedTipOutsideCachedRefs;
-                if st.worktrees[new].findings.iter().any(detached) {
-                    st.worktrees[old].findings.retain(|f| !detached(f));
-                    st.worktrees[old].outside_cached = OutsideCachedCount::NotApplicable;
+            if let Some((git_dir, listed_as)) = resolved {
+                let entry = live_groups
+                    .entry(git_dir)
+                    .or_insert((listed_as, Vec::new()));
+                entry.1.push(idx);
+            }
+        }
+
+        for (git_dir, (listed_as, members)) in live_groups {
+            let foreign_count = claims.get(&git_dir).map_or(0, |c| c.claimants.len());
+            if members.len() < 2 && foreign_count < 2 {
+                continue;
+            }
+            // Pick one deterministic primary entry to report the shared HEAD's commits:
+            // 1. The live registered/main checkout for this Git directory, if present.
+            // 2. Otherwise, the member already named by `branches[].worktree_id` (so
+            //    branch and detached reporting agree).
+            // 3. Otherwise, the first member carrying `detached_tip_outside_cached_refs`.
+            // 4. Otherwise, the first member in deterministic path order.
+            let is_registered_or_main = |idx: usize| -> bool {
+                let wt = &st.worktrees[idx];
+                if listed_as.is_some() {
+                    wt.registered.is_some()
+                } else {
+                    st.main_worktree_path
+                        .as_deref()
+                        .is_some_and(|main| wt.canon_path.as_deref() == Some(main))
                 }
+            };
+            let is_branch_owner = |idx: usize| -> bool {
+                let id = st.worktrees[idx].worktree_id.as_str();
+                st.branches
+                    .iter()
+                    .any(|br| br.meta.worktree_id.as_deref() == Some(id))
+            };
+            let primary = members
+                .iter()
+                .copied()
+                .find(|&idx| is_registered_or_main(idx))
+                .or_else(|| members.iter().copied().find(|&idx| is_branch_owner(idx)))
+                .or_else(|| {
+                    members
+                        .iter()
+                        .copied()
+                        .find(|&idx| detached_finding_count(&st.worktrees[idx]).is_some())
+                })
+                .unwrap_or(members[0]);
+            let primary_id = st.worktrees[primary].worktree_id.clone();
+
+            for &idx in &members {
+                if idx == primary {
+                    continue;
+                }
+                st.worktrees[idx].shares_registration_with = Some(primary_id.clone());
+                let dropped = drop_duplicate_detached_commit(&mut st.worktrees, idx, primary);
+                st.worktrees[idx].detached_commit_deduplicated = dropped;
+            }
+
+            // When the original folder is missing or replaced and multiple copies claim its
+            // registration, link that stale registration entry too (without setting `moved_to`).
+            if claims_complete
+                && let Some(ref listed_as) = listed_as
+                && st.worktrees[primary].registered.is_none()
+                && let Some(old) =
+                    unique_registration_entry(st, common_dir, &git_dir, listed_as, primary, &claims)
+                && st.worktrees[old].moved_to.is_none()
+                && registration_is_gone(&st.worktrees[old])
+            {
+                st.worktrees[old].shares_registration_with = Some(primary_id);
+                let dropped = drop_duplicate_detached_commit(&mut st.worktrees, old, primary);
+                st.worktrees[old].detached_commit_deduplicated = dropped;
             }
         }
     }
@@ -1613,6 +1810,209 @@ fn recorded_tip(runner: &GitRunner, dir: &Path, oid: &str) -> Result<Option<i64>
     }
 }
 
+struct DiskRegistration {
+    id: OsString,
+    git_dir: PathBuf,
+    listed_as: PathBuf,
+    head_branch: Option<String>,
+    head_oid: Option<String>,
+}
+
+/// Reads registrations under `<common_dir>/worktrees` in deterministic name order.
+/// Only called when two or more entries in a store share a `worktree_key`.
+fn read_disk_registrations(common_dir: &Path) -> Vec<DiskRegistration> {
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(OsString, PathBuf)> = entries
+        .flatten()
+        .map(|entry| (entry.file_name(), entry.path()))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut regs = Vec::new();
+    for (id, path) in names {
+        let Ok(git_dir) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let Ok(Some(bytes)) = read_pointer_file(&git_dir.join("gitdir")) else {
+            continue;
+        };
+        let Some(recorded) = pointer_path(&bytes, b" \t\r\n") else {
+            continue;
+        };
+        if recorded.as_os_str().len() > MAX_RECORDED_PATH {
+            continue;
+        }
+        let folder = match recorded.parent() {
+            Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
+            _ => recorded,
+        };
+        let resolved = resolve_forgiving(&worktrees_dir.join(&id), &folder);
+        let listed_as = if folder.is_absolute() {
+            folder
+        } else {
+            resolved
+        };
+        let (head_branch, head_oid) = match read_pointer_file(&git_dir.join("HEAD")) {
+            Ok(Some(head_bytes)) => {
+                let end = head_bytes
+                    .iter()
+                    .rposition(|b| !b" \t\r\n".contains(b))
+                    .map_or(0, |pos| pos + 1);
+                let trimmed = &head_bytes[..end];
+                if let Some(rest) = trimmed.strip_prefix(b"ref:") {
+                    let ref_bytes = rest
+                        .iter()
+                        .position(|b| !b" \t".contains(b))
+                        .map_or(&[][..], |start| &rest[start..]);
+                    let branch = std::str::from_utf8(ref_bytes)
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    (branch, None)
+                } else {
+                    let oid = parse_commit_oid(trimmed)
+                        .ok()
+                        .map(|s| s.to_ascii_lowercase());
+                    (None, oid)
+                }
+            }
+            _ => (None, None),
+        };
+        regs.push(DiskRegistration {
+            id,
+            git_dir,
+            listed_as,
+            head_branch,
+            head_oid,
+        });
+    }
+    regs
+}
+
+/// Replaces `worktree_key` ONLY for entries that currently collide in `worktrees`, leaving
+/// every unique key untouched. Matching against sorted on-disk registration directories
+/// keeps keys stable across scans and independent of `git worktree list` order or `--jobs`.
+fn resolve_duplicate_worktree_keys(
+    common_dir: &Path,
+    worktrees: &mut [WorktreeReport],
+    wt_key_paths: &[PathBuf],
+    key: &IdentityKey,
+) {
+    let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, wt) in worktrees.iter().enumerate() {
+        if let Some(ref k) = wt.worktree_key {
+            by_key.entry(k.clone()).or_default().push(idx);
+        }
+    }
+    let colliding_groups: Vec<Vec<usize>> = by_key
+        .into_values()
+        .filter(|indices| indices.len() > 1)
+        .collect();
+    if colliding_groups.is_empty() {
+        return;
+    }
+
+    let disk_regs = read_disk_registrations(common_dir);
+    let mut used_regs = vec![false; disk_regs.len()];
+    let mut claimed_by_unique: Vec<PathBuf> = Vec::new();
+    for (idx, wt) in worktrees.iter().enumerate() {
+        let is_colliding = colliding_groups.iter().any(|g| g.contains(&idx));
+        if !is_colliding
+            && wt.folder_confirmed()
+            && let Some(dir) = wt.canon_path.as_deref()
+            && let Ok(Some(claim)) = claimed_registration(dir, common_dir)
+        {
+            claimed_by_unique.push(claim.git_dir);
+        }
+    }
+
+    for mut indices in colliding_groups {
+        indices.sort_by(|&a, &b| {
+            let order = |i: usize| {
+                let wt = &worktrees[i];
+                (
+                    &wt.recorded_branch,
+                    &wt.recorded_oid,
+                    wt.detached,
+                    wt.stale,
+                    &wt_key_paths[i],
+                )
+            };
+            order(a).cmp(&order(b))
+        });
+
+        let mut unmatched = Vec::new();
+        for idx in indices {
+            let wt = &worktrees[idx];
+            let key_path = &wt_key_paths[idx];
+            let target_listed = wt.registered.as_deref().unwrap_or(key_path.as_path());
+            let matched = disk_regs.iter().enumerate().position(|(r, reg)| {
+                if used_regs[r]
+                    || claimed_by_unique
+                        .iter()
+                        .any(|gd| is_same_dir(gd, &reg.git_dir))
+                {
+                    return false;
+                }
+                let path_matches =
+                    reg.listed_as == target_listed || is_same_dir(&reg.listed_as, key_path);
+                if !path_matches {
+                    return false;
+                }
+                if wt.recorded_branch.is_some() {
+                    reg.head_branch == wt.recorded_branch
+                } else if wt.detached && wt.recorded_oid.is_some() {
+                    reg.head_branch.is_none() && reg.head_oid == wt.recorded_oid
+                } else {
+                    false
+                }
+            });
+            if let Some(r) = matched {
+                used_regs[r] = true;
+                let replaced = worktrees[idx].replaced_by.is_some();
+                worktrees[idx].worktree_key = Some(key.registration_worktree_key(
+                    common_dir,
+                    key_path,
+                    replaced,
+                    &disk_regs[r].id,
+                ));
+            } else {
+                unmatched.push(idx);
+            }
+        }
+
+        let mut seen_discriminators: BTreeMap<(Option<String>, Option<String>, bool), usize> =
+            BTreeMap::new();
+        for idx in unmatched {
+            let wt = &worktrees[idx];
+            let sig = (
+                wt.recorded_branch.clone(),
+                wt.recorded_oid.clone(),
+                wt.detached,
+            );
+            let ordinal = {
+                let count = seen_discriminators.entry(sig).or_default();
+                let current = *count;
+                *count += 1;
+                current
+            };
+            let branch = wt.recorded_branch.as_deref().unwrap_or("");
+            let oid = wt.recorded_oid.as_deref().unwrap_or("");
+            let discriminator = format!("{branch}\0{oid}\0{}\0{ordinal}", u8::from(wt.detached));
+            let replaced = wt.replaced_by.is_some();
+            worktrees[idx].worktree_key = Some(key.disambiguated_worktree_key(
+                common_dir,
+                &wt_key_paths[idx],
+                replaced,
+                discriminator.as_bytes(),
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_store(
     runner: &GitRunner,
@@ -1731,7 +2131,7 @@ fn audit_store(
     // 2. Enumerate worktrees (needed before stash check in case `entry_dir` is a bare hub).
     let mut worktrees = Vec::new();
     let mut wt_branch_refs: Vec<(Option<String>, bool)> = Vec::new();
-    let mut active_branch_to_wt: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_branch_to_wt: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let mut worktree_list_failed = false;
     let main_worktree_path: Option<PathBuf>;
     match runner
@@ -1776,6 +2176,8 @@ fn audit_store(
                     moved_to: None,
                     replaced: None,
                     replaced_by: None,
+                    shares_registration_with: None,
+                    detached_commit_deduplicated: false,
                     registered: None,
                     linked: false,
                     recorded_oid: None,
@@ -1957,9 +2359,30 @@ fn audit_store(
                 .map(|wt| canonical_path(&wt.path));
             wts.extend(replaced);
             // A replaced registration follows the checkout now in its folder.
-            wts.sort_by_key(|wt| {
-                let folder = wt.shares_folder_with.as_ref().unwrap_or(&wt.path);
-                (folder.clone(), wt.replaced.is_some())
+            // Break ties deterministically so order never depends on `git worktree list`.
+            wts.sort_by(|a, b| {
+                let fa = a.shares_folder_with.as_ref().unwrap_or(&a.path);
+                let fb = b.shares_folder_with.as_ref().unwrap_or(&b.path);
+                (
+                    fa,
+                    a.replaced.is_some(),
+                    &a.path,
+                    &a.branch,
+                    &a.head_oid,
+                    a.detached,
+                    a.head_unborn,
+                    a.prunable,
+                )
+                    .cmp(&(
+                        fb,
+                        b.replaced.is_some(),
+                        &b.path,
+                        &b.branch,
+                        &b.head_oid,
+                        b.detached,
+                        b.head_unborn,
+                        b.prunable,
+                    ))
             });
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
             let kept = wts
@@ -1997,6 +2420,7 @@ fn audit_store(
                 }
             };
 
+            let mut wt_key_paths: Vec<PathBuf> = Vec::with_capacity(wts.len());
             for (wt_idx, (wt, wt_canon)) in wts.into_iter().zip(wt_canons).enumerate() {
                 // A replaced registration whose folder is a link, or leads where another
                 // entry is, keeps the path it records, which is what tells the two apart.
@@ -2011,6 +2435,7 @@ fn audit_store(
                 } else {
                     canonical_or_ancestor_path(&wt.path)
                 };
+                wt_key_paths.push(wt_key_path.clone());
                 let outside = !is_within_any_root(shown, canon_roots);
                 // The checkout of this store now in a replaced folder sorts before it.
                 let replaced_by = wt
@@ -2056,6 +2481,8 @@ fn audit_store(
                     moved_to: None,
                     replaced: wt.replaced,
                     replaced_by,
+                    shares_registration_with: None,
+                    detached_commit_deduplicated: false,
                     registered: wt.registered.clone(),
                     linked,
                     recorded_oid: wt.head_oid.clone(),
@@ -2119,9 +2546,21 @@ fn audit_store(
                 }
 
                 if let Some(ref br_ref) = wt.branch {
-                    active_branch_to_wt
-                        .entry(br_ref.clone())
-                        .or_insert_with(|| wtr.worktree_id.clone());
+                    let is_primary = wt.registered.is_some()
+                        || main_worktree_path
+                            .as_deref()
+                            .is_some_and(|main| main == wt_canon.as_path());
+                    match active_branch_to_wt.get_mut(br_ref) {
+                        Some((id, existing_primary)) if is_primary && !*existing_primary => {
+                            *id = wtr.worktree_id.clone();
+                            *existing_primary = true;
+                        }
+                        None => {
+                            active_branch_to_wt
+                                .insert(br_ref.clone(), (wtr.worktree_id.clone(), is_primary));
+                        }
+                        _ => {}
+                    }
                 }
 
                 inspect_active_worktree(
@@ -2144,6 +2583,9 @@ fn audit_store(
                 );
                 worktrees.push(wtr);
                 wt_branch_refs.push((wt.branch, wt.head_unborn));
+            }
+            if let Some(key) = opts.identity_key.as_ref() {
+                resolve_duplicate_worktree_keys(common_dir, &mut worktrees, &wt_key_paths, key);
             }
         }
     }
@@ -2221,7 +2663,9 @@ fn audit_store(
                         .as_ref()
                         .map(|k| k.branch_key(common_dir, &row.full_ref)),
                     label: (!opts.redact).then(|| safe_branch_label(short_name)),
-                    worktree_id: active_branch_to_wt.get(&row.full_ref).cloned(),
+                    worktree_id: active_branch_to_wt
+                        .get(&row.full_ref)
+                        .map(|(id, _)| id.clone()),
                 };
                 if row.upstream.is_empty() {
                     findings.push(

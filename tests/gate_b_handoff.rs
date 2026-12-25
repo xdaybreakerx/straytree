@@ -1,14 +1,11 @@
-use std::collections::BTreeMap;
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use straytree::render::render_human_report;
 use tempfile::TempDir;
 
@@ -35,142 +32,17 @@ const FORBIDDEN_HUMAN_CLAIMS: &[&str] = &[
     "kill ",
 ];
 
-fn find_real_bin(name: &str) -> PathBuf {
-    let path_var = std::env::var_os("PATH").expect("PATH must be set");
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate `{name}` on PATH");
-}
-
-fn git_setup(dir: &Path, args: &[&str]) {
-    let out = Command::new(find_real_bin("git"))
-        .current_dir(dir)
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Handoff Fixture")
-        .env("GIT_AUTHOR_EMAIL", "handoff@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Handoff Fixture")
-        .env("GIT_COMMITTER_EMAIL", "handoff@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut map = BTreeMap::new();
-    for entry_res in walkdir::WalkDir::new(root).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-        if entry.path_is_symlink() {
-            let target = fs::read_link(entry.path())
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            map.insert(rel, format!("SYMLINK:{target}"));
-            continue;
-        }
-        if entry.file_type().is_dir() {
-            map.insert(rel, "DIR".to_owned());
-            continue;
-        }
-        match fs::read(entry.path()) {
-            Ok(bytes) => {
-                let sum = Sha256::digest(&bytes);
-                map.insert(rel, format!("{sum:x}"));
-            }
-            Err(_) => {
-                map.insert(rel, "UNREADABLE".to_owned());
-            }
-        }
-    }
-    map
-}
-
-#[cfg(target_os = "macos")]
-fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
-    let mut paths = vec![bin_dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing));
-    }
-    std::env::join_paths(paths).unwrap()
-}
-
 fn run_cli(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.args(args);
     #[cfg(target_os = "macos")]
     if let Some(dir) = extra_path {
-        cmd.env("PATH", prepend_path(dir));
+        cmd.env("PATH", common::prepend_path(dir));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = extra_path;
     cmd.output().expect("run straytree CLI")
-}
-
-struct LoopbackListener {
-    child: Child,
-    pid: u32,
-    port: u16,
-}
-
-impl LoopbackListener {
-    /// Spawns a disposable local-only loopback listener (`127.0.0.1:0`) with its
-    /// working directory inside `cwd`. Never connects to any peer.
-    fn spawn(cwd: &Path) -> Self {
-        let script = concat!(
-            "import socket, sys\n",
-            "with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n",
-            "    s.bind(('127.0.0.1', 0))\n",
-            "    s.listen(1)\n",
-            "    print(s.getsockname()[1], flush=True)\n",
-            "    sys.stdin.read()\n",
-        );
-        let mut child = Command::new(find_real_bin("python3"))
-            .args(["-c", script])
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn python3 loopback listener");
-
-        let pid = child.id();
-        let stdout = child.stdout.take().expect("listener stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("read listener ephemeral port");
-        let port: u16 = line.trim().parse().unwrap_or_else(|e| {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
-            }
-            panic!("invalid listener port `{line}`: {e}; stderr: {err}");
-        });
-
-        Self { child, pid, port }
-    }
-}
-
-impl Drop for LoopbackListener {
-    fn drop(&mut self) {
-        let _ = self.child.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 struct HandoffFixture {
@@ -179,7 +51,7 @@ struct HandoffFixture {
     workspace: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sibling_wt: PathBuf,
-    listener: LoopbackListener,
+    listener: common::LoopbackListener,
 }
 
 impl HandoffFixture {
@@ -215,8 +87,8 @@ impl HandoffFixture {
         .unwrap();
 
         // Initialize bare origin and primary checkout inside workspace.
-        git_setup(&origin, &["init", "--bare", "-b", "main"]);
-        git_setup(
+        common::git_setup(&origin, &["init", "--bare", "-b", "main"]);
+        common::git_setup(
             &workspace,
             &[
                 "clone",
@@ -231,27 +103,27 @@ impl HandoffFixture {
             ".env.local\nnode_modules/\ntarget/\n.venv/\n",
         )
         .unwrap();
-        git_setup(&primary, &["add", "README.md", ".gitignore"]);
-        git_setup(&primary, &["commit", "-m", "initial commit"]);
-        git_setup(&primary, &["push", "-u", "origin", "main"]);
+        common::git_setup(&primary, &["add", "README.md", ".gitignore"]);
+        common::git_setup(&primary, &["commit", "-m", "initial commit"]);
+        common::git_setup(&primary, &["push", "-u", "origin", "main"]);
 
         // Scenario 5 (squash merge): 2-commit branch squash-merged onto origin/main,
         // still present locally with no upstream.
-        git_setup(&primary, &["checkout", "-b", "feat/secret-squash-881"]);
+        common::git_setup(&primary, &["checkout", "-b", "feat/secret-squash-881"]);
         fs::write(primary.join("part1.txt"), "part 1\n").unwrap();
-        git_setup(&primary, &["add", "part1.txt"]);
-        git_setup(&primary, &["commit", "-m", "PRIVATE_COMMIT_SUBJECT_881 1"]);
+        common::git_setup(&primary, &["add", "part1.txt"]);
+        common::git_setup(&primary, &["commit", "-m", "PRIVATE_COMMIT_SUBJECT_881 1"]);
         fs::write(primary.join("part2.txt"), "part 2\n").unwrap();
-        git_setup(&primary, &["add", "part2.txt"]);
-        git_setup(&primary, &["commit", "-m", "PRIVATE_COMMIT_SUBJECT_881 2"]);
-        git_setup(&primary, &["checkout", "main"]);
-        git_setup(&primary, &["merge", "--squash", "feat/secret-squash-881"]);
-        git_setup(&primary, &["commit", "-m", "squash merge feature"]);
-        git_setup(&primary, &["push", "origin", "main"]);
+        common::git_setup(&primary, &["add", "part2.txt"]);
+        common::git_setup(&primary, &["commit", "-m", "PRIVATE_COMMIT_SUBJECT_881 2"]);
+        common::git_setup(&primary, &["checkout", "main"]);
+        common::git_setup(&primary, &["merge", "--squash", "feat/secret-squash-881"]);
+        common::git_setup(&primary, &["commit", "-m", "squash merge feature"]);
+        common::git_setup(&primary, &["push", "origin", "main"]);
 
         // Scenario 1 (shared stash): 1 stash on the shared store, counted once.
         fs::write(primary.join("README.md"), "# pending stash change\n").unwrap();
-        git_setup(&primary, &["stash", "push", "-m", "PRIVATE_STASH_NOTE_881"]);
+        common::git_setup(&primary, &["stash", "push", "-m", "PRIVATE_STASH_NOTE_881"]);
 
         // Scenario 4 (primary cache + external symlink boundaries):
         let primary_nm = primary.join("node_modules").join("pkg");
@@ -271,7 +143,7 @@ impl HandoffFixture {
         // Scenario 1 + 2 + 3 + 4 (sibling checkout): detached HEAD, interrupted work
         // created by a child process that exits before scan, separate cache, and live listener.
         let sibling_wt = workspace.join("handoff-sibling-wt");
-        git_setup(
+        common::git_setup(
             &primary,
             &[
                 "worktree",
@@ -315,7 +187,7 @@ impl HandoffFixture {
         // Scenario 1 + 2 + 4 (external out-of-root checkout): detached HEAD with 2 commits,
         // dirty file, own cache, and file symlink pointing outside the worktree.
         let external_wt = external_agents.join("tool-b-checkout");
-        git_setup(
+        common::git_setup(
             &primary,
             &[
                 "worktree",
@@ -363,7 +235,7 @@ impl HandoffFixture {
 
         // Scenario 5 (removed checkout + surviving branch):
         let removed_wt = workspace.join("handoff-removed-wt");
-        git_setup(
+        common::git_setup(
             &primary,
             &[
                 "worktree",
@@ -375,15 +247,15 @@ impl HandoffFixture {
             ],
         );
         fs::write(removed_wt.join("surviving.txt"), "branch survives rm\n").unwrap();
-        git_setup(&removed_wt, &["add", "surviving.txt"]);
-        git_setup(
+        common::git_setup(&removed_wt, &["add", "surviving.txt"]);
+        common::git_setup(
             &removed_wt,
             &["commit", "-m", "PRIVATE_COMMIT_SUBJECT_881 removed"],
         );
         fs::remove_dir_all(&removed_wt).unwrap();
 
         // Scenario 3 (leftover dev server listener in sibling checkout):
-        let listener = LoopbackListener::spawn(&sibling_wt);
+        let listener = common::LoopbackListener::spawn_in(&sibling_wt).expect("python3 is needed");
 
         Self {
             _tmp: tmp,
@@ -548,7 +420,7 @@ fn assert_core_handoff_git_findings(v: &Value, label: &str) {
 fn gate_b_cohesive_handoff_collectors_individually_and_together() {
     let fx = HandoffFixture::build();
     let ws = fx.workspace.to_str().unwrap();
-    let before = snapshot_hashes(&fx.root);
+    let before = common::snapshot_hashes(&fx.root);
 
     // 1. Core Git only (both optional collectors omitted).
     let git_only_json = run_cli(&["--json", "--redact", ws], None);
@@ -734,7 +606,7 @@ fn gate_b_cohesive_handoff_collectors_individually_and_together() {
     assert!(h_both.contains(&format!("pid {} :{}", fx.listener.pid, fx.listener.port)));
 
     // Strictly read-only across all collector runs (including zero loose objects for squash merge).
-    let after = snapshot_hashes(&fx.root);
+    let after = common::snapshot_hashes(&fx.root);
     assert_eq!(before, after, "zero-write SHA-256 invariant violated");
 }
 
@@ -743,7 +615,7 @@ fn gate_b_cohesive_handoff_collectors_individually_and_together() {
 fn gate_b_restricted_visibility_blocked_process_and_port_checks() {
     let fx = HandoffFixture::build();
     let ws = fx.workspace.to_str().unwrap();
-    let real_lsof = find_real_bin("lsof");
+    let real_lsof = common::find_real_bin("lsof");
 
     // A. Full process + port inspection blocked: exit 2, retains all Git review findings + weight.
     let block_all_bin = fx.root.join("mock-lsof-all-blocked");
@@ -956,14 +828,14 @@ fn gate_b_incomplete_weight_visibility_retains_review_on_exit_2() {
     fs::create_dir_all(&origin).unwrap();
     fs::create_dir_all(&ws).unwrap();
 
-    git_setup(&origin, &["init", "--bare", "-b", "main"]);
-    git_setup(&ws, &["clone", origin.to_str().unwrap(), "repo"]);
+    common::git_setup(&origin, &["init", "--bare", "-b", "main"]);
+    common::git_setup(&ws, &["clone", origin.to_str().unwrap(), "repo"]);
     let repo = ws.join("repo");
     fs::write(repo.join("README.md"), "# repo\n").unwrap();
     fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
-    git_setup(&repo, &["add", "README.md", ".gitignore"]);
-    git_setup(&repo, &["commit", "-m", "initial"]);
-    git_setup(&repo, &["push", "-u", "origin", "main"]);
+    common::git_setup(&repo, &["add", "README.md", ".gitignore"]);
+    common::git_setup(&repo, &["commit", "-m", "initial"]);
+    common::git_setup(&repo, &["push", "-u", "origin", "main"]);
 
     // Confirmed Git review finding + partially unreadable cache directory.
     fs::write(repo.join("dirty.txt"), "unsaved work\n").unwrap();
@@ -1045,13 +917,13 @@ fn gate_b_render_human_report_marks_omitted_collectors_honestly_without_reclaim_
     let ws = root.join("workspace");
     fs::create_dir_all(&origin).unwrap();
     fs::create_dir_all(&ws).unwrap();
-    git_setup(&origin, &["init", "--bare", "-b", "main"]);
-    git_setup(&ws, &["clone", origin.to_str().unwrap(), "clean-ctrl"]);
+    common::git_setup(&origin, &["init", "--bare", "-b", "main"]);
+    common::git_setup(&ws, &["clone", origin.to_str().unwrap(), "clean-ctrl"]);
     let repo = ws.join("clean-ctrl");
     fs::write(repo.join("README.md"), "# clean\n").unwrap();
-    git_setup(&repo, &["add", "README.md"]);
-    git_setup(&repo, &["commit", "-m", "init"]);
-    git_setup(&repo, &["push", "-u", "origin", "main"]);
+    common::git_setup(&repo, &["add", "README.md"]);
+    common::git_setup(&repo, &["commit", "-m", "init"]);
+    common::git_setup(&repo, &["push", "-u", "origin", "main"]);
 
     let rep = audit_roots(
         std::slice::from_ref(&ws),

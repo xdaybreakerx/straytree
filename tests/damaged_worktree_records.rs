@@ -5,110 +5,16 @@
 
 mod common;
 
+use common::damaged::*;
+
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
-
-/// Restores permissions on drop so `TempDir` cleanup always succeeds even if a test fails.
-struct PermissionGuard {
-    path: PathBuf,
-    mode: u32,
-}
-
-impl PermissionGuard {
-    fn set(path: &Path, new_mode: u32, restore_mode: u32) -> Self {
-        fs::set_permissions(path, fs::Permissions::from_mode(new_mode)).unwrap();
-        Self {
-            path: path.to_path_buf(),
-            mode: restore_mode,
-        }
-    }
-}
-
-impl Drop for PermissionGuard {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture User")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture User")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-struct CliRun {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_cli(ws: &Path, extra_args: &[&str]) -> CliRun {
-    let out = Command::new(env!("CARGO_BIN_EXE_straytree"))
-        .arg("--color=never")
-        .args(extra_args)
-        .arg(ws)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("spawn straytree");
-    CliRun {
-        code: out.status.code().expect("exit code"),
-        stdout: String::from_utf8(out.stdout).expect("utf8 stdout"),
-        stderr: String::from_utf8(out.stderr).expect("utf8 stderr"),
-    }
-}
-
-fn run_json(ws: &Path, extra_args: &[&str]) -> (i32, Value) {
-    let mut args = vec!["--json"];
-    args.extend_from_slice(extra_args);
-    let res = run_cli(ws, &args);
-    assert!(
-        !res.stdout.is_empty(),
-        "empty stdout (exit {}): stderr={}",
-        res.code,
-        res.stderr
-    );
-    let json: Value = serde_json::from_str(&res.stdout)
-        .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", res.stdout));
-    assert_eq!(
-        Some(res.code as i64),
-        json["exit_code"].as_i64(),
-        "process exit {} != report.exit_code {}: {}",
-        res.code,
-        json["exit_code"],
-        res.stdout
-    );
-    assert_eq!(json["schema_version"], "0.3");
-    assert_eq!(json["mode"], "read_only_local");
-    (res.code, json)
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 fn assert_safe_human_wording(text: &str) {
     let lower = text.to_lowercase();
@@ -128,28 +34,6 @@ fn assert_safe_human_wording(text: &str) {
     }
 }
 
-fn all_findings(json: &Value) -> Vec<&Value> {
-    let mut out = Vec::new();
-    if let Some(errs) = json["unscoped_errors"].as_array() {
-        out.extend(errs);
-    }
-    if let Some(stores) = json["stores"].as_array() {
-        for st in stores {
-            if let Some(fs) = st["findings"].as_array() {
-                out.extend(fs);
-            }
-            if let Some(wts) = st["worktrees"].as_array() {
-                for wt in wts {
-                    if let Some(fs) = wt["findings"].as_array() {
-                        out.extend(fs);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 fn record_check_findings(findings: &[Value]) -> Vec<&Value> {
     findings
         .iter()
@@ -157,64 +41,6 @@ fn record_check_findings(findings: &[Value]) -> Vec<&Value> {
             f["code"] == "git_command_failed" && f["failure_context"] == "worktree_record_check"
         })
         .collect()
-}
-
-struct Fixture {
-    _tmp: TempDir,
-    root: PathBuf,
-    ws: PathBuf,
-    app: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let ws = root.join("workspace");
-        let app = ws.join("app");
-        let origin = root.join("origin.git");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
-        );
-        fs::write(app.join("README.md"), "hello\n").unwrap();
-        git(&app, &["add", "README.md"]);
-        git(&app, &["commit", "-m", "first"]);
-        git(&app, &["push", "-u", "origin", "main"]);
-        Self {
-            _tmp: tmp,
-            root,
-            ws,
-            app,
-        }
-    }
-
-    fn add_detached_worktree(&self, path: &Path) -> PathBuf {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        git(
-            &self.app,
-            &["worktree", "add", "--detach", path.to_str().unwrap()],
-        );
-        fs::write(path.join("work.txt"), "unpushed\n").unwrap();
-        git(path, &["add", "work.txt"]);
-        git(path, &["commit", "-m", "unpushed detached commit"]);
-        path.to_path_buf()
-    }
-
-    fn add_branch_worktree(&self, name: &str, path: &Path) -> PathBuf {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        git(
-            &self.app,
-            &["worktree", "add", "-b", name, path.to_str().unwrap()],
-        );
-        fs::write(path.join("branch.txt"), "branch work\n").unwrap();
-        git(path, &["add", "branch.txt"]);
-        git(path, &["commit", "-m", "unpushed branch commit"]);
-        path.to_path_buf()
-    }
 }
 
 #[derive(Clone, Copy)]

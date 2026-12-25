@@ -366,12 +366,12 @@ const MAX_POINTER_BYTES: u64 = 1 << 20;
 /// The longest registered checkout path that is resolved.
 pub(crate) const MAX_RECORDED_PATH: usize = 4096;
 
-/// Reads a small regular file from a repository, which may be hostile: the open cannot
-/// block, and the type and size are those of the file that was opened.
+/// Opens a regular file from a repository, which may be hostile: the open cannot block,
+/// and the type and size are those of the file that was opened.
 ///
-/// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
-/// error, and anything else that is not a stable regular file is an error too.
-pub(crate) fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// `Ok(None)` means there is nothing there. Anything else that is not a regular file is an
+/// error.
+fn open_regular(path: &Path) -> io::Result<Option<(fs::File, u64)>> {
     // Checked first so that a device is not opened at all, and again once open.
     let regular = |meta: fs::Metadata| {
         if meta.is_file() {
@@ -395,6 +395,17 @@ pub(crate) fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let len = regular(file.metadata()?)?;
+    Ok(Some((file, len)))
+}
+
+/// Reads a small regular file from a repository, which may be hostile.
+///
+/// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
+/// error, and anything else that is not a stable regular file is an error too.
+pub(crate) fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some((file, len)) = open_regular(path)? else {
+        return Ok(None);
+    };
     if len > MAX_POINTER_BYTES {
         return Err(ErrorKind::FileTooLarge.into());
     }
@@ -1941,41 +1952,11 @@ fn packed_refs_may_contain_stash(path: &Path) -> bool {
     const LINEAR_THRESHOLD: u64 = 8 * 1024;
     const PROBE_WINDOW: usize = 4 * 1024;
 
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return false;
-        }
+    let (mut file, file_len) = match open_regular(path) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return false,
         Err(_) => return true,
     };
-    if !meta.is_file() {
-        return true;
-    }
-    if meta.len() == 0 {
-        return false;
-    }
-
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    let mut file = match options.open(path) {
-        Ok(f) => f,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return false;
-        }
-        Err(_) => return true,
-    };
-    let file_len = match file.metadata() {
-        Ok(m) if m.is_file() => m.len(),
-        _ => return true,
-    };
-    if file_len == 0 {
-        return false;
-    }
 
     fn extract_ref_name(line: &[u8]) -> Option<&[u8]> {
         let line = line.strip_suffix(b"\r").unwrap_or(line);

@@ -491,6 +491,12 @@ pub struct Summary {
     pub unscoped_errors: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnsupportedGitVersion {
+    pub installed: String,
+    pub minimum_required: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub schema_version: &'static str,
@@ -501,6 +507,7 @@ pub struct Report {
     pub redacted: bool,
     pub exit_code: i32,
     pub collectors: CollectorSummary,
+    pub unsupported_git_version: Option<UnsupportedGitVersion>,
     pub summary: Summary,
     pub stores: Vec<StoreReport>,
     pub unscoped_errors: Vec<Finding>,
@@ -656,6 +663,8 @@ struct SerializedReport<'a> {
     redacted: bool,
     exit_code: i32,
     collectors: CollectorSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsupported_git_version: Option<&'a UnsupportedGitVersion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base: Option<SerializedBaseSummary<'a>>,
     summary: &'a Summary,
@@ -867,6 +876,7 @@ impl Serialize for Report {
             redacted: self.redacted,
             exit_code: self.exit_code,
             collectors: self.collectors,
+            unsupported_git_version: self.unsupported_git_version.as_ref(),
             base,
             summary: &self.summary,
             stores: self

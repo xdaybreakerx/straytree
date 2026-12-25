@@ -2345,6 +2345,16 @@ fn copies_with_different_reported_commits_keep_both() {
     assert!(reported_commits(&fx, &report).contains(&oid_other));
 }
 
+/// The old registrations in the report, except one at `gone`. Git before 2.48 ignores
+/// `worktree.useRelativePaths`, and then lists each at its own path instead of behind the link.
+fn old_registrations(report: &Report, gone: Option<&Path>) -> Vec<Value> {
+    let gone = gone.map(|path| path.to_str().unwrap());
+    worktrees(report)
+        .into_iter()
+        .filter(|wt| wt["stale"] == true && wt["path"].as_str() != gone)
+        .collect()
+}
+
 #[test]
 fn relative_registrations_sharing_a_folder_link_moved_worktree() {
     // Case 2a: relative, b moved to moved, symlink b -> a (detached and branch).
@@ -2358,13 +2368,12 @@ fn relative_registrations_sharing_a_folder_link_moved_worktree() {
 
         let report = fx.scan();
         let moved_entry = only_entry(&report, &moved);
-        let stale: Vec<Value> = entries_at(&report, &a)
-            .into_iter()
-            .filter(|wt| wt["stale"] == true)
-            .collect();
+        let stale = old_registrations(&report, None);
         let [old_b] = stale.as_slice() else {
-            panic!("expected one stale entry at a: {stale:?}");
+            panic!("expected one stale entry: {stale:?}");
         };
+        let listed_at = Path::new(old_b["path"].as_str().unwrap());
+        assert!([&a, &b].iter().any(|path| *path == listed_at), "{old_b}");
         assert_eq!(old_b["moved_to"], moved_entry["worktree_id"], "{old_b}");
         if detached {
             assert_eq!(assert_none_missing(&fx, &report), 1);
@@ -2375,7 +2384,10 @@ fn relative_registrations_sharing_a_folder_link_moved_worktree() {
         assert_eq!(counts(&short), (3, 1, 3), "{short}");
         assert_eq!(counts(&verbose), (3, 1, 3), "{verbose}");
         assert!(
-            row(&short, "moved").contains("folder moved here from a (old registration)"),
+            row(&short, "moved").contains(&format!(
+                "folder moved here from {} (old registration)",
+                listed_at.file_name().unwrap().display()
+            )),
             "{short}"
         );
     }
@@ -2401,10 +2413,7 @@ fn relative_registrations_sharing_a_folder_link_moved_worktree() {
             assert_eq!(assert_none_missing(&fx, &report), 6);
         }
         let moved_entry = only_entry(&report, &moved);
-        let old_entries: Vec<Value> = entries_at(&report, &a)
-            .into_iter()
-            .filter(|wt| wt["stale"] == true)
-            .collect();
+        let old_entries = old_registrations(&report, Some(&c));
         assert_eq!(old_entries.len(), 2, "{old_entries:?}");
         let linked: Vec<&Value> = old_entries
             .iter()
@@ -2446,10 +2455,7 @@ fn relative_registrations_sharing_a_folder_link_moved_worktree() {
 
     let report = fx.scan();
     let moved_entry = only_entry(&report, &moved);
-    let stale: Vec<Value> = entries_at(&report, &a)
-        .into_iter()
-        .filter(|wt| wt["stale"] == true)
-        .collect();
+    let stale = old_registrations(&report, None);
     assert_eq!(stale.len(), 1, "{stale:?}");
     assert_eq!(stale[0]["moved_to"], moved_entry["worktree_id"]);
     assert_eq!(codes(&stale[0]), [STALE]);

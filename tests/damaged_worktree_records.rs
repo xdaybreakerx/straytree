@@ -1113,6 +1113,37 @@ fn unreadable_branch_of_a_missing_worktree_is_not_blamed_on_its_record() {
     );
 }
 
+/// With a linked worktree Git still opens the repository, and lists the main checkout with an
+/// all-zero commit ID. That is not a branch without commits.
+#[test]
+fn damaged_head_of_the_main_checkout_is_named_and_not_called_unborn() {
+    let fx = Fixture::new();
+    let linked = fx.add_detached_worktree(&fx.ws.join("wt1"));
+    let head_path = fx.app.join(".git/HEAD");
+    fs::write(&head_path, "").unwrap();
+
+    let (code, json) = run_json(&fx.ws, &[]);
+    assert_eq!(code, 2, "{json}");
+    let entries = json["stores"][0]["worktrees"].as_array().unwrap();
+    let entry = |path: &Path| {
+        let found = entries.iter().find(|w| w["path"].as_str() == path.to_str());
+        found.unwrap_or_else(|| panic!("{path:?} missing: {json}"))
+    };
+    let main = entry(&fx.app);
+    assert!(main.get("head").is_none(), "{main}");
+    let rec = record_check_findings(main["findings"].as_array().unwrap());
+    assert_eq!(rec.len(), 1, "{main}");
+    assert_eq!(rec[0]["worktree_record"], head_path.to_str().unwrap());
+    assert!(
+        entry(&linked)["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "detached_tip_outside_cached_refs"),
+        "{json}"
+    );
+}
+
 #[test]
 fn redacted_output_hides_record_names_and_paths_while_reporting_failure() {
     let fx = Fixture::new();

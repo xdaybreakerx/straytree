@@ -2876,9 +2876,12 @@ fn audit_store(
                     wt.branch = None;
                     if idx == 0 {
                         // Main checkout's `HEAD` is `<common_dir>/HEAD`.
-                        if let Some(br_ref) = read_head_branch_ref(&common_dir.join("HEAD")) {
+                        let head_path = common_dir.join("HEAD");
+                        if let Some(br_ref) = read_head_branch_ref(&head_path) {
                             wt.branch = Some(br_ref);
                             wt.branch_damaged = true;
+                        } else {
+                            wt.damaged_record_path = Some(head_path);
                         }
                     }
                 }
@@ -3616,7 +3619,7 @@ fn audit_store(
             if wtr.bare || wtr.detached {
                 continue;
             }
-            let matched_branch = wt_br_ref.as_deref().and_then(&lookup_branch);
+            let matched_branch = wt_br_ref.as_deref().and_then(lookup_branch);
             if wtr.stale {
                 // Only the recorded branch name; there are no files or commits to count.
                 if let Some((meta, outside)) = matched_branch {

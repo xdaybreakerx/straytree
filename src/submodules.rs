@@ -656,14 +656,14 @@ impl ScopeRules<'_> {
 
 struct LinkedWalk {
     checkout: Option<(PathBuf, CheckoutState)>,
-    modules: Vec<PathBuf>,
+    modules: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Raw filesystem walk of one store's `<common_dir>/modules` and `<common_dir>/worktrees/*/modules`,
 /// independent of inherited checkout context so each store is walked strictly once.
 #[derive(Default)]
 struct RawStoreWalk {
-    main_modules: Vec<PathBuf>,
+    main_modules: Vec<(PathBuf, PathBuf)>,
     linked: Vec<LinkedWalk>,
     inaccessible: usize,
     common_dir_failures: usize,
@@ -686,15 +686,21 @@ impl RawWalkBudget {
         }
     }
 
-    fn walk_modules_root(&mut self, modules_dir: &Path, out: &mut Vec<PathBuf>) {
+    fn walk_modules_root(&mut self, modules_dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
         match check_dir_entry(modules_dir) {
-            Ok(true) => self.walk_modules_dir(modules_dir, 0, out),
+            Ok(true) => self.walk_modules_dir(modules_dir, modules_dir, 0, out),
             Ok(false) => {}
             Err(_) => self.inaccessible += 1,
         }
     }
 
-    fn walk_modules_dir(&mut self, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    fn walk_modules_dir(
+        &mut self,
+        modules_root: &Path,
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+    ) {
         if depth > MAX_MODULES_DIR_DEPTH || self.visited_dirs >= MAX_MODULES_DIRS_VISITED {
             self.inaccessible += 1;
             return;
@@ -727,6 +733,10 @@ impl RawWalkBudget {
                     continue;
                 }
             }
+            let rel_path = path
+                .strip_prefix(modules_root)
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
             match is_git_dir_candidate(&path) {
                 Err(_) => self.inaccessible += 1,
                 Ok(true) => {
@@ -744,7 +754,7 @@ impl RawWalkBudget {
                         Ok(None) => {}
                     }
                     match fs::canonicalize(&path) {
-                        Ok(canon) => out.push(canon),
+                        Ok(canon) => out.push((canon, rel_path)),
                         Err(_) => self.inaccessible += 1,
                     }
                 }
@@ -752,14 +762,14 @@ impl RawWalkBudget {
                     let before_out = out.len();
                     let before_inacc = self.inaccessible;
                     let before_cd = self.common_dir_failures;
-                    self.walk_modules_dir(&path, depth + 1, out);
+                    self.walk_modules_dir(modules_root, &path, depth + 1, out);
                     if out.len() == before_out
                         && self.inaccessible == before_inacc
                         && self.common_dir_failures == before_cd
                     {
                         match is_headless_objects_and_refs_dir(&path) {
                             Ok(true) => match fs::canonicalize(&path) {
-                                Ok(canon) => out.push(canon),
+                                Ok(canon) => out.push((canon, rel_path)),
                                 Err(_) => self.inaccessible += 1,
                             },
                             Ok(false) => {}
@@ -822,8 +832,148 @@ impl RawWalkBudget {
     }
 }
 
+const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
+
+fn unescape_git_config_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{0008}'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_gitmodules_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{0008}'),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            '#' | ';' if !in_quotes => break,
+            _ => out.push(c),
+        }
+    }
+    if !in_quotes {
+        out.trim_end().to_owned()
+    } else {
+        out
+    }
+}
+
+/// Reads `submodule.<mod_name>.path` from `<parent_wt>/.gitmodules` without spawning Git
+/// or following symlinks, rejecting absolute paths and `..` components.
+fn gitmodules_submodule_path(parent_wt: &Path, mod_name: &str) -> Option<PathBuf> {
+    let gm = parent_wt.join(".gitmodules");
+    let meta = fs::symlink_metadata(&gm).ok()?;
+    if !meta.is_file() || meta.len() > MAX_GITMODULES_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&gm).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+
+    let mut in_section = false;
+    let mut found: Option<PathBuf> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[')
+            && let Some(end) = trimmed.rfind(']')
+        {
+            let header = trimmed[1..end].trim();
+            in_section = if header
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("submodule"))
+                && let Some(rest) = header.get(9..)
+                && rest.starts_with(char::is_whitespace)
+            {
+                let sub = rest.trim();
+                sub.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .is_some_and(|quoted| unescape_git_config_str(quoted) == mod_name)
+            } else {
+                false
+            };
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("path")
+        {
+            let parsed = parse_gitmodules_value(val);
+            if parsed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(&parsed);
+            if !p.is_absolute()
+                && p.components().all(|c| {
+                    !matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                found = Some(p);
+            }
+        }
+    }
+    found
+}
+
+/// When `core.worktree` is unset on a submodule repository, checks `<parent_wt>/<rel_path>`
+/// (and, if different, `submodule.<rel_path>.path` from `<parent_wt>/.gitmodules`) so a live,
+/// unreadable, or unconfirmed checkout whose `.git` still points back is not misclassified as
+/// "submodule without a checkout".
+fn fallback_submodule_checkout(
+    parent_wt: &Path,
+    rel_path: &Path,
+    sub_common: &Path,
+) -> (Option<PathBuf>, CheckoutState) {
+    if rel_path.as_os_str().is_empty() {
+        return (None, CheckoutState::Gone(None));
+    }
+    let direct = lexical_normalize(&parent_wt.join(rel_path));
+    let state = verify_checkout_dir(&direct, sub_common, parent_wt);
+    if !matches!(state, CheckoutState::Gone(_)) {
+        return (Some(direct), state);
+    }
+    if let Some(mod_name) = rel_path.to_str()
+        && let Some(alt_rel) = gitmodules_submodule_path(parent_wt, mod_name)
+        && alt_rel != rel_path
+    {
+        let alt = lexical_normalize(&parent_wt.join(&alt_rel));
+        let alt_state = verify_checkout_dir(&alt, sub_common, parent_wt);
+        if !matches!(alt_state, CheckoutState::Gone(_)) {
+            return (Some(alt), alt_state);
+        }
+    }
+    (Some(direct), state)
+}
+
 struct ModuleCandidate {
     git_dir: PathBuf,
+    rel_path: PathBuf,
     owner_checkout: Option<PathBuf>,
     outside_checkout: Option<PathBuf>,
 }
@@ -893,11 +1043,22 @@ fn probe_candidate(
                             fail_old_git = maybe_old_git_error(err);
                             ModuleCandidateState::CannotOpen
                         }
-                        Ok((recorded_wt, state)) => {
+                        Ok(pair) => {
                             let parent_for_skip = cand
                                 .owner_checkout
                                 .as_deref()
                                 .or(cand.outside_checkout.as_deref());
+                            let (recorded_wt, state) = match pair {
+                                (None, CheckoutState::Gone(None)) => match parent_for_skip {
+                                    Some(parent_wt) => fallback_submodule_checkout(
+                                        parent_wt,
+                                        &cand.rel_path,
+                                        &sub_common,
+                                    ),
+                                    None => (None, CheckoutState::Gone(None)),
+                                },
+                                other => other,
+                            };
                             let cs = match &state {
                                 CheckoutState::Live(wt) => ModuleCandidateState::Live {
                                     followed_outside: rules
@@ -1124,7 +1285,7 @@ pub(crate) fn expand_stores_with_submodules(
             }
         }
         let mut direct_known_children = BTreeSet::new();
-        for child in walk
+        for (child, _) in walk
             .main_modules
             .iter()
             .chain(walk.linked.iter().flat_map(|lw| lw.modules.iter()))
@@ -1188,7 +1349,7 @@ pub(crate) fn expand_stores_with_submodules(
         };
 
         let handoff_child =
-            |child: PathBuf,
+            |(child, rel_path): (PathBuf, PathBuf),
              parent_common: &Path,
              owner_wt: Option<PathBuf>,
              outside_wt: Option<PathBuf>,
@@ -1231,6 +1392,17 @@ pub(crate) fn expand_stores_with_submodules(
                             }
                         }
                     }
+                    if matches!(entry.main, CheckoutState::Gone(None))
+                        && let Some(parent_wt) = owner_wt.as_deref().or(outside_wt.as_deref())
+                    {
+                        let (_, fb) = fallback_submodule_checkout(parent_wt, &rel_path, &child);
+                        if !matches!(fb, CheckoutState::Gone(_)) {
+                            if let Some(live) = fb.live_path() {
+                                known_checkouts.insert(live.to_path_buf());
+                            }
+                            entry.main = fb;
+                        }
+                    }
                     let ctx = inherited_ctx.entry(child.clone()).or_default();
                     if ctx.0.is_none() {
                         ctx.0 = owner_wt;
@@ -1259,6 +1431,7 @@ pub(crate) fn expand_stores_with_submodules(
                         pending_by_dir,
                         ModuleCandidate {
                             git_dir: child,
+                            rel_path,
                             owner_checkout: owner_wt,
                             outside_checkout: outside_wt,
                         },

@@ -1582,3 +1582,98 @@ fn outside_separate_git_dir_and_subwt_keep_following_submodules_when_dot_git_bre
         }
     }
 }
+
+#[test]
+fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
+    // 1. Standard submodule name matching path (Review 6 reproduction).
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("unset-app", &app);
+        fx.add_submodule(&app, "unset-sub", "sub");
+        git(&app, &["push"]);
+
+        let outside = fx.root.join("outside");
+        git(
+            &app,
+            &["worktree", "add", "--detach", outside.to_str().unwrap()],
+        );
+        git(&outside, &["submodule", "update", "--init"]);
+
+        let exclude = app.join(".git/worktrees/outside/modules/sub/info/exclude");
+        fs::write(&exclude, ".env\n").unwrap();
+        let out_sub = outside.join("sub");
+        fs::write(out_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+        git(&out_sub, &["config", "--unset", "core.worktree"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "must report live .env when core.worktree unset: {json}"
+        );
+        let (sub_store, sub_wt) =
+            find_worktree(&json, "outside/sub").expect("live outside/sub checkout");
+        assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "ignored_possible_local_config"),
+            "must report ignored local config: {sub_store}"
+        );
+
+        let (vcode, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert_eq!(vcode, 1, "{verbose}");
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "must not claim no checkout:\n{verbose}"
+        );
+    }
+
+    // 2. Custom `--name` submodule resolved through `.gitmodules` when `core.worktree` is unset.
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("unset-named-app", &app);
+        let sub_seed = fx.root.join("seed-named-sub");
+        let sub_origin = fx.clone_with_origin("unset-named-sub", &sub_seed);
+        git(
+            &app,
+            &[
+                "submodule",
+                "add",
+                "--name",
+                "custom-mod-name",
+                sub_origin.to_str().unwrap(),
+                "libs/actual-sub",
+            ],
+        );
+        git(&app, &["commit", "-m", "add custom-named submodule"]);
+        git(&app, &["push"]);
+
+        let outside = fx.root.join("outside-named");
+        git(
+            &app,
+            &["worktree", "add", "--detach", outside.to_str().unwrap()],
+        );
+        git(&outside, &["submodule", "update", "--init"]);
+
+        let out_sub = outside.join("libs/actual-sub");
+        fs::write(out_sub.join("draft.txt"), "untracked work\n").unwrap();
+        git(&out_sub, &["config", "--unset", "core.worktree"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "must resolve custom-named submodule via .gitmodules: {json}"
+        );
+        let (sub_store, sub_wt) = find_worktree(&json, "outside-named/libs/actual-sub")
+            .expect("live custom-named outside submodule");
+        assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "dirty_worktree"),
+            "{sub_store}"
+        );
+    }
+}

@@ -1937,4 +1937,82 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
             "{sub_store}"
         );
     }
+
+    // 8. Scanning only a submodule's own linked worktree (parent repo absent from scan root)
+    //    with `core.worktree` unset, empty dir, or nonexistent dir must recover the live checkout
+    //    or report unconfirmed (exit 2), never falsely claiming "submodule without a checkout".
+    for mode in ["unset", "empty", "nonexistent"] {
+        let fx = Fixture::new();
+        let sub_seed = fx.root.join("seed-solo-sub");
+        let sub_origin = fx.clone_with_origin("solo-sub", &sub_seed);
+        fs::write(sub_seed.join(".gitignore"), ".env\n").unwrap();
+        git(&sub_seed, &["add", ".gitignore"]);
+        git(&sub_seed, &["commit", "-m", "ignore env"]);
+        git(&sub_seed, &["push"]);
+
+        let simple = fx.root.join("simple");
+        git(&fx.root, &["init", "-b", "main", simple.to_str().unwrap()]);
+        git(
+            &simple,
+            &["submodule", "add", sub_origin.to_str().unwrap(), "sub"],
+        );
+        git(&simple, &["commit", "-m", "add"]);
+
+        let solo = fx.ws.join("solo");
+        let simple_sub = simple.join("sub");
+        git(
+            &simple_sub,
+            &["worktree", "add", "--detach", solo.to_str().unwrap()],
+        );
+        fs::write(simple_sub.join(".env"), "LOCAL_SECRET=1\n").unwrap();
+
+        match mode {
+            "unset" => {
+                git(&simple_sub, &["config", "--unset", "core.worktree"]);
+            }
+            "empty" => {
+                let empty = fx.root.join("solo-empty");
+                fs::create_dir_all(&empty).unwrap();
+                git(
+                    &simple_sub,
+                    &["config", "core.worktree", empty.to_str().unwrap()],
+                );
+            }
+            "nonexistent" => {
+                let missing = fx.root.join("solo-nonexistent");
+                git(
+                    &simple_sub,
+                    &["config", "core.worktree", missing.to_str().unwrap()],
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        if mode == "unset" {
+            assert_eq!(code, 1, "solo unset must recover .env and exit 1: {json}");
+            let (sub_store, _) = find_worktree(&json, "simple/sub").expect("recovered simple/sub");
+            assert!(
+                all_store_codes(sub_store)
+                    .iter()
+                    .any(|c| c == "ignored_possible_local_config"),
+                "{sub_store}"
+            );
+        } else {
+            assert_eq!(code, 2, "solo {mode} must exit 2: {json}");
+            let (sub_store, _) =
+                find_worktree(&json, "simple/.git/modules/sub").expect("unconfirmed sub store");
+            assert!(
+                all_store_codes(sub_store)
+                    .iter()
+                    .any(|c| c == "git_command_failed"),
+                "{sub_store}"
+            );
+        }
+        let (_, verbose, _) = fx.run_cli(&fx.ws, &["--verbose"]);
+        assert!(
+            !verbose.contains("submodule without a checkout"),
+            "solo {mode} must not claim no checkout:\n{verbose}"
+        );
+    }
 }

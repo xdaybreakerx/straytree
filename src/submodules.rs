@@ -455,6 +455,48 @@ fn resolve_core_worktree_checkout(
     ))
 }
 
+/// Infers `(enclosing_checkout, rel_module_path)` from a submodule Git directory's own path
+/// (`<parent_git>/modules/<rel>` or `<parent_git>/worktrees/<id>/modules/<rel>`) when the
+/// parent store was not itself discovered in the scan.
+fn enclosing_parent_checkout_and_rel(
+    runner: &GitRunner,
+    common_dir: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let mut cur = common_dir.parent();
+    for _ in 0..=MAX_MODULES_DIR_DEPTH {
+        let dir = cur?;
+        if dir.file_name() == Some(OsStr::new("modules"))
+            && let Some(parent_git) = dir.parent()
+        {
+            let rel = common_dir.strip_prefix(dir).ok()?.to_path_buf();
+            if parent_git.parent().and_then(|p| p.file_name()) == Some(OsStr::new("worktrees"))
+                && is_non_dir_entry(&parent_git.join("HEAD")).unwrap_or(false)
+                && is_non_dir_entry(&parent_git.join("gitdir")).unwrap_or(false)
+            {
+                let (_, st) = resolve_linked_checkout(parent_git)?;
+                return Some((st.path()?.to_path_buf(), rel));
+            }
+            if is_git_dir_candidate(parent_git).unwrap_or(false) {
+                if parent_git.file_name() == Some(OsStr::new(".git"))
+                    && let Some(parent_wt) = parent_git.parent()
+                {
+                    return Some((canonical_or_ancestor_path(parent_wt), rel));
+                }
+                if let Ok((_, st)) = resolve_core_worktree_checkout(
+                    runner,
+                    parent_git,
+                    is_submodule_git_dir(parent_git),
+                ) && let Some(p) = st.path()
+                {
+                    return Some((p.to_path_buf(), rel));
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 /// Resolves the main checkout state of `common_dir` once before any store is audited.
 /// Uses filesystem checks first; only queries `core.worktree` for submodule stores or
 /// stores with a `modules` directory whose main checkout was not discovered on disk.
@@ -478,7 +520,24 @@ fn resolve_main_checkout(
         return Ok(verify_checkout_dir(parent, common_dir, parent));
     }
     if is_submodule || has_modules_entry(common_dir) {
-        return resolve_core_worktree_checkout(runner, common_dir, is_submodule).map(|(_, st)| st);
+        let (recorded_wt, state) =
+            resolve_core_worktree_checkout(runner, common_dir, is_submodule)?;
+        if is_submodule
+            && matches!(state, CheckoutState::Gone(_))
+            && let Some((parent_wt, rel_path)) =
+                enclosing_parent_checkout_and_rel(runner, common_dir)
+        {
+            let (_, fb) = fallback_submodule_checkout(runner, &parent_wt, &rel_path, common_dir);
+            return Ok(match fb {
+                CheckoutState::Live(wt) if recorded_wt.is_none() => CheckoutState::Live(wt),
+                CheckoutState::Live(wt) | CheckoutState::Unconfirmed(wt) => {
+                    CheckoutState::Unconfirmed(wt)
+                }
+                CheckoutState::Unreadable(wt) => CheckoutState::Unreadable(wt),
+                CheckoutState::Gone(_) | CheckoutState::Unknown => state,
+            });
+        }
+        return Ok(state);
     }
     Ok(CheckoutState::Unknown)
 }

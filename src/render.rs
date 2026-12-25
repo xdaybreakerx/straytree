@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     BaseAheadBehind, BaseComparison, BaseStoreStatus, BranchMeta, BranchOverview, CollectorStatus,
-    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, ProcessInfo,
-    Replacement, Report, Severity, StoreReport, TipTimestamp, WorktreeHead, WorktreeInspection,
-    WorktreeReport,
+    DirtyBreakdown, EvidenceCode, FailureContext, Finding, OutsideCachedCount, PackedRefsIssue,
+    ProcessInfo, Replacement, Report, Severity, StoreReport, TipTimestamp, WorktreeHead,
+    WorktreeInspection, WorktreeReport,
 };
 
 /// All `EvidenceCode` variants in canonical order (for table-driven tests and cross-tool parity).
@@ -563,6 +563,19 @@ pub fn format_finding_plain(
             Some(FailureContext::BranchCommitCheck) if f.ref_unreadable => {
                 format!("could not read branch; commits could not be checked{branch_suffix}")
             }
+            Some(FailureContext::BranchListCheck) => match &f.packed_refs_issue {
+                Some(PackedRefsIssue::Empty { .. }) => {
+                    "packed-refs is empty; some branches may be missing from the report".to_owned()
+                }
+                Some(PackedRefsIssue::DanglingSymlink { .. }) => {
+                    "packed-refs is a symlink to a missing target; some branches may be missing from the report"
+                        .to_owned()
+                }
+                None => format!(
+                    "{}{branch_suffix}",
+                    failure_context_base_phrase(FailureContext::BranchListCheck)
+                ),
+            },
             Some(ctx) => format!("{}{branch_suffix}", failure_context_base_phrase(ctx)),
             None => format!("{}{branch_suffix}", evidence_base_phrase(f.code)),
         },
@@ -1097,6 +1110,36 @@ fn format_unreadable_branch_dir_phrase(
     }
 }
 
+fn format_packed_refs_issue_phrase(
+    issue: &PackedRefsIssue,
+    path_ctx: &PathDisplayContext,
+    repo_wide: bool,
+) -> String {
+    let format_name = |path: &Option<String>| match path.as_deref() {
+        Some(p) => {
+            let raw = Path::new(p);
+            let outside = !path_ctx.roots.iter().any(|r| raw.starts_with(r));
+            path_ctx.format_path(p, outside)
+        }
+        None => "packed-refs".to_owned(),
+    };
+    let body = match issue {
+        PackedRefsIssue::Empty { path } => format!(
+            "{} is empty; some branches may be missing from the report",
+            format_name(path)
+        ),
+        PackedRefsIssue::DanglingSymlink { path } => format!(
+            "{} is a symlink to a missing target; some branches may be missing from the report",
+            format_name(path)
+        ),
+    };
+    if repo_wide {
+        format!("repo: {body}")
+    } else {
+        body
+    }
+}
+
 /// Words a finding for both views. `rev` is what a command should list unpushed commits from.
 fn finding_fact(
     report: &Report,
@@ -1128,11 +1171,12 @@ fn finding_fact(
         (_, EvidenceCode::GitCommandFailed)
             if f.failure_context == Some(FailureContext::BranchListCheck) && !redacted =>
         {
-            let phrase = match f.unreadable_branch_dir.as_deref() {
-                Some(dir_path) => {
-                    format_unreadable_branch_dir_phrase(dir_path, path_ctx, repo_wide)
-                }
-                None => format_finding_plain(f, redacted, false, repo_wide),
+            let phrase = if let Some(dir_path) = f.unreadable_branch_dir.as_deref() {
+                format_unreadable_branch_dir_phrase(dir_path, path_ctx, repo_wide)
+            } else if let Some(issue) = &f.packed_refs_issue {
+                format_packed_refs_issue_phrase(issue, path_ctx, repo_wide)
+            } else {
+                format_finding_plain(f, redacted, false, repo_wide)
             };
             (phrase.clone(), phrase)
         }

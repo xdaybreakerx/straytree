@@ -346,9 +346,34 @@ fn classify_io_err(err: &io::Error, path: PathBuf) -> CheckoutState {
     }
 }
 
+/// Strictly checks Git's repository layout (`HEAD` with a ref or OID plus `objects/` and
+/// `refs/`/`reftable/`, or a linked worktree admin dir with `commondir` and `gitdir`) before
+/// accepting another directory as a replacement repository. Unlike `is_git_dir_candidate`, this
+/// rejects non-repository directories such as `logs/` that happen to hold `HEAD` and `refs/`.
+fn is_valid_git_dir_layout(dir: &Path) -> io::Result<bool> {
+    let is_dir = |name: &str| -> io::Result<bool> {
+        Ok(if_present(fs::metadata(dir.join(name)))?.is_some_and(|m| m.is_dir()))
+    };
+    let Some(head_bytes) = read_pointer_file(&dir.join("HEAD"))? else {
+        return Ok(false);
+    };
+    let head = head_bytes.trim_ascii();
+    let valid_head = head.starts_with(b"ref:")
+        || ((head.len() == 40 || head.len() == 64) && head.iter().all(|b| b.is_ascii_hexdigit()));
+    if !valid_head {
+        return Ok(false);
+    }
+    let has_objects = is_dir("objects")?;
+    let has_refs = is_dir("refs")? || is_dir("reftable")?;
+    if has_objects && has_refs {
+        return Ok(true);
+    }
+    Ok(is_non_dir_entry(&dir.join("commondir"))? && is_non_dir_entry(&dir.join("gitdir"))?)
+}
+
 fn classify_other_git_target(pointed: &Path, canon_wt: PathBuf) -> CheckoutState {
     match fs::metadata(pointed) {
-        Ok(meta) if meta.is_dir() => match is_git_dir_candidate(pointed) {
+        Ok(meta) if meta.is_dir() => match is_valid_git_dir_layout(pointed) {
             Ok(true) => CheckoutState::Gone(Some(canon_wt)),
             Ok(false) => CheckoutState::Unconfirmed(canon_wt),
             Err(ref e) => classify_io_err(e, canon_wt),

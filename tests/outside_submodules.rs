@@ -2149,9 +2149,14 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
     }
 
     // 11. Damaged `.git` entries on a submodule (truncated gitdir pointer to a non-Git dir,
-    //     pointer to a regular file, or an empty `.git` dir) must exit 2 (unconfirmed), never
-    //     falsely claim "submodule without a checkout".
-    for mode in ["truncated_dir", "regular_file", "empty_dot_git_dir"] {
+    //     pointer to `logs/`, pointer to a regular file, or an empty `.git` dir) must exit 2
+    //     (unconfirmed), never falsely claim "submodule without a checkout".
+    for mode in [
+        "truncated_dir",
+        "logs_dir",
+        "regular_file",
+        "empty_dot_git_dir",
+    ] {
         let fx = Fixture::new();
         let sub_seed = fx.root.join("seed-badgit-sub");
         let sub_origin = fx.clone_with_origin("badgit-sub", &sub_seed);
@@ -2177,6 +2182,9 @@ fn outside_submodule_with_unset_core_worktree_still_audits_live_checkout() {
         match mode {
             "truncated_dir" => {
                 fs::write(&dot_git, "gitdir: ../.git/modules\n").unwrap();
+            }
+            "logs_dir" => {
+                fs::write(&dot_git, "gitdir: ../.git/modules/sub/logs\n").unwrap();
             }
             "regular_file" => {
                 fs::write(simple_sub.join("plain.txt"), "not a git dir\n").unwrap();

@@ -950,6 +950,9 @@ pub struct PorcelainWorktree {
 }
 
 /// Parses `git worktree list --porcelain -z`.
+///
+/// Older Git lists a linked worktree with a blank `gitdir` file at an empty path. That entry
+/// is left out, so the others can still be read: the check of the records on disk reports it.
 /// A valid Git store always emits at least one NUL-terminated stanza ending with `\0\0`.
 pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, GitError> {
     if out.is_empty() {
@@ -982,8 +985,13 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                     "worktree stanza does not start with worktree path",
                 ));
             };
-            let path = bytes_to_pathbuf(path_bytes)?;
-            if !path.is_absolute() {
+            let blank_linked = path_bytes.is_empty() && !list.is_empty();
+            let path = if blank_linked {
+                PathBuf::new()
+            } else {
+                bytes_to_pathbuf(path_bytes)?
+            };
+            if !path.is_absolute() && !blank_linked {
                 return Err(GitError::MalformedOutput(
                     "worktree path in porcelain output is not absolute",
                 ));
@@ -1049,6 +1057,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
     if cur.is_some() || list.is_empty() {
         return Err(GitError::MalformedOutput("incomplete worktree list output"));
     }
+    list.retain(|wt| !wt.path.as_os_str().is_empty());
 
     Ok(list)
 }
@@ -1520,6 +1529,16 @@ mod tests {
         let bare_wts = parse_worktree_porcelain_z(bare).unwrap();
         assert_eq!(bare_wts.len(), 1);
         assert!(bare_wts[0].bare);
+
+        let blank_gitdir = b"worktree /tmp/repo\0HEAD 0123456789abcdef\0branch refs/heads/main\0\0\
+                             worktree \0HEAD 0123456789abcdef\0detached\0prunable x\0\0\
+                             worktree /tmp/wt\0HEAD 0123456789abcdef\0detached\0\0";
+        let paths: Vec<PathBuf> = parse_worktree_porcelain_z(blank_gitdir)
+            .unwrap()
+            .into_iter()
+            .map(|wt| wt.path)
+            .collect();
+        assert_eq!(paths, [Path::new("/tmp/repo"), Path::new("/tmp/wt")]);
 
         assert!(parse_worktree_porcelain_z(b"").is_err());
         assert!(parse_worktree_porcelain_z(b"worktree /tmp/repo\nHEAD abc\n").is_err());

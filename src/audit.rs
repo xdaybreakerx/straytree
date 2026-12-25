@@ -1435,7 +1435,10 @@ pub fn audit_roots(scan_roots: &[PathBuf], opts: &AuditOptions) -> Report {
                 .any(|w| w.vs_base == BaseComparison::Failed)
             || st.findings.iter().any(|f| {
                 f.code == EvidenceCode::GitCommandFailed
-                    && f.failure_context == Some(FailureContext::BaseComparison)
+                    && matches!(
+                        f.failure_context,
+                        Some(FailureContext::BaseComparison | FailureContext::WorktreeRecordCheck)
+                    )
             })
             || st.worktrees.iter().any(|w| {
                 w.findings.iter().any(|f| {
@@ -1571,6 +1574,7 @@ fn check_detached_commits(runner: &GitRunner, dir: &Path, rev: &str, wtr: &mut W
 struct ActiveWorktreeCheck<'a> {
     detached: bool,
     head_unborn: bool,
+    head_damaged: bool,
     head_oid: Option<&'a str>,
     /// Set when the folder is not confirmed as this registration's checkout. Git may then
     /// answer there for a parent checkout, so it is run here, in the store, on the recorded
@@ -1720,7 +1724,10 @@ fn inspect_active_worktree(
             inspect_status(runner, wt_canon, opts, rebuildable, wtr);
             // Count the commit Git listed, which is what a move is matched on, even where
             // `HEAD` has moved since.
-            (wt_canon, Some(check.head_oid.unwrap_or("HEAD")))
+            (
+                wt_canon,
+                (!check.head_damaged).then(|| check.head_oid.unwrap_or("HEAD")),
+            )
         }
     };
 
@@ -1731,7 +1738,7 @@ fn inspect_active_worktree(
     }
 
     if check.collect_tip_timestamps {
-        if check.head_unborn {
+        if check.head_unborn || check.head_damaged {
             wtr.tip_committed = TipTimestamp::NotApplicable;
         } else if let Some(ts) = check
             .head_oid
@@ -1799,7 +1806,18 @@ fn inspect_store_stashes(
     // `entry_dir` may be a bare repository, or a folder whose `.git` file only points at one.
     let stash_wt = worktrees
         .iter()
-        .find(|wt| !wt.bare && wt.folder_confirmed())
+        .find(|wt| {
+            !wt.bare
+                && wt.folder_confirmed()
+                && !wt.findings.iter().any(|f| {
+                    matches!(
+                        f.failure_context,
+                        Some(
+                            FailureContext::WorktreeRecordCheck | FailureContext::BranchCommitCheck
+                        )
+                    )
+                })
+        })
         .and_then(|wt| wt.canon_path.as_deref());
 
     if let Some(dir) = stash_wt {
@@ -1834,6 +1852,212 @@ fn recorded_tip(runner: &GitRunner, dir: &Path, oid: &str) -> Result<Option<i64>
         Some(ts) => Ok(Some(*ts)),
         None => Err(GitError::MalformedOutput("commit timestamp missing")),
     }
+}
+
+fn worktree_record_failure(record_path: Option<&Path>, redact: bool) -> Finding {
+    let mut f = Finding::simple(
+        EvidenceCode::GitCommandFailed,
+        Severity::Unknown,
+        Certainty::Unavailable,
+    )
+    .with_failure(FailureContext::WorktreeRecordCheck);
+    if !redact && let Some(path) = record_path {
+        f = f.with_worktree_record(path.to_string_lossy().into_owned());
+    }
+    f
+}
+
+/// Says what kept a listed worktree's commit from being read: its record, or its branch.
+fn unread_head_failure(wt: &PorcelainWorktree, redact: bool) -> Finding {
+    if wt.branch_damaged {
+        return Finding::simple(
+            EvidenceCode::GitCommandFailed,
+            Severity::Unknown,
+            Certainty::Unavailable,
+        )
+        .with_failure(FailureContext::BranchCommitCheck);
+    }
+    worktree_record_failure(wt.damaged_record_path.as_deref(), redact)
+}
+
+/// Whether `bytes` is a syntactically valid Git `HEAD` file: either a `ref: refs/...`
+/// symbolic ref or a non-zero 40- or 64-character hex commit OID.
+fn is_valid_head_contents(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return false;
+    }
+    let body = if let Some(stripped) = bytes.strip_suffix(b"\r\n") {
+        stripped
+    } else if let Some(stripped) = bytes.strip_suffix(b"\n") {
+        stripped
+    } else {
+        bytes
+    };
+    if body.is_empty() || body.contains(&b'\n') || body.contains(&b'\r') {
+        return false;
+    }
+    if let Some(rest) = body.strip_prefix(b"ref:") {
+        let trimmed = rest
+            .iter()
+            .position(|b| !b" \t".contains(b))
+            .map_or(&[][..], |start| &rest[start..]);
+        let trimmed = trimmed
+            .iter()
+            .rposition(|b| !b" \t".contains(b))
+            .map_or(&[][..], |end| &trimmed[..=end]);
+        return trimmed.starts_with(b"refs/")
+            && trimmed.len() > b"refs/".len()
+            && !trimmed.iter().any(|&b| b <= 0x20 || b == 0x7f);
+    }
+    let trimmed = body
+        .iter()
+        .rposition(|b| !b" \t".contains(b))
+        .map_or(&[][..], |end| &body[..=end]);
+    (trimmed.len() == 40 || trimmed.len() == 64)
+        && trimmed.iter().all(u8::is_ascii_hexdigit)
+        && !trimmed.iter().all(|&b| b == b'0')
+}
+
+enum HeadState {
+    Missing,
+    Valid,
+    Damaged,
+}
+
+enum GitdirState {
+    Missing,
+    Valid { listed_as: PathBuf },
+    Damaged,
+}
+
+struct DiskWorktreeRecord {
+    dir: PathBuf,
+    canon_dir: Option<PathBuf>,
+    dir_unreadable: bool,
+    head: HeadState,
+    gitdir: GitdirState,
+}
+
+/// Inspects `<common_dir>/worktrees` in deterministic name order using bounded file reads.
+///
+/// Returns `Ok(Vec::new())` when `<common_dir>/worktrees` does not exist or is not a
+/// directory, and `Err` when it exists but cannot be read. Plain files inside `worktrees/`
+/// and subdirectories holding neither `HEAD` nor `gitdir` are ignored.
+fn scan_worktree_records_on_disk(common_dir: &Path) -> io::Result<Vec<DiskWorktreeRecord>> {
+    let worktrees_dir = common_dir.join("worktrees");
+    let read_dir = match fs::read_dir(&worktrees_dir) {
+        Ok(rd) => rd,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut entries: Vec<(OsString, PathBuf)> = Vec::new();
+    for entry_res in read_dir {
+        let entry = entry_res?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut records = Vec::new();
+    for (_name, entry_path) in entries {
+        let meta = match if_present(fs::symlink_metadata(&entry_path)) {
+            Ok(None) => continue,
+            Ok(Some(meta)) => meta,
+            Err(_) => {
+                records.push(DiskWorktreeRecord {
+                    dir: entry_path,
+                    canon_dir: None,
+                    dir_unreadable: true,
+                    head: HeadState::Damaged,
+                    gitdir: GitdirState::Damaged,
+                });
+                continue;
+            }
+        };
+        if meta.is_file() {
+            continue;
+        }
+        if meta.is_symlink() {
+            match if_present(fs::metadata(&entry_path)) {
+                Ok(None) => continue,
+                Ok(Some(target)) if !target.is_dir() => continue,
+                Ok(Some(_)) => {}
+                Err(_) => {
+                    records.push(DiskWorktreeRecord {
+                        dir: entry_path,
+                        canon_dir: None,
+                        dir_unreadable: true,
+                        head: HeadState::Damaged,
+                        gitdir: GitdirState::Damaged,
+                    });
+                    continue;
+                }
+            }
+        } else if !meta.is_dir() {
+            continue;
+        }
+
+        let head_path = entry_path.join("HEAD");
+        let gitdir_path = entry_path.join("gitdir");
+        let head_meta = if_present(fs::symlink_metadata(&head_path));
+        let gitdir_meta = if_present(fs::symlink_metadata(&gitdir_path));
+
+        if matches!(head_meta, Ok(None)) && matches!(gitdir_meta, Ok(None)) {
+            continue;
+        }
+        if head_meta.is_err() || gitdir_meta.is_err() {
+            records.push(DiskWorktreeRecord {
+                canon_dir: fs::canonicalize(&entry_path).ok(),
+                dir: entry_path,
+                dir_unreadable: true,
+                head: HeadState::Damaged,
+                gitdir: GitdirState::Damaged,
+            });
+            continue;
+        }
+
+        let head = match head_meta.unwrap() {
+            None => HeadState::Missing,
+            Some(_) => match read_pointer_file(&head_path) {
+                Ok(Some(bytes)) if is_valid_head_contents(&bytes) => HeadState::Valid,
+                _ => HeadState::Damaged,
+            },
+        };
+        let gitdir = match gitdir_meta.unwrap() {
+            None => GitdirState::Missing,
+            Some(_) => match read_pointer_file(&gitdir_path) {
+                Ok(Some(bytes)) => match pointer_path(&bytes, b" \t\r\n") {
+                    Some(recorded) if recorded.as_os_str().len() <= MAX_RECORDED_PATH => {
+                        let folder = match recorded.parent() {
+                            Some(parent) if recorded.ends_with(".git") => parent.to_path_buf(),
+                            _ => recorded,
+                        };
+                        let resolved = resolve_forgiving(&entry_path, &folder);
+                        let listed_as = if folder.is_absolute() {
+                            folder
+                        } else {
+                            resolved
+                        };
+                        GitdirState::Valid { listed_as }
+                    }
+                    _ => GitdirState::Damaged,
+                },
+                _ => GitdirState::Damaged,
+            },
+        };
+
+        records.push(DiskWorktreeRecord {
+            canon_dir: fs::canonicalize(&entry_path).ok(),
+            dir: entry_path,
+            dir_unreadable: false,
+            head,
+            gitdir,
+        });
+    }
+
+    Ok(records)
 }
 
 struct DiskRegistration {
@@ -2162,6 +2386,9 @@ fn audit_store(
     let mut wt_branch_refs: Vec<(Option<String>, bool)> = Vec::new();
     let mut active_branch_to_wt: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let mut worktree_list_failed = false;
+    let mut listed_paths: Vec<PathBuf> = Vec::new();
+    let mut disk_records: Option<Vec<DiskWorktreeRecord>> = None;
+    let mut matched_disk_records: Vec<bool> = Vec::new();
     let main_worktree_path: Option<PathBuf>;
     match runner
         .run_bytes(entry_dir, &["worktree", "list", "--porcelain", "-z"])
@@ -2229,6 +2456,7 @@ fn audit_store(
                     &ActiveWorktreeCheck {
                         detached: false,
                         head_unborn: true,
+                        head_damaged: false,
                         head_oid: None,
                         unconfirmed_store: None,
                         collect_tip_timestamps: false,
@@ -2253,6 +2481,34 @@ fn audit_store(
             // The main checkout has no registration.
             for wt in wts.iter_mut().skip(1) {
                 wt.registered = Some(wt.path.clone());
+                listed_paths.push(wt.path.clone());
+                // Git could not read `HEAD` if it prints neither a branch nor `detached`. The ID
+                // is then all zeros, or a half-written one padded with zeros. An all-zero ID
+                // without a `refs/heads/` branch cannot be a real unborn branch either.
+                let on_branch = wt
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("refs/heads/"));
+                let unread = wt.branch.is_none() && !wt.detached;
+                if !wt.bare && !on_branch && (wt.head_unborn || unread) {
+                    wt.head_damaged = true;
+                    wt.head_unborn = false;
+                    wt.head_oid = None;
+                    wt.detached = false;
+                    wt.branch = None;
+                }
+            }
+            match scan_worktree_records_on_disk(common_dir) {
+                Ok(records) => {
+                    matched_disk_records = vec![false; records.len()];
+                    disk_records = Some(records);
+                }
+                Err(_) => {
+                    findings.push(worktree_record_failure(
+                        Some(&common_dir.join("worktrees")),
+                        opts.redact,
+                    ));
+                }
             }
             for dir in store_dirs {
                 if !has_git_entry(dir) || wts.iter().any(|wt| is_same_dir(&wt.path, dir)) {
@@ -2380,6 +2636,9 @@ fn audit_store(
                 wt.prunable = false;
                 // This entry is now the checkout; its registration is the replaced one.
                 wt.registered = None;
+                wt.head_damaged = false;
+                wt.branch_damaged = false;
+                wt.damaged_record_path = None;
                 wt.detached = found.detached;
                 wt.head_unborn = found.head_unborn;
                 wt.head_oid = found.head_oid;
@@ -2403,6 +2662,7 @@ fn audit_store(
                     &a.head_oid,
                     a.detached,
                     a.head_unborn,
+                    a.head_damaged,
                     a.prunable,
                 )
                     .cmp(&(
@@ -2413,9 +2673,38 @@ fn audit_store(
                         &b.head_oid,
                         b.detached,
                         b.head_unborn,
+                        b.head_damaged,
                         b.prunable,
                     ))
             });
+            if let Some(ref records) = disk_records {
+                for wt in &mut wts {
+                    if !wt.head_damaged {
+                        continue;
+                    }
+                    let target = wt.registered.as_deref().unwrap_or(&wt.path);
+                    let target_canon = canonical_or_ancestor_path(target);
+                    let listed_here = |rec: &DiskWorktreeRecord| {
+                        matches!(
+                            &rec.gitdir,
+                            GitdirState::Valid { listed_as }
+                                if listed_as == target
+                                    || canonical_or_ancestor_path(listed_as) == target_canon
+                        )
+                    };
+                    if let Some(r) = records.iter().enumerate().position(|(idx, rec)| {
+                        !matched_disk_records[idx]
+                            && !matches!(rec.head, HeadState::Valid)
+                            && listed_here(rec)
+                    }) {
+                        matched_disk_records[r] = true;
+                        wt.damaged_record_path = Some(records[r].dir.join("HEAD"));
+                    } else {
+                        // The record is intact, so it is the branch it names that is not.
+                        wt.branch_damaged = records.iter().any(listed_here);
+                    }
+                }
+            }
             let wt_canons: Vec<PathBuf> = wts.iter().map(|wt| canonical_path(&wt.path)).collect();
             let kept = wts
                 .iter()
@@ -2543,7 +2832,9 @@ fn audit_store(
                     ));
                     // Report what the registration still records, so the entry can be matched.
                     // A commit that is gone is left out; a check that fails is reported.
-                    if wt.head_unborn {
+                    if wt.head_damaged {
+                        wtr.findings.push(unread_head_failure(&wt, opts.redact));
+                    } else if wt.head_unborn {
                         wtr.head = WorktreeHead::Unborn;
                     } else if let Some(oid) = wt.head_oid.as_deref() {
                         let known = batch_tips.as_ref().and_then(|map| map.get(oid));
@@ -2601,6 +2892,7 @@ fn audit_store(
                     &ActiveWorktreeCheck {
                         detached: wt.detached,
                         head_unborn: wt.head_unborn,
+                        head_damaged: wt.head_damaged,
                         head_oid: wt.head_oid.as_deref(),
                         unconfirmed_store: unverified.contains(&wt.path).then_some(entry_dir),
                         collect_tip_timestamps: true,
@@ -2613,6 +2905,9 @@ fn audit_store(
                     rebuildable,
                     &mut wtr,
                 );
+                if wt.head_damaged {
+                    wtr.findings.push(unread_head_failure(&wt, opts.redact));
+                }
                 worktrees.push(wtr);
                 wt_branch_refs.push((wt.branch, wt.head_unborn));
             }
@@ -2828,6 +3123,69 @@ fn audit_store(
                 wtr.head = WorktreeHead::Unknown;
                 wtr.outside_cached = OutsideCachedCount::Unknown;
             }
+        }
+    }
+
+    if !worktree_list_failed && let Some(ref records) = disk_records {
+        let read_from_folder: Vec<PathBuf> = worktrees
+            .iter()
+            .filter(|wt| {
+                !wt.bare
+                    && wt.folder_confirmed()
+                    && !matches!(wt.head, WorktreeHead::Unknown | WorktreeHead::NotApplicable)
+                    && !wt.findings.iter().any(|f| {
+                        matches!(
+                            f.failure_context,
+                            Some(
+                                FailureContext::WorktreeRecordCheck
+                                    | FailureContext::DetachedCommitCheck
+                            )
+                        )
+                    })
+            })
+            .filter_map(|wt| wt.canon_path.as_deref())
+            .filter_map(|dir| named_git_dir(dir).ok())
+            .collect();
+
+        for (idx, rec) in records.iter().enumerate() {
+            if matched_disk_records[idx] {
+                continue;
+            }
+            let found_and_read = rec
+                .canon_dir
+                .as_deref()
+                .is_some_and(|rd| read_from_folder.iter().any(|gd| is_same_dir(gd, rd)));
+            if found_and_read {
+                continue;
+            }
+            // Git read the `HEAD` of every record it lists, or the entry already says that it
+            // could not. It accepts more than `is_valid_head_contents`, such as a symlink.
+            let listed = match &rec.gitdir {
+                GitdirState::Valid { listed_as } => {
+                    let canon = canonical_or_ancestor_path(listed_as);
+                    listed_paths
+                        .iter()
+                        .any(|p| p == listed_as || canonical_or_ancestor_path(p) == canon)
+                }
+                _ => false,
+            };
+            if listed {
+                continue;
+            }
+            let affected = if rec.dir_unreadable {
+                rec.dir.clone()
+            } else {
+                match (&rec.head, &rec.gitdir) {
+                    (HeadState::Valid, GitdirState::Missing | GitdirState::Damaged) => {
+                        rec.dir.join("gitdir")
+                    }
+                    (HeadState::Missing | HeadState::Damaged, GitdirState::Valid { .. }) => {
+                        rec.dir.join("HEAD")
+                    }
+                    _ => rec.dir.clone(),
+                }
+            };
+            findings.push(worktree_record_failure(Some(&affected), opts.redact));
         }
     }
 

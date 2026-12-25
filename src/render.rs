@@ -30,7 +30,7 @@ pub const ALL_EVIDENCE_CODES: [EvidenceCode; 16] = [
 ];
 
 /// All `FailureContext` variants in canonical order.
-pub const ALL_FAILURE_CONTEXTS: [FailureContext; 12] = [
+pub const ALL_FAILURE_CONTEXTS: [FailureContext; 13] = [
     FailureContext::CommonDirCheck,
     FailureContext::RemoteListCheck,
     FailureContext::FetchRefspecCheck,
@@ -43,6 +43,7 @@ pub const ALL_FAILURE_CONTEXTS: [FailureContext; 12] = [
     FailureContext::DetachedCommitCheck,
     FailureContext::BaseComparison,
     FailureContext::TipTimestampCheck,
+    FailureContext::WorktreeRecordCheck,
 ];
 
 /// Canonical plain-English base phrase for every `EvidenceCode`.
@@ -111,6 +112,10 @@ pub const FAILURE_CONTEXT_PHRASES: &[(&str, &str)] = &[
     ),
     ("base_comparison", "could not compare against base ref"),
     ("tip_timestamp_check", "could not read commit timestamp"),
+    (
+        "worktree_record_check",
+        "could not read worktree record; commit could not be read",
+    ),
 ];
 
 /// Compiler-checked plain base phrase for any `EvidenceCode`.
@@ -152,6 +157,9 @@ pub fn failure_context_base_phrase(ctx: FailureContext) -> &'static str {
         FailureContext::DetachedCommitCheck => "could not check detached commits against remotes",
         FailureContext::BaseComparison => "could not compare against base ref",
         FailureContext::TipTimestampCheck => "could not read commit timestamp",
+        FailureContext::WorktreeRecordCheck => {
+            "could not read worktree record; commit could not be read"
+        }
     }
 }
 
@@ -1040,6 +1048,31 @@ fn branch_rev(br: &BranchMeta) -> Option<String> {
         .map(|name| format!("refs/heads/{name}"))
 }
 
+fn format_worktree_record_phrase(
+    st: &StoreReport,
+    record_path: &str,
+    path_ctx: &PathDisplayContext,
+    repo_wide: bool,
+) -> String {
+    let raw = Path::new(record_path);
+    let outside = !path_ctx.roots.iter().any(|r| raw.starts_with(r));
+    let shown = path_ctx.format_path(record_path, outside);
+    let is_worktrees_dir = st
+        .path
+        .as_deref()
+        .is_some_and(|store_path| raw == Path::new(store_path).join("worktrees"));
+    let body = if is_worktrees_dir {
+        format!("could not read worktree records at {shown}; commits could not be read")
+    } else {
+        format!("could not read worktree record {shown}; commit could not be read")
+    };
+    if repo_wide {
+        format!("repo: {body}")
+    } else {
+        body
+    }
+}
+
 /// Words a finding for both views. `rev` is what a command should list unpushed commits from.
 fn finding_fact(
     report: &Report,
@@ -1048,6 +1081,7 @@ fn finding_fact(
     rev: Option<String>,
     in_branch_row: bool,
     repo_wide: bool,
+    path_ctx: &PathDisplayContext,
 ) -> Fact {
     let redacted = report.redacted;
     let unpushed = || rev.clone().map(Inspect::Unpushed);
@@ -1056,6 +1090,17 @@ fn finding_fact(
             format_short_missing_upstream(st, br, redacted, !in_branch_row),
             format_short_missing_upstream(st, br, redacted, false),
         ),
+        (_, EvidenceCode::GitCommandFailed)
+            if f.failure_context == Some(FailureContext::WorktreeRecordCheck) && !redacted =>
+        {
+            let phrase = match f.worktree_record.as_deref() {
+                Some(record_path) => {
+                    format_worktree_record_phrase(st, record_path, path_ctx, repo_wide)
+                }
+                None => format_finding_plain(f, redacted, false, repo_wide),
+            };
+            (phrase.clone(), phrase)
+        }
         _ => (
             format_finding_plain(f, redacted, !in_branch_row, repo_wide),
             format_finding_plain(f, redacted, false, repo_wide),
@@ -1138,7 +1183,7 @@ fn worktree_row<'a>(
         }
         has_detached_phrase |= f.code == EvidenceCode::DetachedTipOutsideCachedRefs;
         has_inaccessible |= f.code == EvidenceCode::InaccessiblePath;
-        let mut fact = finding_fact(report, st, f, None, false, false);
+        let mut fact = finding_fact(report, st, f, None, false, false, path_ctx);
         if f.code == EvidenceCode::LiveProcessInWorktree && !wt.live_processes.is_empty() {
             let status = report.collectors.processes;
             fact.short = format_processes(&wt.live_processes, status, 3);
@@ -1333,7 +1378,7 @@ fn repo_overview<'a>(
                 let rev = Some("HEAD".to_owned());
                 worktrees[idx]
                     .facts
-                    .push(finding_fact(report, st, f, rev, false, false));
+                    .push(finding_fact(report, st, f, rev, false, false, path_ctx));
             } else {
                 let overview = st
                     .branches
@@ -1343,13 +1388,21 @@ fn repo_overview<'a>(
                     .entry(&br.branch_id)
                     .or_insert_with(|| branch_row(br, overview))
                     .facts
-                    .push(finding_fact(report, st, f, branch_rev(br), true, false));
+                    .push(finding_fact(
+                        report,
+                        st,
+                        f,
+                        branch_rev(br),
+                        true,
+                        false,
+                        path_ctx,
+                    ));
             }
         } else if let Some(idx) = anchor {
-            let fact = finding_fact(report, st, f, None, false, true);
+            let fact = finding_fact(report, st, f, None, false, true, path_ctx);
             worktrees[idx].facts.push(fact);
         } else {
-            let fact = finding_fact(report, st, f, None, false, false);
+            let fact = finding_fact(report, st, f, None, false, false, path_ctx);
             repo_wide.facts.push(fact);
         }
     }

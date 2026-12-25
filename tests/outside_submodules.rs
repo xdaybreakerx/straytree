@@ -1,0 +1,740 @@
+//! Regression tests for issue #35: when a scan follows a checkout outside the scan root
+//! (linked worktree outside the root, main checkout outside the root, or enclosing checkout
+//! when scanning a subfolder), its initialised submodules must be audited too — while
+//! unrelated clones outside the root, skipped folders inside the root (e.g. `node_modules`),
+//! and `core.worktree` pointers outside the followed checkout stay unreported.
+#![cfg(unix)]
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use straytree::audit::{AuditOptions, audit_roots};
+use straytree::identity::IdentityKey;
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_straytree");
+
+struct PermissionGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+impl PermissionGuard {
+    fn set(path: &Path, new_mode: u32, restore_mode: u32) -> Self {
+        fs::set_permissions(path, fs::Permissions::from_mode(new_mode)).unwrap();
+        Self {
+            path: path.to_path_buf(),
+            mode: restore_mode,
+        }
+    }
+}
+
+impl Drop for PermissionGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Fixture User")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture User")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null");
+    cmd
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = git_cmd(dir, args).output().expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {dir:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn commit_file(repo: &Path, name: &str, contents: &str) {
+    let file = repo.join(name);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&file, contents).unwrap();
+    git(repo, &["add", "-f", name]);
+    git(repo, &["commit", "-m", name]);
+}
+
+struct Fixture {
+    _tmp: TempDir,
+    root: PathBuf,
+    ws: PathBuf,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("workspace");
+        let home = root.join("home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        Self {
+            _tmp: tmp,
+            root,
+            ws,
+            home,
+        }
+    }
+
+    fn clone_with_origin(&self, label: &str, at: &Path) -> PathBuf {
+        let origin = self.root.join("remotes").join(format!("{label}.git"));
+        fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--bare", "-b", "main"]);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        git(
+            &self.root,
+            &["clone", origin.to_str().unwrap(), at.to_str().unwrap()],
+        );
+        commit_file(at, "README.md", "hello\n");
+        git(at, &["push", "-u", "origin", "main"]);
+        origin
+    }
+
+    fn add_submodule(&self, parent: &Path, seed_label: &str, sub_path: &str) -> PathBuf {
+        let seed = self.root.join("seeds").join(seed_label);
+        let origin = self.clone_with_origin(seed_label, &seed);
+        git(
+            parent,
+            &["submodule", "add", origin.to_str().unwrap(), sub_path],
+        );
+        git(parent, &["commit", "-m", &format!("add {sub_path}")]);
+        git(parent, &["push"]);
+        parent.join(sub_path)
+    }
+
+    fn run_cli(&self, target: &Path, extra_args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(BIN)
+            .arg("--color=never")
+            .args(extra_args)
+            .arg(target)
+            .env("HOME", &self.home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("spawn straytree");
+        (
+            out.status.code().expect("exit code"),
+            String::from_utf8(out.stdout).expect("utf8 stdout"),
+            String::from_utf8(out.stderr).expect("utf8 stderr"),
+        )
+    }
+
+    fn run_json(&self, target: &Path, extra_args: &[&str]) -> (i32, Value) {
+        let mut args = vec!["--json"];
+        args.extend_from_slice(extra_args);
+        let (code, stdout, stderr) = self.run_cli(target, &args);
+        assert!(!stdout.is_empty(), "empty stdout (exit {code}): {stderr}");
+        let json: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON ({e}): {stdout}"));
+        assert_eq!(Some(code as i64), json["exit_code"].as_i64(), "{stdout}");
+        assert_eq!(json["schema_version"], "0.3");
+        assert_eq!(json["mode"], "read_only_local");
+        (code, json)
+    }
+}
+
+fn find_worktree<'a>(json: &'a Value, path_suffix: &str) -> Option<(&'a Value, &'a Value)> {
+    for st in json["stores"].as_array()? {
+        for wt in st["worktrees"].as_array()? {
+            if wt["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with(path_suffix))
+            {
+                return Some((st, wt));
+            }
+        }
+    }
+    None
+}
+
+fn all_store_codes(store: &Value) -> Vec<String> {
+    let mut codes = Vec::new();
+    if let Some(fs) = store["findings"].as_array() {
+        for f in fs {
+            if let Some(c) = f["code"].as_str() {
+                codes.push(c.to_owned());
+            }
+        }
+    }
+    if let Some(wts) = store["worktrees"].as_array() {
+        for wt in wts {
+            if let Some(fs) = wt["findings"].as_array() {
+                for f in fs {
+                    if let Some(c) = f["code"].as_str() {
+                        codes.push(c.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    codes
+}
+
+#[test]
+fn outside_linked_worktree_submodule_reports_commits_files_branches_and_stashes() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    fx.add_submodule(&app, "sub", "sub");
+
+    let elsewhere = fx.root.join("elsewhere");
+    git(
+        &app,
+        &["worktree", "add", "-b", "wt", elsewhere.to_str().unwrap()],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "wt"]);
+    git(&elsewhere, &["submodule", "update", "--init"]);
+
+    let sub = elsewhere.join("sub");
+    // Unpushed detached commit; record and push the gitlink in `elsewhere` so `elsewhere`
+    // itself is completely clean.
+    commit_file(&sub, "only-here.txt", "unpushed detached\n");
+    git(&elsewhere, &["commit", "-am", "bump sub"]);
+    git(&elsewhere, &["push"]);
+
+    // Case 1: unpushed detached commit only (parent worktree clean).
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let (sub_store, sub_wt) =
+        find_worktree(&json, "elsewhere/sub").expect("outside linked worktree submodule");
+    assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+    assert_eq!(sub_wt["detached"], true, "{sub_wt}");
+    assert!(
+        all_store_codes(sub_store)
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{sub_store}"
+    );
+    let (scode, short, _) = fx.run_cli(&fx.ws, &[]);
+    assert_eq!(scode, 1);
+    assert!(short.contains("elsewhere/sub"), "{short}");
+    assert!(short.contains("outside scan root"), "{short}");
+    assert!(!short.contains("submodule without a checkout"), "{short}");
+
+    // Also verify dirty files, unpushed local branch, and stash on that outside submodule.
+    git(&sub, &["branch", "wip-branch"]);
+    fs::write(sub.join("README.md"), "stashed\n").unwrap();
+    git(&sub, &["stash", "push", "-m", "outside-stash"]);
+    fs::write(sub.join("draft.txt"), "untracked work\n").unwrap();
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let (sub_store, _) = find_worktree(&json, "elsewhere/sub").expect("outside submodule");
+    let codes = all_store_codes(sub_store);
+    assert!(codes.iter().any(|c| c == "dirty_worktree"), "{sub_store}");
+    assert!(
+        codes.iter().any(|c| c == "shared_stash_present"),
+        "{sub_store}"
+    );
+    assert!(
+        codes.iter().any(|c| c == "branch_outside_cached_refs"),
+        "{sub_store}"
+    );
+    assert!(
+        codes.iter().any(|c| c == "branch_missing_upstream"),
+        "{sub_store}"
+    );
+}
+
+#[test]
+fn outside_main_checkout_submodule_is_reported_when_scanning_linked_worktree() {
+    let fx = Fixture::new();
+    let main_out = fx.root.join("outside-main");
+    fx.clone_with_origin("main-out", &main_out);
+    let sub = fx.add_submodule(&main_out, "sub", "sub");
+
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&sub, "main-sub-work.txt", "unpushed in outside main sub\n");
+    git(&main_out, &["commit", "-am", "bump sub"]);
+    git(&main_out, &["push"]);
+
+    let wt_in = fx.ws.join("wt-in");
+    git(
+        &main_out,
+        &["worktree", "add", "-b", "wt-in-br", wt_in.to_str().unwrap()],
+    );
+    git(&wt_in, &["push", "-u", "origin", "wt-in-br"]);
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let (sub_store, sub_wt) =
+        find_worktree(&json, "outside-main/sub").expect("outside main checkout submodule");
+    assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+    assert!(
+        all_store_codes(sub_store)
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{sub_store}"
+    );
+}
+
+#[test]
+fn scanning_subfolder_of_checkout_reports_its_submodules_outside_that_subfolder() {
+    let fx = Fixture::new();
+    let app = fx.root.join("app");
+    fx.clone_with_origin("app", &app);
+    commit_file(&app, "src/lib.rs", "pub fn f() {}\n");
+    git(&app, &["push"]);
+    let sub = fx.add_submodule(&app, "sub", "sub");
+
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&sub, "sub-work.txt", "unpushed in sibling sub\n");
+    git(&app, &["commit", "-am", "bump sub"]);
+    git(&app, &["push"]);
+
+    // Scan starts in `app/src`; `app` is reported via enclosing_checkout, and `app/sub` lies
+    // inside `app` and outside `app/src`.
+    let scan_root = app.join("src");
+    let (code, json) = fx.run_json(&scan_root, &[]);
+    assert_eq!(code, 1, "{json}");
+    let (sub_store, sub_wt) =
+        find_worktree(&json, "app/sub").expect("submodule of enclosing checkout");
+    assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+    assert!(
+        all_store_codes(sub_store)
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{sub_store}"
+    );
+}
+
+#[test]
+fn nested_submodule_inside_outside_worktree_is_reported() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    let outer = fx.add_submodule(&app, "outer", "outer");
+    fx.add_submodule(&outer, "inner", "inner");
+    git(&outer, &["push"]);
+    git(&app, &["commit", "-am", "add inner"]);
+    git(&app, &["push"]);
+
+    let elsewhere = fx.root.join("elsewhere-nested");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "nested-wt",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "nested-wt"]);
+    git(
+        &elsewhere,
+        &["submodule", "update", "--init", "--recursive"],
+    );
+
+    let nested_inner = elsewhere.join("outer/inner");
+    commit_file(&nested_inner, "deep.txt", "deep unpushed\n");
+    git(&elsewhere.join("outer"), &["commit", "-am", "bump inner"]);
+    // Keep outer's commit pushed? Leave inner unpushed while pushing outer or keeping outer
+    // clean by leaving inner dirty/unpushed: commit inner, leave outer clean except gitlink, or
+    // test untracked file + unpushed commit in inner.
+    fs::write(nested_inner.join("draft.txt"), "nested dirty\n").unwrap();
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let (inner_store, inner_wt) =
+        find_worktree(&json, "elsewhere-nested/outer/inner").expect("nested outside submodule");
+    assert_eq!(inner_wt["outside_scan_root"], true, "{inner_wt}");
+    let codes = all_store_codes(inner_store);
+    assert!(
+        codes
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{inner_store}"
+    );
+    assert!(codes.iter().any(|c| c == "dirty_worktree"), "{inner_store}");
+}
+
+#[test]
+fn unrelated_clone_node_modules_submodule_and_escaped_core_worktree_stay_unreported() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    commit_file(&app, ".gitignore", "unrelated/\nsym-link\n");
+    git(&app, &["push"]);
+
+    // 1. Submodule inside `node_modules` inside the scan folder: skipped by discovery and
+    //    must stay unreported (and never called removed).
+    let nm_sub = fx.add_submodule(&app, "nm-sub", "node_modules/nm-sub");
+    git(&nm_sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&nm_sub, "nm-work.txt", "inside node_modules\n");
+    git(&app, &["commit", "-am", "bump nm-sub"]);
+    git(&app, &["push"]);
+
+    // 2. Outside linked worktree with an unrelated clone inside it: must stay unreported.
+    let elsewhere = fx.root.join("elsewhere-wt");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ext-wt",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "ext-wt"]);
+    let unrelated = elsewhere.join("unrelated/clone-repo");
+    fx.clone_with_origin("unrelated", &unrelated);
+    commit_file(&unrelated, "secret.txt", "unrelated unpushed\n");
+
+    // 3. A submodule whose `core.worktree` points outside the followed checkout (even if that
+    //    folder's `.git` points back to the module git dir): config must not lead the scan
+    //    to an arbitrary folder outside the followed checkout.
+    let escaped_target = fx.root.join("arbitrary-folder");
+    let escaped_holder = fx.root.join("escaped-holder");
+    fx.clone_with_origin("escaped-parent", &escaped_holder);
+    let escaped_sub = fx.add_submodule(&escaped_holder, "escaped-sub", "sub");
+    git(&escaped_sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&escaped_sub, "escaped.txt", "arbitrary folder work\n");
+    fs::rename(&escaped_sub, &escaped_target).unwrap();
+    let wt_mod = app.join(".git/worktrees/elsewhere-wt/modules/escaped");
+    fs::create_dir_all(wt_mod.parent().unwrap()).unwrap();
+    fs::rename(escaped_holder.join(".git/modules/sub"), &wt_mod).unwrap();
+    fs::write(
+        escaped_target.join(".git"),
+        format!("gitdir: {}\n", wt_mod.display()),
+    )
+    .unwrap();
+    git(
+        &fx.root,
+        &[
+            "config",
+            "-f",
+            wt_mod.join("config").to_str().unwrap(),
+            "core.worktree",
+            escaped_target.to_str().unwrap(),
+        ],
+    );
+
+    // 4. Also test a symlink inside `elsewhere` escaping outside `elsewhere`:
+    let sym_target = fx.root.join("sym-escape-target");
+    let sym_holder = fx.root.join("sym-holder");
+    fx.clone_with_origin("sym-parent", &sym_holder);
+    let sym_sub = fx.add_submodule(&sym_holder, "sym-sub", "sub");
+    git(&sym_sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&sym_sub, "sym.txt", "sym escaped work\n");
+    fs::rename(&sym_sub, &sym_target).unwrap();
+    let wt_sym_mod = app.join(".git/worktrees/elsewhere-wt/modules/sym-escaped");
+    fs::rename(sym_holder.join(".git/modules/sub"), &wt_sym_mod).unwrap();
+    symlink(&sym_target, elsewhere.join("sym-link")).unwrap();
+    fs::write(
+        sym_target.join(".git"),
+        format!("gitdir: {}\n", wt_sym_mod.display()),
+    )
+    .unwrap();
+    git(
+        &fx.root,
+        &[
+            "config",
+            "-f",
+            wt_sym_mod.join("config").to_str().unwrap(),
+            "core.worktree",
+            elsewhere.join("sym-link").to_str().unwrap(),
+        ],
+    );
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 0, "none of these should be reported: {json}");
+    assert!(
+        find_worktree(&json, "node_modules/nm-sub").is_none(),
+        "{json}"
+    );
+    assert!(find_worktree(&json, "clone-repo").is_none(), "{json}");
+    assert!(find_worktree(&json, "arbitrary-folder").is_none(), "{json}");
+    assert!(
+        find_worktree(&json, "sym-escape-target").is_none(),
+        "{json}"
+    );
+    assert!(find_worktree(&json, "sym-link").is_none(), "{json}");
+}
+
+#[test]
+fn clean_outside_submodule_keeps_exit_0_and_unreadable_outside_submodule_exits_2() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    fx.add_submodule(&app, "sub", "sub");
+
+    let elsewhere = fx.root.join("elsewhere-clean");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "clean-wt",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "clean-wt"]);
+    git(&elsewhere, &["submodule", "update", "--init"]);
+
+    // Clean outside submodule: exit 0, reported under Nothing found with outside_scan_root: true.
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 0, "{json}");
+    let (sub_store, sub_wt) =
+        find_worktree(&json, "elsewhere-clean/sub").expect("clean outside submodule");
+    assert_eq!(sub_store["status"], "ok", "{sub_store}");
+    assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+
+    // Make `elsewhere-clean/sub/.git` unreadable (while also having an unpushed commit in it):
+    // must exit 2 AND retain the unpushed commit from the module's Git directory!
+    let sub = elsewhere.join("sub");
+    commit_file(&sub, "retained.txt", "unpushed before chmod\n");
+    let dot_git = sub.join(".git");
+    let _guard = PermissionGuard::set(&dot_git, 0o000, 0o644);
+    if fs::File::open(&dot_git).is_err() {
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 2, "{json}");
+        assert_eq!(json["collectors"]["git"], "incomplete");
+        assert!(
+            json["stores"].as_array().unwrap().iter().any(|st| {
+                all_store_codes(st)
+                    .iter()
+                    .any(|c| c == "detached_tip_outside_cached_refs")
+            }),
+            "unpushed commit must still be retained when .git is unreadable: {json}"
+        );
+    }
+}
+
+#[test]
+fn redaction_identity_keys_and_jobs_determinism_for_outside_submodules() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("secret-app");
+    fx.clone_with_origin("secret-app", &app);
+    fx.add_submodule(&app, "secret-sub", "secret-sub");
+
+    let elsewhere = fx.root.join("secret-elsewhere");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "secret-wt",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "secret-wt"]);
+    git(&elsewhere, &["submodule", "update", "--init"]);
+
+    let sub = elsewhere.join("secret-sub");
+    git(&sub, &["switch", "-c", "secret-sub-branch"]);
+    commit_file(&sub, "work.txt", "unpushed\n");
+    git(&elsewhere, &["commit", "-am", "bump"]);
+    git(&elsewhere, &["push"]);
+
+    let key_bytes = vec![0x55u8; 32];
+    let key_path = fx.root.join("id.key");
+    fs::write(&key_path, &key_bytes).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (c1, j1, _) = fx.run_cli(
+        &fx.ws,
+        &[
+            "--json",
+            "--jobs=1",
+            "--identity-key",
+            key_path.to_str().unwrap(),
+        ],
+    );
+    let (c8, j8, _) = fx.run_cli(
+        &fx.ws,
+        &[
+            "--json",
+            "--jobs=8",
+            "--identity-key",
+            key_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c1, 1);
+    assert_eq!(c8, 1);
+    assert_eq!(j1, j8, "output differed across --jobs");
+
+    let key = IdentityKey::from_bytes(key_bytes).unwrap();
+    let r1 = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            identity_key: Some(key.clone()),
+            jobs: Some(1),
+            now_unix: Some(1_800_000_000),
+            ..AuditOptions::default()
+        },
+    );
+    let r2 = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            identity_key: Some(key),
+            jobs: Some(8),
+            redact: true,
+            now_unix: Some(1_800_000_000),
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(r1.stores.len(), r2.stores.len());
+    for (s1, s2) in r1.stores.iter().zip(&r2.stores) {
+        assert_eq!(s1.store_key, s2.store_key);
+        assert_eq!(s1.worktrees[0].worktree_key, s2.worktrees[0].worktree_key);
+    }
+
+    for extra in [
+        &["--json", "--redact"][..],
+        &["--redact"][..],
+        &["--verbose", "--redact"][..],
+    ] {
+        let (code, out, err) = fx.run_cli(&fx.ws, extra);
+        assert_eq!(code, 1);
+        for secret in [
+            "secret-app",
+            "secret-sub",
+            "secret-elsewhere",
+            "secret-wt",
+            "secret-sub-branch",
+            fx.root.to_str().unwrap(),
+        ] {
+            assert!(
+                !(out.contains(secret) || err.contains(secret)),
+                "redaction leak `{secret}` for {extra:?}:\n{out}\n{err}"
+            );
+        }
+        if extra.contains(&"--verbose") {
+            assert!(!out.contains("git -C"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn outside_submodule_does_not_re_audit_other_repos_and_in_root_scans_cost_no_extra_git_calls() {
+    let fx = Fixture::new();
+    let mut others = Vec::new();
+    for i in 0..6 {
+        let name = format!("other-{i:02}");
+        let repo = fx.ws.join(&name);
+        fx.clone_with_origin(&name, &repo);
+        others.push(repo);
+    }
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    fx.add_submodule(&app, "sub", "sub");
+
+    let log_file = fx.root.join("git-calls.log");
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let real_git = real_git.trim();
+    let shim = fx.root.join("counting-git");
+    common::write_script(
+        &shim,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nexec '{}' \"$@\"\n",
+            log_file.display(),
+            real_git
+        ),
+    );
+    common::warm_up(&shim);
+
+    let count_by_dir = |log: &str, dir: &Path| -> usize {
+        let target = dir.to_str().unwrap();
+        log.lines().filter(|line| *line == target).count()
+    };
+
+    // Baseline: all repos and `app/sub` are inside `ws`, no outside worktrees.
+    fs::write(&log_file, "").unwrap();
+    let baseline = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            git_bin: Some(shim.clone()),
+            jobs: Some(1),
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(baseline.exit_code, 0);
+    let baseline_log = fs::read_to_string(&log_file).unwrap();
+    let baseline_counts: Vec<usize> = others
+        .iter()
+        .map(|repo| count_by_dir(&baseline_log, repo))
+        .collect();
+    assert!(baseline_counts.iter().all(|&c| c > 0));
+    assert!(!baseline_log.contains("/.git/modules"));
+
+    // Now add an outside linked worktree with an initialised submodule that has an unpushed commit.
+    let elsewhere = fx.root.join("elsewhere-perf");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "perf-wt",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "perf-wt"]);
+    git(&elsewhere, &["submodule", "update", "--init"]);
+    commit_file(&elsewhere.join("sub"), "unpushed.txt", "unpushed\n");
+    git(&elsewhere, &["commit", "-am", "bump"]);
+    git(&elsewhere, &["push"]);
+
+    fs::write(&log_file, "").unwrap();
+    let after = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            git_bin: Some(shim),
+            jobs: Some(1),
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(after.exit_code, 1);
+    assert!(after.stores.iter().any(|st| {
+        st.worktrees.iter().any(|wt| {
+            wt.path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("elsewhere-perf/sub"))
+        })
+    }));
+    let after_log = fs::read_to_string(&log_file).unwrap();
+    let after_counts: Vec<usize> = others
+        .iter()
+        .map(|repo| count_by_dir(&after_log, repo))
+        .collect();
+    assert_eq!(
+        baseline_counts, after_counts,
+        "other repositories must not be re-audited when an outside submodule is followed"
+    );
+}

@@ -1087,20 +1087,14 @@ fn no_false_alarms_for_clean_leftovers_live_checkouts_and_ordinary_layouts() {
     assert!(!short.contains("Couldn't check"), "{short}");
 
     // 9. Live submodule whose folder sits outside the scan roots (reached via a linked worktree
-    //    inside the scan root) must NEVER be reported as removed.
+    //    inside the scan root) must be audited as a live checkout, never as a removed submodule.
     let live_outer_ws = fx.root.join("outer-parent-ws");
     let live_scan_ws = fx.root.join("scan-wt-only");
     fs::create_dir_all(&live_outer_ws).unwrap();
     fs::create_dir_all(&live_scan_ws).unwrap();
     let parent_out = live_outer_ws.join("parent");
     fx.clone_with_origin("parent-out", &parent_out);
-    let out_sub = fx.add_submodule(&parent_out, "out-sub", "sub");
-    // Give `out_sub` an unpushed commit while its checkout folder is STILL IN PLACE outside roots,
-    // and record the new gitlink in `parent` so `parent` itself stays clean.
-    git(&out_sub, &["checkout", "--detach", "HEAD"]);
-    commit_file(&out_sub, "live-outside.txt", "live checkout outside root\n");
-    git(&parent_out, &["commit", "-am", "bump sub"]);
-    git(&parent_out, &["push"]);
+    fx.add_submodule(&parent_out, "out-sub", "sub");
 
     let wt_in = live_scan_ws.join("wt-in");
     git(
@@ -1112,13 +1106,21 @@ fn no_false_alarms_for_clean_leftovers_live_checkouts_and_ordinary_layouts() {
     let (code, json) = fx.run_json(&live_scan_ws, &[]);
     assert_eq!(
         code, 0,
-        "live out-of-root submodule should not be treated as removed: {json}"
+        "clean live out-of-root submodule must stay clean: {json}"
     );
-    assert_eq!(json["summary"]["stores_scanned"], 1, "{json}");
+    let sub_store = find_store(&json, "parent/.git/modules/sub")
+        .expect("live out-of-root submodule should be audited as a live checkout");
+    assert_eq!(sub_store["status"], "ok", "{sub_store}");
     assert!(
-        find_store(&json, "parent/.git/modules/sub").is_none(),
-        "{json}"
+        sub_store["worktrees"][0]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("parent/sub")),
+        "must report live checkout path, not .git/modules/sub: {sub_store}"
     );
+    assert_eq!(sub_store["worktrees"][0]["outside_scan_root"], true);
+    let (scode, short, _) = fx.run_cli(&live_scan_ws, &[]);
+    assert_eq!(scode, 0);
+    assert!(!short.contains("submodule without a checkout"), "{short}");
 }
 
 #[test]

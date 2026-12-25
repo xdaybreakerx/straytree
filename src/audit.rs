@@ -71,7 +71,7 @@ fn is_bare_repo_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-fn is_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn is_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| is_within_root(path, r))
 }
 
@@ -363,14 +363,14 @@ pub(crate) fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 const MAX_POINTER_BYTES: u64 = 1 << 20;
 
 /// The longest registered checkout path that is resolved.
-const MAX_RECORDED_PATH: usize = 4096;
+pub(crate) const MAX_RECORDED_PATH: usize = 4096;
 
 /// Reads a small regular file from a repository, which may be hostile: the open cannot
 /// block, and the type and size are those of the file that was opened.
 ///
 /// `Ok(None)` means there is nothing there. A file over the limit is a `FileTooLarge`
 /// error, and anything else that is not a stable regular file is an error too.
-fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     // Checked first so that a device is not opened at all, and again once open.
     let regular = |meta: fs::Metadata| {
         if meta.is_file() {
@@ -407,7 +407,7 @@ fn read_pointer_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// The path in the contents of a Git pointer file, which Git reads as a C string.
-fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
+pub(crate) fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
     let end = bytes.iter().rposition(|b| !trailing.contains(b))? + 1;
     let path = bytes[..end].split(|&b| b == 0).next()?;
     bytes_to_pathbuf(path).ok()
@@ -417,7 +417,7 @@ fn pointer_path(bytes: &[u8], trailing: &[u8]) -> Option<PathBuf> {
 /// so that `..` after one means what it means to Git, and every other component keeps the
 /// spelling it has here, there or not. Canonicalizing would take the spelling on disk, which
 /// can differ on a case-insensitive filesystem.
-fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_forgiving(base: &Path, path: &Path) -> PathBuf {
     let owned = |path: &Path| -> Vec<OsString> {
         path.components()
             .map(|part| part.as_os_str().to_owned())
@@ -1148,8 +1148,12 @@ fn audit_discovered(
         }
     }
 
-    let mut sub_expansion =
-        crate::submodules::expand_stores_with_removed_submodules(runner, &mut stores_map, jobs);
+    let mut sub_expansion = crate::submodules::expand_stores_with_submodules(
+        runner,
+        &mut stores_map,
+        canon_roots,
+        jobs,
+    );
     if sub_expansion.nesting_overflow {
         unscoped_errors.push(Finding::simple(
             EvidenceCode::InaccessiblePath,
@@ -1159,6 +1163,8 @@ fn audit_discovered(
     }
     let override_stores = &sub_expansion.override_stores;
     let submodule_stores = &sub_expansion.submodule_stores;
+    let mut all_checkouts = discovered_set.clone();
+    all_checkouts.extend(sub_expansion.followed_checkouts.iter().cloned());
 
     let store_pairs: StorePairs = stores_map.into_iter().collect();
 
@@ -1176,7 +1182,7 @@ fn audit_discovered(
                     runner,
                     common_dir,
                     store_dirs,
-                    discovered_set,
+                    &all_checkouts,
                     canon_roots,
                     idx + 1,
                     opts,
@@ -1207,7 +1213,7 @@ fn audit_discovered(
                             runner,
                             common_dir,
                             store_dirs,
-                            discovered_set,
+                            &all_checkouts,
                             canon_roots,
                             i + 1,
                             opts,
@@ -3374,13 +3380,21 @@ fn audit_store(
                 && is_same_dir(&first.path, common_dir)
             {
                 let live = if needs_worktree_override {
-                    Ok(None)
+                    Ok(crate::submodules::LiveCheckout::None)
                 } else {
                     crate::submodules::live_checkout_dir(runner, common_dir)
                 };
                 match live {
-                    Ok(Some(live_wt)) => first.path = live_wt,
-                    Ok(None) => first.no_checkout = true,
+                    Ok(crate::submodules::LiveCheckout::Live(live_wt)) => first.path = live_wt,
+                    Ok(crate::submodules::LiveCheckout::None) => first.no_checkout = true,
+                    Ok(crate::submodules::LiveCheckout::Unreadable(_)) => {
+                        first.no_checkout = true;
+                        findings.push(Finding::simple(
+                            EvidenceCode::InaccessiblePath,
+                            Severity::Unknown,
+                            Certainty::Unavailable,
+                        ));
+                    }
                     Err(_) => {
                         first.no_checkout = true;
                         findings.push(

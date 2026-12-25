@@ -1809,10 +1809,14 @@ fn inspect_store_stashes(
         .find(|wt| {
             !wt.bare
                 && wt.folder_confirmed()
-                && !wt
-                    .findings
-                    .iter()
-                    .any(|f| f.failure_context == Some(FailureContext::WorktreeRecordCheck))
+                && !wt.findings.iter().any(|f| {
+                    matches!(
+                        f.failure_context,
+                        Some(
+                            FailureContext::WorktreeRecordCheck | FailureContext::BranchCommitCheck
+                        )
+                    )
+                })
         })
         .and_then(|wt| wt.canon_path.as_deref());
 
@@ -1861,6 +1865,19 @@ fn worktree_record_failure(record_path: Option<&Path>, redact: bool) -> Finding 
         f = f.with_worktree_record(path.to_string_lossy().into_owned());
     }
     f
+}
+
+/// Says what kept a listed worktree's commit from being read: its record, or its branch.
+fn unread_head_failure(wt: &PorcelainWorktree, redact: bool) -> Finding {
+    if wt.branch_damaged {
+        return Finding::simple(
+            EvidenceCode::GitCommandFailed,
+            Severity::Unknown,
+            Certainty::Unavailable,
+        )
+        .with_failure(FailureContext::BranchCommitCheck);
+    }
+    worktree_record_failure(wt.damaged_record_path.as_deref(), redact)
 }
 
 /// Whether `bytes` is a syntactically valid Git `HEAD` file: either a `ref: refs/...`
@@ -2465,18 +2482,18 @@ fn audit_store(
             for wt in wts.iter_mut().skip(1) {
                 wt.registered = Some(wt.path.clone());
                 listed_paths.push(wt.path.clone());
-                // An all-zero HEAD without a `refs/heads/` branch cannot be a real unborn
-                // branch: Git emits this when a linked worktree's HEAD is empty, garbled,
-                // missing, or unreadable (with or without `detached`, depending on Git).
-                if !wt.bare
-                    && wt.head_unborn
-                    && !wt
-                        .branch
-                        .as_deref()
-                        .is_some_and(|b| b.starts_with("refs/heads/"))
-                {
+                // Git could not read `HEAD` if it prints neither a branch nor `detached`. The ID
+                // is then all zeros, or a half-written one padded with zeros. An all-zero ID
+                // without a `refs/heads/` branch cannot be a real unborn branch either.
+                let on_branch = wt
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("refs/heads/"));
+                let unread = wt.branch.is_none() && !wt.detached;
+                if !wt.bare && !on_branch && (wt.head_unborn || unread) {
                     wt.head_damaged = true;
                     wt.head_unborn = false;
+                    wt.head_oid = None;
                     wt.detached = false;
                     wt.branch = None;
                 }
@@ -2620,6 +2637,7 @@ fn audit_store(
                 // This entry is now the checkout; its registration is the replaced one.
                 wt.registered = None;
                 wt.head_damaged = false;
+                wt.branch_damaged = false;
                 wt.damaged_record_path = None;
                 wt.detached = found.detached;
                 wt.head_unborn = found.head_unborn;
@@ -2666,18 +2684,24 @@ fn audit_store(
                     }
                     let target = wt.registered.as_deref().unwrap_or(&wt.path);
                     let target_canon = canonical_or_ancestor_path(target);
+                    let listed_here = |rec: &DiskWorktreeRecord| {
+                        matches!(
+                            &rec.gitdir,
+                            GitdirState::Valid { listed_as }
+                                if listed_as == target
+                                    || canonical_or_ancestor_path(listed_as) == target_canon
+                        )
+                    };
                     if let Some(r) = records.iter().enumerate().position(|(idx, rec)| {
                         !matched_disk_records[idx]
                             && !matches!(rec.head, HeadState::Valid)
-                            && matches!(
-                                &rec.gitdir,
-                                GitdirState::Valid { listed_as }
-                                    if listed_as == target
-                                        || canonical_or_ancestor_path(listed_as) == target_canon
-                            )
+                            && listed_here(rec)
                     }) {
                         matched_disk_records[r] = true;
                         wt.damaged_record_path = Some(records[r].dir.join("HEAD"));
+                    } else {
+                        // The record is intact, so it is the branch it names that is not.
+                        wt.branch_damaged = records.iter().any(listed_here);
                     }
                 }
             }
@@ -2809,10 +2833,7 @@ fn audit_store(
                     // Report what the registration still records, so the entry can be matched.
                     // A commit that is gone is left out; a check that fails is reported.
                     if wt.head_damaged {
-                        wtr.findings.push(worktree_record_failure(
-                            wt.damaged_record_path.as_deref(),
-                            opts.redact,
-                        ));
+                        wtr.findings.push(unread_head_failure(&wt, opts.redact));
                     } else if wt.head_unborn {
                         wtr.head = WorktreeHead::Unborn;
                     } else if let Some(oid) = wt.head_oid.as_deref() {
@@ -2885,10 +2906,7 @@ fn audit_store(
                     &mut wtr,
                 );
                 if wt.head_damaged {
-                    wtr.findings.push(worktree_record_failure(
-                        wt.damaged_record_path.as_deref(),
-                        opts.redact,
-                    ));
+                    wtr.findings.push(unread_head_failure(&wt, opts.redact));
                 }
                 worktrees.push(wtr);
                 wt_branch_refs.push((wt.branch, wt.head_unborn));
@@ -3140,8 +3158,10 @@ fn audit_store(
             if found_and_read {
                 continue;
             }
-            let listed_and_valid = match (&rec.head, &rec.gitdir) {
-                (HeadState::Valid, GitdirState::Valid { listed_as }) => {
+            // Git read the `HEAD` of every record it lists, or the entry already says that it
+            // could not. It accepts more than `is_valid_head_contents`, such as a symlink.
+            let listed = match &rec.gitdir {
+                GitdirState::Valid { listed_as } => {
                     let canon = canonical_or_ancestor_path(listed_as);
                     listed_paths
                         .iter()
@@ -3149,7 +3169,7 @@ fn audit_store(
                 }
                 _ => false,
             };
-            if listed_and_valid {
+            if listed {
                 continue;
             }
             let affected = if rec.dir_unreadable {

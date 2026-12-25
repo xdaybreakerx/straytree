@@ -6,7 +6,7 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -221,17 +221,26 @@ impl Fixture {
 enum HeadDamage {
     Empty,
     Garbled,
+    /// Git lists the half it can read, padded with zeros.
+    HalfWritten,
     Missing,
     Unreadable,
 }
 
 impl HeadDamage {
-    const ALL: [Self; 4] = [Self::Empty, Self::Garbled, Self::Missing, Self::Unreadable];
+    const ALL: [Self; 5] = [
+        Self::Empty,
+        Self::Garbled,
+        Self::HalfWritten,
+        Self::Missing,
+        Self::Unreadable,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Empty => "empty",
             Self::Garbled => "garbled",
+            Self::HalfWritten => "half-written",
             Self::Missing => "missing",
             Self::Unreadable => "unreadable",
         }
@@ -245,6 +254,11 @@ impl HeadDamage {
             }
             Self::Garbled => {
                 fs::write(head_path, "not-a-valid-ref-or-oid\n").unwrap();
+                None
+            }
+            Self::HalfWritten => {
+                let head = fs::read_to_string(head_path).unwrap();
+                fs::write(head_path, &head[..20]).unwrap();
                 None
             }
             Self::Missing => {
@@ -1022,6 +1036,67 @@ fn real_orphan_worktree_keeps_unborn_head_while_damaged_head_exits_2() {
         .unwrap();
     assert_eq!(del_entry["head"]["kind"], "unborn", "{del_entry}");
     assert!(record_check_findings(del_entry["findings"].as_array().unwrap()).is_empty());
+}
+
+/// Git reads more forms of `HEAD` than a plain branch or commit, such as the symlink that
+/// `core.preferSymlinkRefs` writes. What Git could read is not damaged.
+#[test]
+fn head_that_git_can_read_is_not_called_damaged() {
+    let fx = Fixture::new();
+    let symlinked = fx.add_branch_worktree("symlinked", &fx.ws.join("symlinked"));
+    let annotated = fx.add_detached_worktree(&fx.ws.join("annotated"));
+    fs::remove_dir_all(&symlinked).unwrap();
+    fs::remove_dir_all(&annotated).unwrap();
+    let records = fx.app.join(".git/worktrees");
+    fs::remove_file(records.join("symlinked/HEAD")).unwrap();
+    symlink("refs/heads/symlinked", records.join("symlinked/HEAD")).unwrap();
+    let oid = fs::read_to_string(records.join("annotated/HEAD")).unwrap();
+    fs::write(
+        records.join("annotated/HEAD"),
+        format!("{}\nnote\n", oid.trim()),
+    )
+    .unwrap();
+
+    let (code, json) = run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    assert_eq!(json["collectors"]["git"], "completed");
+    let findings = all_findings(&json);
+    assert!(findings.iter().all(|f| f["code"] != "git_command_failed"));
+    for code in [
+        "detached_tip_outside_cached_refs",
+        "branch_missing_upstream",
+    ] {
+        assert!(findings.iter().any(|f| f["code"] == code), "{code}: {json}");
+    }
+}
+
+/// The record is intact here. Naming it would send people to the wrong file.
+#[test]
+fn unreadable_branch_of_a_missing_worktree_is_not_blamed_on_its_record() {
+    let fx = Fixture::new();
+    let wt = fx.add_branch_worktree("feat", &fx.ws.join("wt1"));
+    fs::remove_dir_all(&wt).unwrap();
+    fs::write(fx.app.join(".git/refs/heads/feat"), "").unwrap();
+
+    let (code, json) = run_json(&fx.ws, &[]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(json["collectors"]["git"], "incomplete");
+    let entry = json["stores"][0]["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["path"].as_str() == wt.to_str())
+        .unwrap();
+    assert!(entry.get("head").is_none(), "{entry}");
+    let findings = entry["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{entry}");
+    assert_eq!(findings[0]["code"], "stale_worktree_registration");
+    assert_eq!(findings[1]["failure_context"], "branch_commit_check");
+    assert!(
+        all_findings(&json)
+            .iter()
+            .all(|f| f["failure_context"] != "worktree_record_check")
+    );
 }
 
 #[test]

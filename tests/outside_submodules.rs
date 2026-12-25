@@ -806,3 +806,468 @@ fn live_nested_submodule_found_when_enclosing_submodule_lost_checkout_or_failed(
         "{deep_store}"
     );
 }
+
+#[test]
+fn nested_submodules_found_when_outer_known_via_linked_worktree_and_separate_git_dir() {
+    // 2a. `outer/app` outside `ws`, with submodule `sub` and nested `sub/inner` holding an
+    //     unpushed commit (pointers committed & pushed), and a linked worktree of `sub` at
+    //     `ws/sub-wt`; scan `ws`.
+    {
+        let fx = Fixture::new();
+        let outer_app = fx.root.join("outer/app");
+        fx.clone_with_origin("outer-app-2a", &outer_app);
+        let sub = fx.add_submodule(&outer_app, "sub-2a", "sub");
+        let inner = fx.add_submodule(&sub, "inner-2a", "inner");
+        git(&sub, &["push"]);
+        git(&outer_app, &["commit", "-am", "add nested inner"]);
+        git(&outer_app, &["push"]);
+
+        git(&inner, &["checkout", "--detach", "HEAD"]);
+        commit_file(&inner, "inner-unpushed.txt", "unpushed in inner\n");
+        git(&sub, &["commit", "-am", "bump inner pointer"]);
+        git(&sub, &["push"]);
+        git(&outer_app, &["commit", "-am", "bump sub pointer"]);
+        git(&outer_app, &["push"]);
+
+        let sub_wt = fx.ws.join("sub-wt");
+        git(
+            &sub,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sub-wt-br",
+                sub_wt.to_str().unwrap(),
+            ],
+        );
+        git(&sub_wt, &["push", "-u", "origin", "sub-wt-br"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 1, "2a must report unpushed nested inner: {json}");
+        let (inner_store, inner_wt) =
+            find_worktree(&json, "outer/app/sub/inner").expect("2a nested inner checkout");
+        assert_eq!(inner_wt["outside_scan_root"], true, "{inner_wt}");
+        assert!(
+            all_store_codes(inner_store)
+                .iter()
+                .any(|c| c == "detached_tip_outside_cached_refs"),
+            "{inner_store}"
+        );
+    }
+
+    // 2b. `ws/app` with nested `outer/inner`, linked worktree `elsewhere` outside `ws`,
+    //     unpushed commit in `elsewhere/outer/inner`, and linked worktree of `elsewhere/outer`
+    //     at `ws/outer-wt`; scan `ws`.
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("app-2b", &app);
+        let outer = fx.add_submodule(&app, "outer-2b", "outer");
+        fx.add_submodule(&outer, "inner-2b", "inner");
+        git(&outer, &["push"]);
+        git(&app, &["commit", "-am", "add outer and inner"]);
+        git(&app, &["push"]);
+
+        let elsewhere = fx.root.join("elsewhere-2b");
+        git(
+            &app,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ext-br",
+                elsewhere.to_str().unwrap(),
+            ],
+        );
+        git(&elsewhere, &["push", "-u", "origin", "ext-br"]);
+        git(
+            &elsewhere,
+            &["submodule", "update", "--init", "--recursive"],
+        );
+
+        let ext_outer = elsewhere.join("outer");
+        let ext_inner = ext_outer.join("inner");
+        git(&ext_inner, &["checkout", "--detach", "HEAD"]);
+        commit_file(&ext_inner, "ext-inner.txt", "unpushed in elsewhere inner\n");
+        git(&ext_outer, &["checkout", "-b", "ext-outer-br"]);
+        git(&ext_outer, &["commit", "-am", "bump inner pointer"]);
+        git(&ext_outer, &["push", "-u", "origin", "ext-outer-br"]);
+        git(&elsewhere, &["commit", "-am", "bump outer pointer"]);
+        git(&elsewhere, &["push"]);
+
+        let outer_wt = fx.ws.join("outer-wt");
+        git(
+            &ext_outer,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "outer-wt-br",
+                outer_wt.to_str().unwrap(),
+            ],
+        );
+        git(&outer_wt, &["push", "-u", "origin", "outer-wt-br"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "2b must report unpushed elsewhere/outer/inner: {json}"
+        );
+        let (inner_store, inner_wt) =
+            find_worktree(&json, "elsewhere-2b/outer/inner").expect("2b nested inner checkout");
+        assert_eq!(inner_wt["outside_scan_root"], true, "{inner_wt}");
+        assert!(
+            all_store_codes(inner_store)
+                .iter()
+                .any(|c| c == "detached_tip_outside_cached_refs"),
+            "{inner_store}"
+        );
+    }
+
+    // 2c. `--separate-git-dir` repository outside `ws` with `core.worktree` set and a
+    //     submodule holding an unpushed commit, reached through a linked worktree in `ws`.
+    {
+        let fx = Fixture::new();
+        let origin = fx.root.join("remotes/sep-app.git");
+        fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--bare", "-b", "main"]);
+        let outer_app = fx.root.join("outer-sep/app");
+        let sep_store = fx.root.join("sep-store");
+        fs::create_dir_all(outer_app.parent().unwrap()).unwrap();
+        git(
+            &fx.root,
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                sep_store.to_str().unwrap(),
+                outer_app.to_str().unwrap(),
+            ],
+        );
+        git(
+            &outer_app,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(
+            &outer_app,
+            &["config", "core.worktree", outer_app.to_str().unwrap()],
+        );
+        commit_file(&outer_app, "README.md", "hello\n");
+        git(&outer_app, &["push", "-u", "origin", "main"]);
+
+        let sub = fx.add_submodule(&outer_app, "sep-sub", "sub");
+        git(&sub, &["checkout", "--detach", "HEAD"]);
+        commit_file(&sub, "sep-unpushed.txt", "unpushed in sep sub\n");
+        git(&outer_app, &["commit", "-am", "bump sub"]);
+        git(&outer_app, &["push"]);
+
+        let sep_wt = fx.ws.join("sep-wt");
+        git(
+            &outer_app,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sep-wt-br",
+                sep_wt.to_str().unwrap(),
+            ],
+        );
+        git(&sep_wt, &["push", "-u", "origin", "sep-wt-br"]);
+
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(
+            code, 1,
+            "2c must report submodule in separate-git-dir repo: {json}"
+        );
+        let (sub_store, sub_wt) =
+            find_worktree(&json, "outer-sep/app/sub").expect("2c separate-git-dir submodule");
+        assert_eq!(sub_wt["outside_scan_root"], true, "{sub_wt}");
+        assert!(
+            all_store_codes(sub_store)
+                .iter()
+                .any(|c| c == "detached_tip_outside_cached_refs"),
+            "{sub_store}"
+        );
+    }
+}
+
+#[test]
+fn weight_does_not_double_count_outside_submodule_known_via_linked_worktree() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app-weight", &app);
+    fx.add_submodule(&app, "sub-weight", "sub");
+
+    let elsewhere = fx.root.join("elsewhere-weight");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "weight-wt",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(&elsewhere, &["push", "-u", "origin", "weight-wt"]);
+    git(&elsewhere, &["submodule", "update", "--init"]);
+
+    let ext_sub = elsewhere.join("sub");
+    fs::write(ext_sub.join(".gitignore"), "node_modules/\n").unwrap();
+    git(&ext_sub, &["add", ".gitignore"]);
+    git(&ext_sub, &["commit", "-m", "ignore node_modules"]);
+    git(&ext_sub, &["push", "origin", "HEAD:refs/heads/main"]);
+    git(&ext_sub, &["fetch", "origin"]);
+    git(&elsewhere, &["commit", "-am", "bump sub"]);
+    git(&elsewhere, &["push"]);
+
+    let nm_dir = ext_sub.join("node_modules");
+    fs::create_dir_all(&nm_dir).unwrap();
+    fs::write(nm_dir.join("blob.bin"), vec![0x61u8; 102_400]).unwrap();
+
+    // Linked worktree of `elsewhere/sub` inside `ws` makes `elsewhere/sub`'s store already
+    // known before submodule expansion.
+    let sub_wt = fx.ws.join("sub-wt");
+    git(
+        &ext_sub,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "sub-wt-br",
+            sub_wt.to_str().unwrap(),
+        ],
+    );
+    git(&sub_wt, &["push", "-u", "origin", "sub-wt-br"]);
+
+    let (code, json) = fx.run_json(&fx.ws, &["--weight"]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(
+        json["summary"]["reclaimable_cache_bytes"].as_u64(),
+        Some(102_400),
+        "cache must not be counted twice: {json}"
+    );
+    let (_, elsewhere_wt) = find_worktree(&json, "elsewhere-weight").expect("elsewhere wt");
+    assert_eq!(
+        elsewhere_wt["reclaimable_cache_bytes"].as_u64(),
+        Some(0),
+        "parent outside worktree must report 0 bytes: {elsewhere_wt}"
+    );
+    let (_, ext_sub_wt) = find_worktree(&json, "elsewhere-weight/sub").expect("elsewhere/sub wt");
+    assert_eq!(
+        ext_sub_wt["reclaimable_cache_bytes"].as_u64(),
+        Some(102_400),
+        "outside submodule must report 102400 bytes: {ext_sub_wt}"
+    );
+}
+
+#[test]
+fn outside_submodules_respect_skipped_and_excluded_folders() {
+    // 4a. Linked worktree `elsewhere` outside `ws` with submodules under `node_modules/`,
+    //     under `vendor/` (configured in `exclude_dirs`), and a nested submodule under
+    //     `sub/node_modules/`. None of them may be reported.
+    {
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("app-skip", &app);
+        let sub = fx.add_submodule(&app, "sub-ok", "sub");
+        let deep_nm = fx.add_submodule(&sub, "deep-nm", "node_modules/deep-nm");
+        git(&sub, &["push"]);
+        git(&app, &["commit", "-am", "add nested nm sub"]);
+        let _ = deep_nm;
+        fx.add_submodule(&app, "hidden-nm", "node_modules/hidden-nm");
+        fx.add_submodule(&app, "hidden-ex", "vendor/hidden-ex");
+        git(&app, &["push"]);
+
+        let elsewhere = fx.root.join("elsewhere-skip");
+        git(
+            &app,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "skip-wt",
+                elsewhere.to_str().unwrap(),
+            ],
+        );
+        git(&elsewhere, &["push", "-u", "origin", "skip-wt"]);
+        git(
+            &elsewhere,
+            &["submodule", "update", "--init", "--recursive"],
+        );
+
+        for rel in [
+            "node_modules/hidden-nm",
+            "vendor/hidden-ex",
+            "sub/node_modules/deep-nm",
+        ] {
+            let p = elsewhere.join(rel);
+            git(&p, &["checkout", "--detach", "HEAD"]);
+            commit_file(&p, "unpushed.txt", "should stay skipped\n");
+            fs::write(p.join("dirty.txt"), "dirty\n").unwrap();
+        }
+
+        let cfg = fx.root.join("straytree.json");
+        fs::write(&cfg, r#"{"exclude_dirs": ["vendor"]}"#).unwrap();
+
+        let (code, json) = fx.run_json(&fx.ws, &["--config", cfg.to_str().unwrap()]);
+        assert_eq!(
+            code, 1,
+            "parent worktrees show dirty gitlink pointers, so check skipped stores directly: {json}"
+        );
+        for skipped in ["hidden-nm", "hidden-ex", "deep-nm"] {
+            assert!(
+                find_worktree(&json, skipped).is_none() && !json.to_string().contains(skipped),
+                "skipped outside submodule `{skipped}` must not be reported: {json}"
+            );
+        }
+        // Commit & push pointers so parent worktrees are clean: exit code must be 0.
+        git(&elsewhere.join("sub"), &["checkout", "-b", "sub-clean-br"]);
+        git(&elsewhere.join("sub"), &["commit", "-am", "bump deep-nm"]);
+        git(
+            &elsewhere.join("sub"),
+            &["push", "-u", "origin", "sub-clean-br"],
+        );
+        git(&elsewhere, &["commit", "-am", "bump skipped pointers"]);
+        git(&elsewhere, &["push"]);
+        // Also remove dirty files from the skipped submodules so parent status is clean.
+        for rel in [
+            "node_modules/hidden-nm",
+            "vendor/hidden-ex",
+            "sub/node_modules/deep-nm",
+        ] {
+            fs::remove_file(elsewhere.join(rel).join("dirty.txt")).unwrap();
+        }
+        let (code, json) = fx.run_json(&fx.ws, &["--config", cfg.to_str().unwrap()]);
+        assert_eq!(
+            code, 0,
+            "only skipped outside submodules had commits: {json}"
+        );
+    }
+
+    // 4b. Scanning `app/src` when `app` has a submodule at `app/node_modules/x`: must stay out.
+    {
+        let fx = Fixture::new();
+        let app = fx.root.join("app-subroot");
+        fx.clone_with_origin("app-subroot", &app);
+        commit_file(&app, "src/main.rs", "fn main() {}\n");
+        let nm_sub = fx.add_submodule(&app, "nm-x", "node_modules/x");
+        git(&nm_sub, &["checkout", "--detach", "HEAD"]);
+        commit_file(&nm_sub, "unpushed.txt", "inside node_modules\n");
+        git(&app, &["commit", "-am", "bump nm-x"]);
+        git(&app, &["push"]);
+
+        let (code, json) = fx.run_json(&app.join("src"), &[]);
+        assert_eq!(code, 0, "app/node_modules/x must stay skipped: {json}");
+        assert!(find_worktree(&json, "node_modules/x").is_none(), "{json}");
+    }
+}
+
+#[test]
+fn unreadable_linked_worktree_retains_submodule_commits_and_reports_unreadable() {
+    for outside in [true, false] {
+        let label = if outside { "outside" } else { "in-root" };
+        let fx = Fixture::new();
+        let app = fx.ws.join("app");
+        fx.clone_with_origin("app-unreadable-wt", &app);
+        fx.add_submodule(&app, "sub-unreadable-wt", "sub");
+
+        let wt = if outside {
+            fx.root.join("elsewhere-locked")
+        } else {
+            fx.ws.join("app-wt")
+        };
+        git(
+            &app,
+            &["worktree", "add", "-b", "wt-br", wt.to_str().unwrap()],
+        );
+        git(&wt, &["push", "-u", "origin", "wt-br"]);
+        git(&wt, &["submodule", "update", "--init"]);
+
+        let wt_sub = wt.join("sub");
+        git(&wt_sub, &["checkout", "--detach", "HEAD"]);
+        commit_file(&wt_sub, "sub-unpushed.txt", "keep this commit\n");
+        git(&wt, &["commit", "-am", "bump sub"]);
+        git(&wt, &["push"]);
+
+        // Case A: `chmod 000` on the linked worktree folder itself.
+        {
+            let _guard = PermissionGuard::set(&wt, 0o000, 0o755);
+            if fs::read_dir(&wt).is_err() {
+                let (code, json) = fx.run_json(&fx.ws, &[]);
+                assert_eq!(code, 2, "{label} chmod 000 wt: {json}");
+                assert_eq!(json["collectors"]["git"], "incomplete", "{label}");
+
+                let wt_sub_store = json["stores"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| {
+                        s["path"].as_str().is_some_and(|p| {
+                            p.contains("/worktrees/") && p.ends_with("/modules/sub")
+                        })
+                    })
+                    .expect("worktree submodule store must be reported");
+                let sub_codes = all_store_codes(wt_sub_store);
+                assert!(
+                    sub_codes
+                        .iter()
+                        .any(|c| c == "detached_tip_outside_cached_refs"),
+                    "{label} chmod 000 wt must report commits in modules/sub: {wt_sub_store}"
+                );
+                assert!(
+                    sub_codes.iter().any(|c| c == "inaccessible_path"),
+                    "{label} chmod 000 wt must mark modules/sub unreadable: {wt_sub_store}"
+                );
+
+                let (scode, short, _) = fx.run_cli(&fx.ws, &[]);
+                assert_eq!(scode, 2, "{label} chmod 000 wt");
+                assert!(
+                    !short.contains("submodule without a checkout"),
+                    "{label} must not call unreadable submodule removed:\n{short}"
+                );
+                assert!(
+                    !short.contains("worktree folder missing"),
+                    "{label} must not call unreadable worktree missing:\n{short}"
+                );
+            }
+        }
+
+        // Case B: `chmod 000` on `<wt>/.git`.
+        {
+            let dot_git = wt.join(".git");
+            let _guard = PermissionGuard::set(&dot_git, 0o000, 0o644);
+            if fs::File::open(&dot_git).is_err() {
+                let (code, json) = fx.run_json(&fx.ws, &[]);
+                assert_eq!(code, 2, "{label} chmod 000 wt/.git: {json}");
+                assert_eq!(json["collectors"]["git"], "incomplete", "{label}");
+
+                let wt_sub_store = json["stores"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| {
+                        s["path"].as_str().is_some_and(|p| {
+                            p.contains("/worktrees/") && p.ends_with("/modules/sub")
+                        })
+                    })
+                    .expect("worktree submodule store must be reported when wt/.git is 000");
+                let sub_codes = all_store_codes(wt_sub_store);
+                assert!(
+                    sub_codes
+                        .iter()
+                        .any(|c| c == "detached_tip_outside_cached_refs"),
+                    "{label} chmod 000 wt/.git must report commits in sub: {wt_sub_store}"
+                );
+
+                let (scode, short, _) = fx.run_cli(&fx.ws, &[]);
+                assert_eq!(scode, 2, "{label} chmod 000 wt/.git");
+                assert!(
+                    !short.contains("worktree folder missing"),
+                    "{label} chmod 000 wt/.git must not call worktree missing:\n{short}"
+                );
+            }
+        }
+    }
+}

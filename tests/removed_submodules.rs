@@ -1766,3 +1766,136 @@ fn half_deleted_submodule_with_only_objects_and_refs_exits_2() {
         "{app_store}"
     );
 }
+
+#[test]
+fn commondir_in_modules_folder_fails_common_dir_check_without_opening_target() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+
+    // Unrelated repository outside the scan folder with a distinctive branch and unpushed work.
+    let secret = fx.root.join("elsewhere/secret");
+    fx.clone_with_origin("secret", &secret);
+    git(&secret, &["checkout", "-b", "secret-unpushed-branch"]);
+    commit_file(&secret, "secret.txt", "do not open\n");
+
+    // Plant a crafted `modules/evil` directory containing `HEAD` and a `commondir` pointing
+    // at `elsewhere/secret/.git`.
+    let evil = app.join(".git/modules/evil");
+    fs::create_dir_all(&evil).unwrap();
+    fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        evil.join("commondir"),
+        format!("{}\n", secret.join(".git").display()),
+    )
+    .unwrap();
+
+    // Wrap `git` to confirm Git is never started for `modules/evil` or `elsewhere/secret`.
+    let log_file = fx.root.join("commondir-git.log");
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let shim = fx.root.join("log-git");
+    common::write_script(
+        &shim,
+        format!(
+            "#!/bin/sh\nprintf '%s | %s\\n' \"$PWD\" \"${{GIT_DIR:-}}\" >> '{}'\nexec '{}' \"$@\"\n",
+            log_file.display(),
+            real_git.trim()
+        ),
+    );
+    common::warm_up(&shim);
+    fs::write(&log_file, "").unwrap();
+
+    let report = audit_roots(
+        std::slice::from_ref(&fx.ws),
+        &AuditOptions {
+            git_bin: Some(shim),
+            jobs: Some(1),
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(report.exit_code, 2, "{report:?}");
+    assert_eq!(report.stores.len(), 1, "{report:?}");
+    let app_store = &report.stores[0];
+    assert!(
+        app_store.findings.iter().any(|f| {
+            f.code == straytree::model::EvidenceCode::GitCommandFailed
+                && f.failure_context == Some(straytree::model::FailureContext::CommonDirCheck)
+        }),
+        "expected common_dir_check failure on app: {app_store:?}"
+    );
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("secret-unpushed-branch"), "{json}");
+    assert!(!json.contains("elsewhere/secret"), "{json}");
+
+    let git_log = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !git_log.contains("modules/evil") && !git_log.contains("elsewhere/secret"),
+        "Git must never be invoked on modules/evil or its commondir target:\n{git_log}"
+    );
+}
+
+#[test]
+fn verbose_commands_work_when_symlinked_module_git_dir_is_named_dot_git() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app", &app);
+    let sub = fx.add_submodule(&app, "sub", "sub");
+
+    // Leave detached unpushed commit, local branch, and stash inside the submodule, then deinit.
+    git(&sub, &["checkout", "-b", "leftover-br"]);
+    commit_file(&sub, "br.txt", "branch commit\n");
+    fs::write(sub.join("br.txt"), "stashed edit\n").unwrap();
+    git(&sub, &["stash", "push", "-m", "leftover stash"]);
+    git(&sub, &["checkout", "--detach", "HEAD"]);
+    commit_file(&sub, "det.txt", "detached commit\n");
+    git(&app, &["submodule", "deinit", "-f", "sub"]);
+
+    // Move `.git/modules/sub` to a directory literally named `.git` and symlink to it.
+    let ext_dot_git = fx.root.join("external/.git");
+    fs::create_dir_all(ext_dot_git.parent().unwrap()).unwrap();
+    fs::rename(app.join(".git/modules/sub"), &ext_dot_git).unwrap();
+    symlink(&ext_dot_git, app.join(".git/modules/sub")).unwrap();
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let sub_store = find_store(&json, "external/.git").expect("symlinked .git module store");
+    assert!(
+        sub_store["worktrees"][0]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("external/.git")),
+        "worktree path must retain /.git: {sub_store}"
+    );
+
+    let (vcode, verbose, stderr) = fx.run_cli(&fx.ws, &["--verbose"]);
+    assert_eq!(vcode, 1, "{stderr}");
+    let git_cmds: Vec<&str> = verbose
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("git -C "))
+        .collect();
+    assert!(
+        git_cmds.iter().any(|c| c.contains("--git-dir=.")),
+        "expected --git-dir=. commands for symlinked .git module:\n{verbose}"
+    );
+    for cmd in &git_cmds {
+        let out = Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir("/")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "suggested verbose command failed: `{cmd}`\nstderr: {}\nverbose:\n{verbose}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

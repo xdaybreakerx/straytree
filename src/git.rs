@@ -162,6 +162,9 @@ pub struct GitRunner {
     pub git_bin: PathBuf,
     /// The user's own `core.excludesFile`, applied to `git status`.
     user_excludes_file: Option<OsString>,
+    /// When set, commands run directly in this Git directory set `GIT_DIR` to it and
+    /// `GIT_WORK_TREE=.` so a missing `core.worktree` in a removed submodule does not fail.
+    worktree_override_dir: Option<PathBuf>,
     inspected: Arc<Mutex<BTreeSet<PathBuf>>>,
     possible_old_git: Arc<AtomicBool>,
     git_version: Arc<OnceLock<Option<GitVersion>>>,
@@ -180,6 +183,7 @@ impl GitRunner {
             timeout,
             git_bin: PathBuf::from("git"),
             user_excludes_file: None,
+            worktree_override_dir: None,
             inspected: Arc::default(),
             possible_old_git: Arc::default(),
             git_version: Arc::default(),
@@ -191,10 +195,19 @@ impl GitRunner {
             timeout,
             git_bin,
             user_excludes_file: None,
+            worktree_override_dir: None,
             inspected: Arc::default(),
             possible_old_git: Arc::default(),
             git_version: Arc::default(),
         }
+    }
+
+    /// Returns a clone sharing this runner's state that sets `GIT_DIR` and `GIT_WORK_TREE=.`
+    /// only when invoked directly in `git_dir`, without weakening any other protection.
+    pub fn with_worktree_override(&self, git_dir: &Path) -> Self {
+        let mut cloned = self.clone();
+        cloned.worktree_override_dir = Some(git_dir.to_path_buf());
+        cloned
     }
 
     /// Marks that a check failed in a way an older Git version could explain.
@@ -307,6 +320,13 @@ impl GitRunner {
     /// out unless `with_user_config` is set.
     fn command(&self, dir: &Path, with_user_config: bool) -> Command {
         let mut cmd = self.base_command(dir, with_user_config);
+        if self
+            .worktree_override_dir
+            .as_deref()
+            .is_some_and(|ov| ov == dir)
+        {
+            cmd.env("GIT_DIR", dir).env("GIT_WORK_TREE", ".");
+        }
         cmd.args(HARDENED_GIT_ARGS);
         cmd
     }
@@ -947,6 +967,9 @@ pub struct PorcelainWorktree {
     /// Never set by the parser: path of the damaged record file matched on disk, for
     /// unredacted reporting.
     pub damaged_record_path: Option<PathBuf>,
+    /// Never set by the parser: this entry is a Git directory (such as a removed submodule)
+    /// without a checkout folder on disk.
+    pub no_checkout: bool,
 }
 
 /// Parses `git worktree list --porcelain -z`.
@@ -1010,6 +1033,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
                 head_damaged: false,
                 branch_damaged: false,
                 damaged_record_path: None,
+                no_checkout: false,
             });
             continue;
         }

@@ -759,7 +759,14 @@ impl RawWalkBudget {
                 }
                 let checkout = resolve_linked_checkout(&path);
                 let mut modules = Vec::new();
-                budget.walk_modules_root(&path.join("modules"), &mut modules);
+                let modules_dir = path.join("modules");
+                // A record that cannot be searched is already reported, once, by
+                // `scan_worktree_records_on_disk`.
+                let record_unreadable = symlink_meta_if_present(&modules_dir)
+                    .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+                if !record_unreadable {
+                    budget.walk_modules_root(&modules_dir, &mut modules);
+                }
                 walk.linked.push(LinkedWalk { checkout, modules });
             }
         }

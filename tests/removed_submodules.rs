@@ -2218,3 +2218,29 @@ fn submodule_git_dir_is_never_silently_dropped_when_checkout_unreadable() {
         }
     }
 }
+
+#[test]
+fn unreadable_worktree_record_is_reported_once() {
+    let fx = Fixture::new();
+    let app = fx.ws.join("app");
+    fx.clone_with_origin("app-record", &app);
+    let wt = fx.ws.join("wt");
+    git(&app, &["worktree", "add", "--detach", wt.to_str().unwrap()]);
+    let record = app.join(".git/worktrees/wt");
+
+    // Without read or search permission, and with read but no search permission.
+    for mode in [0o000, 0o444] {
+        let _guard = PermissionGuard::set(&record, mode, 0o755);
+        if fs::symlink_metadata(record.join("HEAD")).is_ok() {
+            return; // Running as root: permissions do not apply.
+        }
+        let (code, json) = fx.run_json(&fx.ws, &[]);
+        assert_eq!(code, 2, "mode {mode:o}: {json}");
+        let store = find_store(&json, "app/.git").expect("app store");
+        assert_eq!(
+            all_store_codes(store),
+            ["git_command_failed"],
+            "mode {mode:o}: the unreadable record must be reported once: {store}"
+        );
+    }
+}

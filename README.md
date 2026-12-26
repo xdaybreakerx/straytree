@@ -21,7 +21,7 @@ It runs locally and is read-only. It follows registered worktrees, including che
 You need Git 2.36 or newer and Rust 1.88 or newer. Straytree is built from source. It is not on crates.io, and there are no ready-made binaries.
 
 ```sh
-cargo install --git https://github.com/xdaybreakerx/straytree --tag v0.1.1 --locked
+cargo install --git https://github.com/xdaybreakerx/straytree --tag v0.1.2 --locked
 ```
 
 Or, from a local checkout of this repository:
@@ -191,6 +191,6 @@ If a repository uses Git's split index, Git updates the timestamp of the shared 
 
 ## Project status
 
-v0.1.1 is the latest release. The JSON schema is 0.3. Both are still before 1.0, so flags and output may change between versions. [MIT licence](LICENSE).
+The JSON schema for v0.1.2 is 0.3. Both are still before 1.0, so flags and output may change between versions. [MIT licence](LICENSE).
 
 Report bugs and ask questions in GitHub issues. See [security](SECURITY.md) before reporting a security problem, and [contributing](CONTRIBUTING.md) for local checks.

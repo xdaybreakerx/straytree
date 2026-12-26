@@ -226,17 +226,7 @@ fn failed_check_of_a_recorded_commit_is_reported_not_read_as_deleted() {
 fn moved_orphan_worktree_keeps_its_unborn_head() {
     let fx = Fixture::new();
     let old = fx.ws.join("orphan");
-    common::git(
-        &fx.app,
-        &[
-            "worktree",
-            "add",
-            "--orphan",
-            "-b",
-            "orphan",
-            old.to_str().unwrap(),
-        ],
-    );
+    common::add_orphan_worktree(&fx.app, &old, "orphan");
     let new = fx.mv(&old, "workspace/orphan-moved");
 
     let report = fx.scan();

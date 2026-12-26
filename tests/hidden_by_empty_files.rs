@@ -1063,17 +1063,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
     {
         let fx = Fixture::new();
         let orphan_wt = fx.ws.join("wt-orphan");
-        git(
-            &fx.app,
-            &[
-                "worktree",
-                "add",
-                "--orphan",
-                "-b",
-                "docs",
-                orphan_wt.to_str().unwrap(),
-            ],
-        );
+        common::add_orphan_worktree(&fx.app, &orphan_wt, "docs");
         git(&fx.app, &["pack-refs", "--all"]);
 
         let (code, json) = run_json(&fx.ws, &[]);

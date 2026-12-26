@@ -1270,8 +1270,8 @@ mod tests {
         assert_eq!(parse_symbolic_ref(branch.as_bytes()).unwrap(), branch);
         assert_eq!(parse_remotes(remote.as_bytes()).unwrap(), [remote]);
         assert_eq!(parse_fetch_refspecs(spec.as_bytes()).unwrap(), [spec]);
-        let record = format!("{branch}\t{remote}/topic\0\n");
-        let refs = parse_for_each_ref_branches(record.as_bytes()).unwrap();
+        let record = format!("{branch}\t{remote}/topic\t1700000000\0\n");
+        let refs = parse_for_each_ref_branches_with_committer(record.as_bytes()).unwrap();
         assert_eq!(refs[0].full_ref, branch);
         assert_eq!(refs[0].upstream, format!("{remote}/topic"));
 

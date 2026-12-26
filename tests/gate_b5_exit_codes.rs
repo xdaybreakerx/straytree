@@ -494,7 +494,7 @@ fn duplicate_config_keys_are_config_errors() {
         ("default_jobs", r#"{"default_jobs":1,"default_jobs":2}"#),
     ] {
         fs::write(config, json).unwrap();
-        let out = run_cli(&["--config", config, ws]);
+        let out = common::run_cli(&["--config", config, ws]);
         assert_config_error(&out, key, false);
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
@@ -502,7 +502,7 @@ fn duplicate_config_keys_are_config_errors() {
             "{stderr}"
         );
 
-        let out = run_cli(&["--redact", "--json", "--config", config, ws]);
+        let out = common::run_cli(&["--redact", "--json", "--config", config, ws]);
         assert_config_error(&out, key, true);
     }
 }

@@ -291,8 +291,8 @@ fn unicode_whitespace_preserves_branches_and_linked_worktrees() {
     let repo = fx.pushed_repo("app");
     let linked = "a\u{3000}b";
     let spare = "c\u{a0}d";
-    git(&repo, &["branch", spare]);
-    git(&repo, &["worktree", "add", "-b", linked, "../../linked"]);
+    common::git(&repo, &["branch", spare]);
+    common::git(&repo, &["worktree", "add", "-b", linked, "../../linked"]);
 
     let report = fx.report();
     assert_eq!(report.exit_code, 1);

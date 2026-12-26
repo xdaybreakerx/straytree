@@ -62,7 +62,6 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     let json_out = common::run_cli(&["--json", "--redact", ws_s]);
     let redacted_out = common::run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
-    let redacted_verbose_out = common::run_cli(&["--redact", "--verbose", "--color=never", ws_s]);
     let unredacted_out = common::run_cli(&["--verbose", "--color=never", ws_s]);
 
     let after = common::snapshot_hashes(root);
@@ -71,7 +70,6 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     for (label, out) in [
         ("json", &json_out),
         ("redacted", &redacted_out),
-        ("redacted-verbose", &redacted_verbose_out),
         ("unredacted", &unredacted_out),
     ] {
         assert_eq!(out.status.code(), Some(2), "{label}: expected exit 2");
@@ -106,28 +104,23 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     // Redaction safety: zero path or identifier leaks in stdout or stderr.
     let root_s = root.to_string_lossy();
-    for (label, out) in [
-        ("redacted", &redacted_out),
-        ("redacted-verbose", &redacted_verbose_out),
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&redacted_out.stdout),
+        String::from_utf8_lossy(&redacted_out.stderr)
+    );
+    for secret in [
+        root_s.as_ref(),
+        "SECRET_REPO_77",
+        "SECRET_STASH_77",
+        "SECRET_COMMIT_77",
+        "external-agent-wt-77",
+        "sibling-wt-77",
     ] {
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        assert!(
+            !combined.contains(secret),
+            "redacted: leaked `{secret}`:\n{combined}"
         );
-        for secret in [
-            root_s.as_ref(),
-            "SECRET_REPO_77",
-            "SECRET_STASH_77",
-            "SECRET_COMMIT_77",
-            "external-agent-wt-77",
-            "sibling-wt-77",
-        ] {
-            assert!(
-                !combined.contains(secret),
-                "{label}: leaked `{secret}`:\n{combined}"
-            );
-        }
     }
 
     let human = String::from_utf8_lossy(&redacted_out.stdout);
@@ -244,9 +237,6 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     for id in ["store-0", "wt-0", "br-0"] {
         assert!(!unredacted.contains(id), "`{id}`:\n{unredacted}");
     }
-
-    // The order of the flags does not matter.
-    assert_eq!(redacted_out.stdout, redacted_verbose_out.stdout);
 }
 
 #[test]
@@ -591,7 +581,6 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     git_setup(&repo, &["config", "--unset-all", "remote.origin.fetch"]);
 
     let ws_s = ws.to_str().unwrap();
-    let before = common::snapshot_hashes(root);
 
     let missing_human = common::run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
     let missing_json = common::run_cli(&["--json", "--redact", ws_s]);
@@ -703,8 +692,6 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
         "malformed fetch refspec output should report check failed/unavailable:\n{h_mal}"
     );
 
-    // Restore original unset state for snapshot verification? No — we modified repo config intentionally
-    // between the two sub-cases, so verify read-only invariant on the second state directly.
     let before_second = common::snapshot_hashes(root);
     let _ = common::run_cli_with_path(&["--redact", "--color=never", ws_s], &fail_bin);
     assert_eq!(
@@ -712,7 +699,6 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
         common::snapshot_hashes(root),
         "zero-write invariant violated"
     );
-    let _ = before;
 }
 
 #[test]

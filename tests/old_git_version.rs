@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use straytree::audit::{AuditOptions, audit_roots};
@@ -62,16 +61,11 @@ impl Fixture {
         let real_git = common::find_real_bin("git");
         let wrapper = self.root.join(format!("git-wrapper-{name}"));
         let log_file = self.root.join(format!("version-calls-{name}.log"));
-        let version_clause = match version_action {
-            Some(action) => format!(
-                "case \" $* \" in\n  *\" --version \"*) printf '%s\\n' \"$PWD\" >> \"{}\"; {action} ;;\nesac\n",
-                log_file.display()
-            ),
-            None => format!(
-                "case \" $* \" in\n  *\" --version \"*) printf '%s\\n' \"$PWD\" >> \"{}\" ;;\nesac\n",
-                log_file.display()
-            ),
-        };
+        let version_clause = format!(
+            "case \" $* \" in\n  *\" --version \"*) printf '%s\\n' \"$PWD\" >> \"{}\"; {} ;;\nesac\n",
+            log_file.display(),
+            version_action.unwrap_or("")
+        );
         let fault_clause = match fault_pattern {
             Some(pat) => format!("case \"$PWD $*\" in\n  *\"{pat}\"*) {fault_action} ;;\nesac\n"),
             None => String::new(),
@@ -438,7 +432,6 @@ fn clean_scan_and_unrelated_failures_make_no_version_call() {
         std::slice::from_ref(&fx.ws),
         AuditOptions {
             git_bin: Some(timeout_git),
-            timeout: Some(Duration::from_millis(120)),
             now_unix: Some(1_800_000_000),
             ..AuditOptions::default()
         },

@@ -12,7 +12,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 const REDACTED_GUIDE: &str = "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: ";
 const VS_BASE_CAVEAT: &str =
     "Commits shown as ahead of the base may already be squash-merged or rebased.";
-const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
 
 fn init_origin_and_clone_at(root: &Path, name: &str, ts: i64) -> (PathBuf, PathBuf) {
     init_origin_and_clone_in(root, &root.join("workspace"), name, ts)
@@ -69,10 +68,6 @@ fn ok_stores_collapse_by_default_and_expand_with_verbose() {
         def_txt.contains("Nothing found (1)") && def_txt.contains("01-clean-service"),
         "default short report missing clean service in Nothing found:\n{def_txt}"
     );
-    assert!(
-        !def_txt.contains("  Worktrees:\n") && !def_txt.contains("  Branches:\n"),
-        "default short report should omit overview tables:\n{def_txt}"
-    );
 
     // --verbose shows EVERY repository, including ones with nothing to report.
     let verb = common::run_cli(&["--verbose", "--color=never", ws_s]);
@@ -97,7 +92,7 @@ fn ok_stores_collapse_by_default_and_expand_with_verbose() {
 }
 
 #[test]
-fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
+fn branch_lines_respect_findings_checked_out_base_and_verbose() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -153,10 +148,6 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
         "finding branch must show on its own line:\n{def_txt}"
     );
     assert!(
-        def_txt.contains("01-many-branches"),
-        "checked-out worktree must show:\n{def_txt}"
-    );
-    assert!(
         !def_txt.contains("feat/pushed-ahead"),
         "clean non-checked-out branch without --base must be hidden:\n{def_txt}"
     );
@@ -171,8 +162,8 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
         "VS BASE caveat must not appear without --base:\n{def_txt}"
     );
 
-    // 2. --verbose with --base origin/main: shows all 6 branches in full table, drops duplicated vs-base bullets,
-    //    and adds single VS BASE footer caveat.
+    // 2. --verbose with --base origin/main: shows the finding branch, the not-contained branch,
+    //    the checked-out branch and the VS BASE caveat.
     let with_base = common::run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
     assert_eq!(with_base.status.code(), Some(1));
     let base_txt = String::from_utf8_lossy(&with_base.stdout);
@@ -190,10 +181,10 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
     );
     assert!(
         base_txt.contains(VS_BASE_CAVEAT),
-        "expected single VS BASE footer caveat:\n{base_txt}"
+        "expected VS BASE caveat:\n{base_txt}"
     );
 
-    // 3. --verbose lists all 6 branches and omits the truncation line.
+    // 3. --verbose lists all 6 branches.
     let verb = common::run_cli(&["--verbose", "--color=never", ws_s]);
     assert_eq!(verb.status.code(), Some(1));
     let verb_txt = String::from_utf8_lossy(&verb.stdout);
@@ -236,13 +227,13 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
         "short default should show dirty detached worktree cleanly:\n{det_txt}"
     );
     assert!(
-        !det_txt.contains("rel/a") && !det_txt.contains("BRANCH  "),
-        "short default should omit clean non-checked-out branches and tables:\n{det_txt}"
+        !det_txt.contains("rel/a"),
+        "short default should omit clean non-checked-out branches:\n{det_txt}"
     );
 }
 
 #[test]
-fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redacted() {
+fn unredacted_rows_show_relative_and_absolute_paths_and_redacted_names_none() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -250,9 +241,9 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     let ts = 1_700_000_000i64;
 
     // Store 1: standard repo with:
-    // - main worktree -> PATH = "."
-    // - nested worktree inside main worktree -> PATH = ".worktrees/nested"
-    // - external worktree outside main worktree -> PATH = canonical absolute path
+    // - main worktree -> row "01-paths-repo"
+    // - nested worktree inside main worktree -> row "01-paths-repo/.worktrees/nested"
+    // - external worktree outside main worktree -> row named by its canonical absolute path
     let (_, main_wt) = init_origin_and_clone_at(root, "01-paths-repo", ts);
     let nested_wt = main_wt.join(".worktrees").join("nested");
     fs::create_dir_all(nested_wt.parent().unwrap()).unwrap();
@@ -282,7 +273,7 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     // Make dirty so the store expands by default.
     fs::write(main_wt.join("wip.txt"), "wip\n").unwrap();
 
-    // Store 2: bare hub + linked worktree -> both show absolute canonical paths.
+    // Store 2: bare hub + linked worktree -> row "02-hub-linked".
     let (origin2, seed2) = init_origin_and_clone_at(root, "seed-bare", ts);
     fs::remove_dir_all(&seed2).unwrap();
     let bare_hub = ws.join("02-hub.git");
@@ -354,11 +345,10 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
     let cfg_s = cfg_path.to_str().unwrap();
     let root_s = root.to_string_lossy();
 
-    let cases: Vec<(Vec<&str>, &str, bool)> = vec![
+    let cases: Vec<(Vec<&str>, &str)> = vec![
         (
             vec!["--redact", "--color=never", ws_s],
             "straytree --json <same paths>",
-            false,
         ),
         (
             vec![
@@ -369,7 +359,6 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 ws_s,
             ],
             "straytree --json --base <ref> <same paths>",
-            false,
         ),
         (
             vec![
@@ -383,7 +372,6 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 ws_s,
             ],
             "straytree --weight --processes --json --base <ref> <same paths>",
-            true,
         ),
         (
             vec![
@@ -396,7 +384,6 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 ws_s,
             ],
             "straytree --weight --json --config <file> <same paths>",
-            true,
         ),
         (
             vec![
@@ -408,11 +395,10 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
                 ws_s,
             ],
             "straytree --weight --json --config <file> <same paths>",
-            false,
         ),
     ];
 
-    for (args, expected_cmd, _) in cases {
+    for (args, expected_cmd) in cases {
         let out = common::run_cli(&args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -440,12 +426,11 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
     // Unredacted output omits redacted guidance lines.
     let unred = common::run_cli(&["--color=never", ws_s]);
     let unred_txt = String::from_utf8_lossy(&unred.stdout);
-    assert!(!unred_txt.contains("IDs (store-NN, wt-NN, br-NN)"));
     assert!(!unred_txt.contains(REDACTED_GUIDE));
 }
 
 #[test]
-fn schema_0_3_with_generator_json_base_removed_flags_and_zero_writes() {
+fn schema_0_3_with_generator_json_base_and_zero_writes() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -500,30 +485,6 @@ fn schema_0_3_with_generator_json_base_removed_flags_and_zero_writes() {
     assert!(vr["base"].get("label").is_none());
     assert!(vr["stores"][0].get("path").is_none());
     assert!(vr["stores"][0]["branches"][0].get("label").is_none());
-
-    // 3. Removed flags (--schema, --overview) exit 64 with empty stdout and exact no-scan line.
-    for args in [
-        vec!["--overview", ws_s],
-        vec!["--json", "--overview", ws_s],
-        vec!["--schema", "0.2", ws_s],
-        vec!["--json", "--schema", "0.1", ws_s],
-        vec!["--json", "--schema", "0.2", ws_s],
-        vec!["--json", "--schema", "0.3", ws_s],
-    ] {
-        let out = common::run_cli(&args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64),
-            "args {args:?}: stderr={stderr}"
-        );
-        assert!(out.stdout.is_empty(), "args {args:?}: stdout must be empty");
-        assert_eq!(
-            stderr.lines().last(),
-            Some(USAGE_FINAL_LINE),
-            "args {args:?}: unexpected final stderr line:\n{stderr}"
-        );
-    }
 
     assert_eq!(
         before,

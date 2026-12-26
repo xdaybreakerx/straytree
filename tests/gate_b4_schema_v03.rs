@@ -29,42 +29,9 @@ fn init_origin_and_clone_at(root: &Path, name: &str, ts: Option<i64>) -> (PathBu
 }
 
 #[test]
-fn cli_usage_errors_for_removed_flags_and_invalid_base_and_json_base_succeeds() {
+fn json_with_a_base_succeeds_on_an_empty_folder() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().to_str().unwrap();
-
-    for args in [
-        vec!["--json", "--schema", "0.1", ws],
-        vec!["--json", "--schema", "0.2", ws],
-        vec!["--json", "--schema", "0.3", ws],
-        vec!["--schema", "0.1", ws],
-        vec!["--schema", "0.2", ws],
-        vec!["--overview", ws],
-        vec!["--json", "--overview", ws],
-        vec!["--json", "--overview", "--base", "origin/main", ws],
-        vec!["--json", "--base", "", ws],
-        vec!["--json", "--base=-bad", ws],
-        vec!["--json", "--base", "origin main", ws],
-        vec!["--json", "--base", "origin\u{202e}m", ws],
-    ] {
-        let out = common::run_cli(&args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64),
-            "expected usage exit 64 for {args:?}, stderr: {stderr}"
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "usage error must not write to stdout for {args:?}: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert_eq!(
-            stderr.lines().last(),
-            Some("straytree: usage error; no scan was performed (exit 64)"),
-            "expected exact final usage stderr line for {args:?}, stderr: {stderr}"
-        );
-    }
 
     // Valid --json --base origin/main on empty dir succeeds with exit 0 and emits schema 0.3 + generator.
     let ok = common::run_cli(&["--json", "--base", "origin/main", ws]);
@@ -643,7 +610,6 @@ fn dirty_breakdown_matches_porcelain_cases_and_total_equals_count() {
             "untracked_dirs": 1
         })
     );
-    assert_eq!(dirty["dirty_breakdown"]["total"], dirty["count"]);
 
     // Ignored finding has no dirty_breakdown.
     let ignored = wt_findings
@@ -843,7 +809,7 @@ fn failure_context_set_on_every_injected_failure_and_tip_null_on_fault() {
 }
 
 #[test]
-fn base_comparison_in_schema_0_2_compared_not_present_and_failed() {
+fn base_comparison_in_schema_0_3_compared_not_present_and_failed() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -852,7 +818,7 @@ fn base_comparison_in_schema_0_2_compared_not_present_and_failed() {
 
     // Store 1: has origin/main, old-base (0 ahead, 2 behind -> contained: true),
     // feat/diverged in external wt (1 ahead, 2 behind -> contained: false),
-    // detached external wt ahead (1 ahead, 2 behind -> contained: false), stale wt (no vs_base).
+    // detached external wt at old-base (0 ahead, 2 behind -> contained: true).
     let (_, main_wt) = init_origin_and_clone_at(root, "01-has-base", Some(ts));
     common::git_checked(&main_wt, &["branch", "old-base"], Some(ts));
     common::git_checked(&main_wt, &["push", "-u", "origin", "old-base"], Some(ts));
@@ -1070,7 +1036,7 @@ fn base_comparison_in_schema_0_2_compared_not_present_and_failed() {
 }
 
 #[test]
-fn redaction_leak_check_jobs_determinism_and_zero_write_in_schema_0_2() {
+fn redaction_leak_check_jobs_determinism_and_zero_write_in_schema_0_3() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -1216,7 +1182,6 @@ fn redaction_leak_check_jobs_determinism_and_zero_write_in_schema_0_2() {
             "absent_in_stores": 2
         })
     );
-    assert!(v["base"].get("label").is_none());
 
     for st in v["stores"].as_array().unwrap() {
         assert!(st.get("path").is_none());

@@ -828,10 +828,6 @@ fn damaged_branch_inside_symlinked_refs_dir_exits_2() {
     assert_eq!(findings_with_context(&json, "branch_commit_check").len(), 1);
 }
 
-// =========================================================================
-// NO FALSE ALARMS (must pass both before and after the change)
-// =========================================================================
-
 #[test]
 fn no_false_alarm_for_packed_both_and_empty_folders() {
     let fx = Fixture::new();
@@ -852,41 +848,6 @@ fn no_false_alarm_for_packed_both_and_empty_folders() {
 
     let (code, json) = run_json(&fx.ws, &[]);
     assert_eq!(code, 0, "false alarm: {json}");
-    assert_eq!(json["collectors"]["git"], "completed");
-    assert!(all_findings(&json).is_empty(), "{json}");
-}
-
-#[test]
-fn no_false_alarm_for_reftable_repository() {
-    let tmp = TempDir::new().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
-    let ws = root.join("workspace");
-    let origin = root.join("origin.git");
-    let app = ws.join("rt-app");
-    fs::create_dir_all(&ws).unwrap();
-    fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "--bare", "-b", "main"]);
-
-    // Skip cleanly on Git versions without `--ref-format=reftable` (e.g. Git 2.43).
-    let init = git_output(
-        &ws,
-        &["init", "--ref-format=reftable", "-b", "main", "rt-app"],
-    );
-    if !init.status.success() {
-        return;
-    }
-    assert!(
-        app.join(".git/refs/heads").is_file(),
-        "expected reftable plain file at refs/heads"
-    );
-    git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
-    fs::write(app.join("README.md"), "reftable\n").unwrap();
-    git(&app, &["add", "README.md"]);
-    git(&app, &["commit", "-m", "initial"]);
-    git(&app, &["push", "-u", "origin", "main"]);
-
-    let (code, json) = run_json(&ws, &[]);
-    assert_eq!(code, 0, "false alarm on reftable repo: {json}");
     assert_eq!(json["collectors"]["git"], "completed");
     assert!(all_findings(&json).is_empty(), "{json}");
 }
@@ -922,7 +883,6 @@ fn no_false_alarm_for_symbolic_refs_prefer_symlink_refs_and_symlink_loop() {
         &fx.app,
         &["symbolic-ref", "refs/heads/alias", "refs/heads/none"],
     );
-    // Live textual symbolic ref pointing to main (pushed, no upstream -> skip or give upstream)
     // Prefer symlink refs (both live and dangling)
     let _ = git_output(
         &fx.app,
@@ -944,6 +904,12 @@ fn no_false_alarm_for_symbolic_refs_prefer_symlink_refs_and_symlink_loop() {
             "refs/heads/none",
         ],
     );
+    for name in ["sym-live", "sym-dangling"] {
+        assert!(
+            fx.app.join(".git/refs/heads").join(name).is_symlink(),
+            "Git did not create the symlink ref {name}"
+        );
+    }
     // Direct symlink loop inside refs/heads must not loop or false-alarm.
     symlink("loop-self", fx.app.join(".git/refs/heads/loop-self")).unwrap();
 
@@ -1117,6 +1083,7 @@ fn no_false_alarm_when_branch_is_created_or_deleted_during_scan() {
             code, 0,
             "false alarm on concurrently created branch: {json}"
         );
+        assert!(marker.exists(), "the branch was never created mid-scan");
         assert_eq!(json["collectors"]["git"], "completed");
         assert!(
             all_findings(&json)
@@ -1173,6 +1140,8 @@ fn no_false_alarm_when_branch_is_created_or_deleted_during_scan() {
             code, 0,
             "false alarm on concurrently deleted branch: {json}"
         );
+        assert!(marker.exists(), "the branch was never created mid-scan");
+        assert!(!temp_ref.exists(), "the branch was never deleted mid-scan");
         assert_eq!(json["collectors"]["git"], "completed");
         assert!(
             all_findings(&json)

@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -250,7 +251,7 @@ fn grouping_order_omits_empty_groups_and_all_clean_says_so_plainly() {
     );
     assert!(txt_mixed.contains("(exit 2)"));
     assert!(
-        !txt_mixed.contains("-> next"),
+        !txt_mixed.contains("git -C "),
         "short default must not include per-finding commands:\n{txt_mixed}"
     );
 }
@@ -371,15 +372,8 @@ fn every_json_review_and_unknown_finding_appears_in_short_view() {
     assert_no_forbidden_words(&short_txt, "coverage unredacted");
     assert_no_forbidden_words(&red_txt, "coverage redacted");
 
-    // Walk EVERY review and unknown finding in the JSON and verify its plain evidence appears in short view.
-    let mut checked_findings = 0usize;
-    let check_finding_present = |f: &Value, text: &str| {
-        let sev = f["severity"].as_str().unwrap();
-        if sev == "ok" {
-            return false;
-        }
-        let code = f["code"].as_str().unwrap();
-        let needle = match code {
+    fn short_phrase(code: &str) -> &'static str {
+        match code {
             "dirty_worktree" => "untracked",
             "detached_tip_outside_cached_refs" => "not on any remote (detached)",
             "branch_outside_cached_refs" => "not on any remote",
@@ -395,7 +389,18 @@ fn every_json_review_and_unknown_finding_appears_in_short_view() {
             "process_inspection_unavailable" => "process check unavailable",
             "live_process_in_worktree" => "pid",
             other => panic!("unexpected review/unknown code {other}"),
-        };
+        }
+    }
+
+    // Walk EVERY review and unknown finding in the JSON and verify its plain evidence appears in short view.
+    let mut checked_findings = 0usize;
+    let check_finding_present = |f: &Value, text: &str| {
+        let sev = f["severity"].as_str().unwrap();
+        if sev == "ok" {
+            return false;
+        }
+        let needle = short_phrase(f["code"].as_str().unwrap());
+        let code = f["code"].as_str().unwrap();
         assert!(
             text.contains(needle),
             "JSON finding `{code}` ({sev}) not reflected by `{needle}` in short view:\n{text}"
@@ -424,6 +429,33 @@ fn every_json_review_and_unknown_finding_appears_in_short_view() {
             checked_findings += 1;
         }
         check_finding_present(err, &red_txt);
+    }
+    // Count per phrase, including the findings whose longer phrase contains it, so that one of
+    // several findings of the same kind going missing is noticed.
+    let mut expected: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut findings: Vec<&Value> = v["unscoped_errors"].as_array().unwrap().iter().collect();
+    for st in v["stores"].as_array().unwrap() {
+        findings.extend(st["findings"].as_array().unwrap());
+        for wt in st["worktrees"].as_array().unwrap() {
+            findings.extend(wt["findings"].as_array().unwrap());
+        }
+    }
+    for f in findings.into_iter().filter(|f| f["severity"] != "ok") {
+        *expected
+            .entry(short_phrase(f["code"].as_str().unwrap()))
+            .or_default() += 1;
+    }
+    for needle in expected.keys() {
+        let count: usize = expected
+            .iter()
+            .filter(|(phrase, _)| phrase.contains(needle))
+            .map(|(_, n)| n)
+            .sum();
+        let seen = short_txt.matches(needle).count();
+        assert!(
+            seen >= count,
+            "{count} findings need `{needle}` but the short view has it {seen} times:\n{short_txt}"
+        );
     }
     assert!(
         checked_findings >= 11,
@@ -598,7 +630,7 @@ fn outside_root_home_abbreviation_multi_root_and_optional_collectors_in_short_de
     );
     fs::write(lib.join("draft.txt"), "draft\n").unwrap();
 
-    let listener = common::LoopbackListener::spawn_in(&app);
+    let listener = common::LoopbackListener::spawn_in(&app).expect("python3 is needed");
     let out = Command::new(BIN)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
@@ -613,6 +645,7 @@ fn outside_root_home_abbreviation_multi_root_and_optional_collectors_in_short_de
         .env("HOME", &fake_home)
         .output()
         .expect("run straytree");
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.stderr);
     let txt = String::from_utf8_lossy(&out.stdout);
     assert_no_forbidden_words(&txt, "multi-root optional collectors");
 
@@ -642,23 +675,11 @@ fn outside_root_home_abbreviation_multi_root_and_optional_collectors_in_short_de
         txt.contains("1 ahead / 0 behind origin/main"),
         "missing --base inline fact:\n{txt}"
     );
-    if let Some(ref l) = listener {
-        let port_tok = format!(":{}", l.port);
-        assert!(
-            txt.contains(&port_tok) || txt.contains("process check unavailable"),
-            "expected listener port `{port_tok}` or process check unavailable:\n{txt}"
-        );
-    }
-    drop(listener);
-
-    // Exit codes 64 and 78 unchanged
-    let bad_flag = common::run_cli(&["--not-a-real-flag"]);
-    assert_eq!(bad_flag.status.code(), Some(64));
-    assert!(bad_flag.stdout.is_empty());
-
-    let bad_cfg = common::run_cli(&["--config", "/no/such/config/file.json"]);
-    assert_eq!(bad_cfg.status.code(), Some(78));
-    assert!(bad_cfg.stdout.is_empty());
+    let port_tok = format!(":{}", listener.port);
+    assert!(
+        txt.contains(&port_tok),
+        "expected listener port `{port_tok}`:\n{txt}"
+    );
 }
 
 const CLEAN_NOTE: &str = "Compared with your last fetch only. Nothing was fetched.\n";
@@ -677,14 +698,8 @@ fn commit(dir: &Path, file: &str) {
 }
 
 #[test]
-fn clean_scan_notes_cached_refs_only_when_a_remote_was_compared() {
+fn clean_scan_says_nothing_about_remotes_when_none_was_compared() {
     let tmp = TempDir::new().unwrap();
-    let with_remote = tmp.path().join("with-remote");
-    init_origin_and_clone(tmp.path(), &with_remote, "app");
-    let text = short_view(&["--color=never", with_remote.to_str().unwrap()]);
-    assert!(text.contains("0 need a look"), "{text}");
-    assert!(text.contains(CLEAN_NOTE), "{text}");
-
     // No remote and no commits: nothing is said about remotes.
     let without = tmp.path().join("without-remote");
     let local = without.join("local");

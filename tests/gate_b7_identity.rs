@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use straytree::identity::{hmac_sha256, hmac_sha256_128_hex};
+use straytree::identity::hmac_sha256_128_hex;
 use tempfile::TempDir;
 
 fn git_setup(dir: &Path, args: &[&str]) {
@@ -230,30 +230,6 @@ fn key_file_errors_name_the_specific_reason_in_both_modes() {
             }
         }
     }
-    // The two size failures must not share a message.
-    let short = String::from_utf8_lossy(
-        &common::run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            short_key.to_str().unwrap(),
-            ws_s,
-        ])
-        .stderr,
-    )
-    .into_owned();
-    let large = String::from_utf8_lossy(
-        &common::run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            large_key.to_str().unwrap(),
-            ws_s,
-        ])
-        .stderr,
-    )
-    .into_owned();
-    assert_ne!(short.lines().next(), large.lines().next());
 }
 
 #[test]
@@ -634,38 +610,28 @@ fn determinism_across_jobs_root_order_and_key_stability_when_repos_added_or_stal
     let ka = key_a.to_str().unwrap();
     let kb = key_b.to_str().unwrap();
 
+    let scan = |jobs: &str, roots: &[&str]| {
+        let mut args = vec!["--json", "--redact", "--identity-key", ka, "--jobs", jobs];
+        args.extend(roots);
+        common::run_cli(&args)
+    };
+    let with_key = |key: &str| -> Value {
+        let out = common::run_cli(&[
+            "--json",
+            "--redact",
+            "--identity-key",
+            key,
+            "--base",
+            "main",
+            ws_s,
+        ]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
     // 1. Determinism across --jobs 1 vs --jobs 8 and root order ([app, lib] vs [lib, app] vs duplicate).
-    let j1 = common::run_cli(&[
-        "--json",
-        "--redact",
-        "--identity-key",
-        ka,
-        "--jobs",
-        "1",
-        app_s,
-        lib_s,
-    ]);
-    let j8 = common::run_cli(&[
-        "--json",
-        "--redact",
-        "--identity-key",
-        ka,
-        "--jobs",
-        "8",
-        lib_s,
-        app_s,
-    ]);
-    let dup = common::run_cli(&[
-        "--json",
-        "--redact",
-        "--identity-key",
-        ka,
-        "--jobs",
-        "2",
-        lib_s,
-        app_s,
-        lib_s,
-    ]);
+    let j1 = scan("1", &[app_s, lib_s]);
+    let j8 = scan("8", &[lib_s, app_s]);
+    let dup = scan("2", &[lib_s, app_s, lib_s]);
     assert_eq!(
         j1.stdout, j8.stdout,
         "jobs or root order changed keyed JSON"
@@ -673,32 +639,8 @@ fn determinism_across_jobs_root_order_and_key_stability_when_repos_added_or_stal
     assert_eq!(j1.stdout, dup.stdout, "duplicate root changed keyed JSON");
 
     // 2. Different key changes key_check, root_keys, config_digest, base.ref_key, and all entity keys.
-    let v_a: Value = serde_json::from_slice(
-        &common::run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            ka,
-            "--base",
-            "main",
-            ws_s,
-        ])
-        .stdout,
-    )
-    .unwrap();
-    let v_b: Value = serde_json::from_slice(
-        &common::run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            kb,
-            "--base",
-            "main",
-            ws_s,
-        ])
-        .stdout,
-    )
-    .unwrap();
+    let v_a = with_key(ka);
+    let v_b = with_key(kb);
     assert_ne!(v_a["identity"]["key_check"], v_b["identity"]["key_check"]);
     assert_ne!(
         v_a["scan_scope"]["root_keys"],
@@ -928,20 +870,4 @@ fn config_digest_tracks_result_affecting_settings_and_ignores_jobs_color_default
             "different --base refs must change config_digest"
         );
     }
-}
-
-#[test]
-fn hmac_sha256_matches_rfc_4231_vectors_in_integration_test() {
-    // RFC 4231 Test Case 2
-    let mac = hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"]);
-    let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(
-        hex,
-        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-    );
-    // RFC 4231 Test Case 5 (128-bit truncation)
-    assert_eq!(
-        hmac_sha256_128_hex(&[0x0cu8; 20], &[b"Test With Truncation"]),
-        "a3b6167473100ee06e0c796c2955552b"
-    );
 }

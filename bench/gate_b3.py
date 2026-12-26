@@ -41,11 +41,12 @@ def main():
     model = (ROOT / "src" / "model.rs").read_text()
     contract = (SKILL / "references" / "json-contract.md").read_text()
     codes = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", contract))
+    enum_body = re.search(r"pub enum EvidenceCode \{(.*?)\n\}", model, re.S).group(1)
     variants = {re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower()
-                for name in re.findall(r"^\s+([A-Z][A-Za-z]+),", model, re.M)}
-    evidence = {c for c in codes if c in variants}
-    require(len(evidence) >= 15, f"contract lists only {len(evidence)} evidence codes")
-    print(f"Gate B.3 skill frontmatter, paths, sample handoff, flags and {len(evidence)} codes passed.")
+                for name in re.findall(r"^\s+([A-Z][A-Za-z]+),", enum_body, re.M)}
+    missing = variants - codes
+    require(not missing, f"contract does not list evidence codes: {sorted(missing)}")
+    print(f"Gate B.3 skill frontmatter, paths, sample handoff, flags and {len(variants)} codes passed.")
 
 
 if __name__ == "__main__":

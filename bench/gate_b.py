@@ -4,8 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from fixtures import RUST_BIN
-from fixtures import git_setup, init_origin_and_clone, snapshot_tree
+from fixtures import RUST_BIN, git_setup, init_origin_and_clone, snapshot_tree
 from gate_a import require
 
 STATES = ("ok", "review", "unknown")

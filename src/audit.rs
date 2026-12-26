@@ -3571,14 +3571,8 @@ fn audit_store(
                             WorktreeInspection::SkippedUnreadableCheckout
                         }
                         CheckoutOverride::Unconfirmed => {
-                            wtr.findings.push(
-                                Finding::simple(
-                                    EvidenceCode::GitCommandFailed,
-                                    Severity::Unknown,
-                                    Certainty::Unavailable,
-                                )
-                                .with_failure(FailureContext::StatusCheck),
-                            );
+                            wtr.findings
+                                .push(Finding::git_failed(FailureContext::StatusCheck));
                             WorktreeInspection::Unconfirmed
                         }
                     };
@@ -3606,14 +3600,8 @@ fn audit_store(
                             Ok(None) => {}
                             Err(_) => {
                                 wtr.tip_committed = TipTimestamp::Unknown;
-                                wtr.findings.push(
-                                    Finding::simple(
-                                        EvidenceCode::GitCommandFailed,
-                                        Severity::Unknown,
-                                        Certainty::Unavailable,
-                                    )
-                                    .with_failure(FailureContext::TipTimestampCheck),
-                                );
+                                wtr.findings
+                                    .push(Finding::git_failed(FailureContext::TipTimestampCheck));
                             }
                         }
                         if wt.detached {
@@ -3637,14 +3625,9 @@ fn audit_store(
                                             Ok(ab) => wtr.vs_base = BaseComparison::Compared(ab),
                                             Err(_) => {
                                                 wtr.vs_base = BaseComparison::Failed;
-                                                wtr.findings.push(
-                                                    Finding::simple(
-                                                        EvidenceCode::GitCommandFailed,
-                                                        Severity::Unknown,
-                                                        Certainty::Unavailable,
-                                                    )
-                                                    .with_failure(FailureContext::BaseComparison),
-                                                );
+                                                wtr.findings.push(Finding::git_failed(
+                                                    FailureContext::BaseComparison,
+                                                ));
                                             }
                                         }
                                     } else {

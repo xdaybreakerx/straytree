@@ -68,7 +68,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | `store_id` | string | yes | Positional opaque ID (`store-01`, `store-02`, ...); can shift when discovery changes |
 | `path` | string | unredacted only | Canonical Git common dir (e.g., `.../.git` or `.../repo.git`); **omitted when `redacted: true`** |
 | `status` | string | yes | `"ok"`, `"review"`, or `"unknown"` (`unknown` outranks `review`) |
-| `last_fetch_age_days` | int \| null | yes | Whole days since `<common_dir>/FETCH_HEAD` mtime, or `null` if `FETCH_HEAD` does not exist |
+| `last_fetch_age_days` | int \| null | yes | Whole days since the newest modification time of a non-empty regular `FETCH_HEAD` in `<common_dir>` or `<common_dir>/worktrees/*`, or `null` if the age is unknown. This local timestamp cannot confirm a successful fetch or that cached refs are current. |
 | `stashes` | int \| null | yes | Count of `refs/stash` entries (counted once per store); `null` if stash inspection failed (`git_command_failed`) |
 | `worktrees` | array | yes | `WorktreeReport[]`, deterministically sorted |
 | `findings` | array | yes | Store-scoped `Finding[]` (stashes, branches, remotes, fetch refspecs, store-level failures) |

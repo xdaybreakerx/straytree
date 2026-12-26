@@ -55,7 +55,8 @@ impl UserConfig {
                 reason: "top-level JSON value must be an object",
             });
         }
-        serde_json::from_value(value).map_err(|source| ConfigError::Parse {
+        // Value collapses duplicate keys. Deserialize the original text so Serde rejects them.
+        serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
             path: p.display().to_string(),
             source,
         })

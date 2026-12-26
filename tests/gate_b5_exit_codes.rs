@@ -480,6 +480,34 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
 }
 
 #[test]
+fn duplicate_config_keys_are_config_errors() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    init_origin_and_clone(tmp.path(), &ws, "app");
+    let config = tmp.path().join("config.json");
+    let (config, ws) = (config.to_str().unwrap(), ws.to_str().unwrap());
+    for (key, json) in [
+        (
+            "exclude_dirs",
+            r#"{"exclude_dirs":["app"],"exclude_dirs":["other"]}"#,
+        ),
+        ("default_jobs", r#"{"default_jobs":1,"default_jobs":2}"#),
+    ] {
+        fs::write(config, json).unwrap();
+        let out = common::run_cli(&["--config", config, ws]);
+        assert_config_error(&out, key, false);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("duplicate field `{key}`")),
+            "{stderr}"
+        );
+
+        let out = common::run_cli(&["--redact", "--json", "--config", config, ws]);
+        assert_config_error(&out, key, true);
+    }
+}
+
+#[test]
 fn unknown_config_keys_are_config_errors() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

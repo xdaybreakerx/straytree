@@ -235,6 +235,15 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     git_checked(dir, args, None)
 }
 
+/// Git 2.36–2.41 supports `switch --orphan` but lacks `worktree add --orphan`.
+pub fn add_orphan_worktree(repo: &Path, path: &Path, branch: &str) {
+    git_setup(
+        repo,
+        &["worktree", "add", "--detach", path.to_str().unwrap()],
+    );
+    git_setup(path, &["switch", "--orphan", branch]);
+}
+
 pub fn git_setup(dir: &Path, args: &[&str]) {
     git_checked(dir, args, None);
 }

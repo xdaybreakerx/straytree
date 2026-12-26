@@ -714,31 +714,11 @@ fn real_orphan_worktree_keeps_unborn_head_while_damaged_head_exits_2() {
 
     // 1. Genuine orphan worktree: present, moved, and deleted must stay unborn with no error.
     let orphan_deleted = fx.ws.join("orphan-deleted");
-    git(
-        &fx.app,
-        &[
-            "worktree",
-            "add",
-            "--orphan",
-            "-b",
-            "orphan-deleted",
-            orphan_deleted.to_str().unwrap(),
-        ],
-    );
+    common::add_orphan_worktree(&fx.app, &orphan_deleted, "orphan-deleted");
     fs::remove_dir_all(&orphan_deleted).unwrap();
 
     let orphan_moved_old = fx.ws.join("orphan-moved");
-    git(
-        &fx.app,
-        &[
-            "worktree",
-            "add",
-            "--orphan",
-            "-b",
-            "orphan-moved",
-            orphan_moved_old.to_str().unwrap(),
-        ],
-    );
+    common::add_orphan_worktree(&fx.app, &orphan_moved_old, "orphan-moved");
     let orphan_moved_new = fx.ws.join("orphan-moved-now");
     fs::rename(&orphan_moved_old, &orphan_moved_new).unwrap();
 

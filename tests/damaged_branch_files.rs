@@ -991,24 +991,11 @@ fn no_false_alarm_for_real_unborn_repo_and_orphan_worktree() {
         );
     }
 
-    // 2. Real orphan linked worktree (skip on Git versions without `worktree add --orphan`).
+    // 2. Real orphan linked worktree.
     {
         let fx = Fixture::new();
         let orphan_dir = fx.ws.join("wt-orphan");
-        let res = git_output(
-            &fx.app,
-            &[
-                "worktree",
-                "add",
-                "--orphan",
-                "-b",
-                "orphan-branch",
-                orphan_dir.to_str().unwrap(),
-            ],
-        );
-        if !res.status.success() {
-            return;
-        }
+        common::add_orphan_worktree(&fx.app, &orphan_dir, "orphan-branch");
         let (code, json) = run_json(&fx.ws, &[]);
         assert_eq!(code, 0, "real orphan worktree false alarm: {json}");
         assert_eq!(json["collectors"]["git"], "completed");

@@ -141,7 +141,7 @@ straytree --config straytree.json ~/repos
 | `default_timeout_secs` | Same as `--timeout`, which overrides it. `0` means the default. | 10 |
 | `default_jobs` | Same as `--jobs`, which overrides it. `0` means the default. | CPU count, up to 8 |
 
-An unknown key is an error, so a misspelled setting cannot be silently ignored.
+Straytree rejects unknown or repeated keys so a setting cannot be silently ignored.
 
 ## Use it from agents and scripts
 

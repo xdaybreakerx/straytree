@@ -64,6 +64,72 @@ fn mkfifo(path: &Path) {
 }
 
 #[test]
+fn plain_heads_file_does_not_hide_empty_packed_refs() {
+    let fx = Fixture::new();
+    git(&fx.app, &["pack-refs", "--all"]);
+    let heads = fx.app.join(".git/refs/heads");
+    fs::remove_dir(&heads).unwrap();
+    fs::write(heads, "").unwrap();
+    fs::write(fx.app.join(".git/packed-refs"), "").unwrap();
+
+    let (code, json) = run_json(&fx.ws, &[]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(
+        store_findings_with_context(&json["stores"][0], "branch_list_check").len(),
+        1,
+        "{json}"
+    );
+    assert!(
+        all_findings(&json)
+            .iter()
+            .all(|f| f["code"] != "unborn_branch"),
+        "{json}"
+    );
+}
+
+#[test]
+fn stash_symlink_requires_a_readable_commit_and_never_opens_a_fifo() {
+    let fx = Fixture::new();
+    fx.create_stash("saved work");
+    let stash = fx.app.join(".git/refs/stash");
+    let target = fx.root.join("stash-target");
+    fs::rename(&stash, &target).unwrap();
+    symlink(&target, &stash).unwrap();
+    let (code, json) = run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    assert_eq!(json["stores"][0]["stashes"], 1, "{json}");
+
+    fs::remove_file(fx.app.join(".git/logs/refs/stash")).unwrap();
+    let assert_incomplete = || {
+        let started = std::time::Instant::now();
+        let (code, json) = run_json(&fx.ws, &["--timeout", "15"]);
+        assert!(started.elapsed().as_secs() < 15, "Git timed out: {json}");
+        assert_eq!(code, 2, "{json}");
+        let store = &json["stores"][0];
+        assert!(store["stashes"].is_null(), "{json}");
+        assert_eq!(
+            store_findings_with_context(store, "stash_check").len(),
+            1,
+            "{json}"
+        );
+    };
+    fs::write(&target, "").unwrap();
+    assert_incomplete();
+    fs::write(&target, "garbled").unwrap();
+    assert_incomplete();
+    fs::remove_file(&target).unwrap();
+    assert_incomplete();
+    fs::create_dir(&target).unwrap();
+    assert_incomplete();
+    fs::remove_dir(&target).unwrap();
+    mkfifo(&target);
+    assert_incomplete();
+    fs::remove_file(&stash).unwrap();
+    fs::rename(target, stash).unwrap();
+    assert_incomplete();
+}
+
+#[test]
 fn empty_packed_refs_reports_branch_list_check_and_keeps_healthy_branches() {
     let fx = Fixture::new();
     fx.create_unpushed_branch("packed-feat");
@@ -978,6 +1044,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
         let ws = root.join("workspace");
         fs::create_dir_all(&ws).unwrap();
         if let Some(app) = reftable_app(&root, &ws) {
+            fs::write(app.join(".git/packed-refs"), "").unwrap();
             let (code, json) = run_json(&ws, &[]);
             assert_eq!(code, 0, "clean reftable: {json}");
             assert_eq!(json["collectors"]["git"], "completed");
@@ -996,17 +1063,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
     {
         let fx = Fixture::new();
         let orphan_wt = fx.ws.join("wt-orphan");
-        git(
-            &fx.app,
-            &[
-                "worktree",
-                "add",
-                "--orphan",
-                "-b",
-                "docs",
-                orphan_wt.to_str().unwrap(),
-            ],
-        );
+        common::add_orphan_worktree(&fx.app, &orphan_wt, "docs");
         git(&fx.app, &["pack-refs", "--all"]);
 
         let (code, json) = run_json(&fx.ws, &[]);

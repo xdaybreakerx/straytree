@@ -286,6 +286,35 @@ fn printed_commands_reach_awkward_folders_from_anywhere() {
 }
 
 #[test]
+fn unicode_whitespace_preserves_branches_and_linked_worktrees() {
+    let fx = Fixture::new();
+    let repo = fx.pushed_repo("app");
+    let linked = "a\u{3000}b";
+    let spare = "c\u{a0}d";
+    common::git(&repo, &["branch", spare]);
+    common::git(&repo, &["worktree", "add", "-b", linked, "../../linked"]);
+
+    let report = fx.report();
+    assert_eq!(report.exit_code, 1);
+    let store = &report.stores[0];
+    assert_eq!(store.worktrees.len(), 2);
+    assert_eq!(store.branches.len(), 3);
+    for name in ["main", r"a\u{3000}b", r"c\u{a0}d"] {
+        let branch = store
+            .branches
+            .iter()
+            .find(|b| b.meta.label.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(branch.meta.worktree_id.is_some(), name != r"c\u{a0}d");
+    }
+
+    let text = fx.verbose();
+    assert!(text.contains(r"a\u{3000}b"), "{text}");
+    assert!(text.contains(r"c\u{a0}d"), "{text}");
+    assert!(!text.contains(linked) && !text.contains(spare));
+}
+
+#[test]
 fn awkward_branch_names_are_quoted_in_commands() {
     let fx = Fixture::new();
     let repo = fx.local_repo(&fx.workspace.join("app"));

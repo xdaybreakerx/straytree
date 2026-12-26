@@ -1779,9 +1779,10 @@ fn inspect_active_worktree(
     }
 }
 
-/// Whether `<common_dir>` uses the reftable backend (marked by a plain file at `refs/heads`).
+/// Whether `<common_dir>` uses the reftable backend.
 fn is_reftable_store(common_dir: &Path) -> bool {
     fs::symlink_metadata(common_dir.join("refs").join("heads")).is_ok_and(|m| m.is_file())
+        && common_dir.join("reftable/tables.list").is_file()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2019,11 +2020,19 @@ fn inspect_store_stashes(
     // Reject non-regular files (such as FIFOs) at refs/stash or logs/refs/stash before
     // invoking Git so we never block on them.
     if !reftable {
-        if let Ok(meta) = fs::symlink_metadata(common_dir.join("refs").join("stash"))
-            && !meta.is_file()
-            && !meta.is_symlink()
+        let stash_path = common_dir.join("refs/stash");
+        if let Some(meta) = if_present(fs::symlink_metadata(&stash_path))
+            .map_err(|_| GitError::MalformedOutput("unreadable refs/stash"))?
         {
-            return Err(GitError::MalformedOutput("damaged refs/stash"));
+            let target = if meta.is_symlink() {
+                fs::metadata(&stash_path)
+                    .map_err(|_| GitError::MalformedOutput("unreadable refs/stash"))?
+            } else {
+                meta
+            };
+            if !target.is_file() || target.len() == 0 {
+                return Err(GitError::MalformedOutput("damaged refs/stash"));
+            }
         }
         if matches!(
             inspect_stash_log(common_dir),
@@ -2286,6 +2295,9 @@ fn verify_no_damaged_stash_ref(
     }
 
     let resolves = git_resolves_commit(runner, entry_dir, "refs/stash");
+    if !resolves && stash_path.is_symlink() {
+        return Err(GitError::MalformedOutput("damaged refs/stash"));
+    }
     if resolves || matches!(log_state, StashLogState::NonEmpty) {
         let retry = list_stashes()?;
         if retry > 0 {

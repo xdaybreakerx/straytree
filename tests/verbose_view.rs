@@ -599,3 +599,39 @@ fn redacted_output_has_no_process_command() {
     assert!(!text.contains("lsof"), "{text}");
     assert!(!text.contains("git -C"), "{text}");
 }
+
+#[test]
+fn a_bare_git_folder_at_the_scan_root_is_named_dot() {
+    let fx = Fixture::new();
+    let seed = fx.local_repo(&fx.root.join("seed"));
+    common::git(
+        &fx.root,
+        &[
+            "clone",
+            "--bare",
+            seed.to_str().unwrap(),
+            fx.workspace.join(".git").to_str().unwrap(),
+        ],
+    );
+    let hub = fx.workspace.join(".git");
+    common::git(&hub, &["worktree", "add", "../main", "main"]);
+    common::git(&hub, &["branch", "other", "main"]);
+
+    let short = fx.run(&fx.home, &[]);
+    assert!(short.contains("\n  . · branch other "), "{short}");
+    assert!(!short.contains(".git · "), "{short}");
+
+    let text = fx.verbose();
+    let block = common::repo_block(&text, ".");
+    assert!(block.contains("Branches not checked out"), "{text}");
+    assert!(!text.lines().any(|line| line == ".git"), "{text}");
+
+    for args in [&["--redact"][..], &["--redact", "--verbose"][..]] {
+        let redacted = fx.run(&fx.home, args);
+        assert!(redacted.contains("store-01"), "{redacted}");
+        assert!(
+            !redacted.contains(fx.workspace.to_str().unwrap()),
+            "{redacted}"
+        );
+    }
+}

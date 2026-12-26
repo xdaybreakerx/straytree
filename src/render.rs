@@ -784,6 +784,10 @@ fn short_store_name(st: &StoreReport, path_ctx: &PathDisplayContext, redacted: b
     }
     if let Some(ref p) = st.path {
         let formatted = path_ctx.format_path(p, false);
+        // A bare `.git` directly in the scan root has no `/` before it.
+        if formatted == ".git" {
+            return ".".to_owned();
+        }
         if let Some(stripped) = formatted.strip_suffix("/.git") {
             return if stripped.is_empty() {
                 ".".to_owned()

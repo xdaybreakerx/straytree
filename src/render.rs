@@ -302,7 +302,7 @@ pub fn format_relative_age(committed_unix: i64, now_unix: i64) -> String {
 }
 
 /// Characters that are never printed as they are.
-fn is_unprintable(c: char) -> bool {
+pub(crate) fn is_unprintable(c: char) -> bool {
     c.is_control()
         || (c.is_whitespace() && c != ' ')
         || matches!(

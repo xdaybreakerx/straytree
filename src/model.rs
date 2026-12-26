@@ -349,6 +349,16 @@ impl Finding {
         self
     }
 
+    /// The finding for a Git command that failed, with the check that was running.
+    pub fn git_failed(context: FailureContext) -> Self {
+        Self::simple(
+            EvidenceCode::GitCommandFailed,
+            Severity::Unknown,
+            Certainty::Unavailable,
+        )
+        .with_failure(context)
+    }
+
     pub fn with_worktree_record(mut self, path: String) -> Self {
         self.worktree_record = Some(path);
         self

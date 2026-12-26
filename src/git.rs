@@ -563,11 +563,16 @@ pub fn parse_inside_work_tree(out: &[u8]) -> Result<bool, GitError> {
     }
 }
 
+// Git forbids ASCII space and control bytes in refs, but permits Unicode whitespace.
+fn has_ref_separator(value: &str) -> bool {
+    value.bytes().any(|b| b == b' ' || b.is_ascii_control())
+}
+
 /// Parses `git symbolic-ref HEAD` on exit 0.
 pub fn parse_symbolic_ref(out: &[u8]) -> Result<String, GitError> {
     let name = std::str::from_utf8(strip_single_trailing_newline(out))
         .map_err(|_| GitError::MalformedOutput("non-UTF-8 symbolic ref"))?;
-    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if name.is_empty() || has_ref_separator(name) {
         return Err(GitError::MalformedOutput("invalid symbolic ref"));
     }
     Ok(name.to_owned())
@@ -628,7 +633,7 @@ fn token_lines(
     let mut values = Vec::new();
     for raw_line in body.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() || line.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if line.is_empty() || has_ref_separator(line) {
             return Err(GitError::MalformedOutput(invalid));
         }
         values.push(line.to_owned());
@@ -835,17 +840,10 @@ pub fn parse_for_each_ref_branches_with_committer(out: &[u8]) -> Result<Vec<Bran
                 "branch ref missing refs/heads/ prefix",
             ));
         };
-        if short.is_empty()
-            || full_ref
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
+        if short.is_empty() || has_ref_separator(full_ref) {
             return Err(GitError::MalformedOutput("invalid branch ref name"));
         }
-        if upstream
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        {
+        if has_ref_separator(upstream) {
             return Err(GitError::MalformedOutput("invalid upstream ref name"));
         }
         branches.push(BranchRef {
@@ -991,7 +989,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
         } else if let Some(branch) = raw.strip_prefix(b"branch ") {
             let b_str = std::str::from_utf8(branch)
                 .map_err(|_| GitError::MalformedOutput("non-UTF-8 branch in worktree list"))?;
-            if b_str.is_empty() || b_str.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            if b_str.is_empty() || has_ref_separator(b_str) {
                 return Err(GitError::MalformedOutput(
                     "invalid branch ref in worktree list",
                 ));
@@ -1262,6 +1260,24 @@ mod tests {
         );
         assert!(parse_symbolic_ref(b"\n").is_err());
         assert!(parse_symbolic_ref(b"a\nb\n").is_err());
+    }
+
+    #[test]
+    fn unicode_whitespace_in_ref_fields_is_preserved() {
+        let remote = "up\u{a0}stream";
+        let branch = "refs/heads/a\u{3000}b";
+        let spec = format!("+{branch}:refs/remotes/{remote}/topic");
+        assert_eq!(parse_symbolic_ref(branch.as_bytes()).unwrap(), branch);
+        assert_eq!(parse_remotes(remote.as_bytes()).unwrap(), [remote]);
+        assert_eq!(parse_fetch_refspecs(spec.as_bytes()).unwrap(), [spec]);
+        let record = format!("{branch}\t{remote}/topic\0\n");
+        let refs = parse_for_each_ref_branches(record.as_bytes()).unwrap();
+        assert_eq!(refs[0].full_ref, branch);
+        assert_eq!(refs[0].upstream, format!("{remote}/topic"));
+
+        for invalid in ["a b", "a\tb", "a\u{1f}b", "a\u{7f}b"] {
+            assert!(parse_symbolic_ref(invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]

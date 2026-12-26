@@ -2153,11 +2153,8 @@ fn trim_blanks(bytes: &[u8]) -> &[u8] {
 /// Parses a single-line Git textual symbolic ref (`ref: <target>`).
 fn parse_symref_target(bytes: &[u8]) -> Option<&str> {
     let rest = single_line(bytes)?.strip_prefix(b"ref:")?;
-    let text = std::str::from_utf8(trim_blanks(rest)).ok()?;
-    if text.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    Some(text)
+    // Both callers validate the target with is_valid_branch_name after stripping the prefix.
+    std::str::from_utf8(trim_blanks(rest)).ok()
 }
 
 /// Whether `bytes` is a syntactically valid textual symbolic ref (`ref: refs/...`).

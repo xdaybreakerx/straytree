@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 use walkdir::WalkDir;
@@ -79,9 +80,6 @@ pub fn measure_rebuildable_weight(
             continue;
         }
         if entry.path_is_symlink() {
-            if entry.file_type().is_dir() {
-                it.skip_current_dir();
-            }
             continue;
         }
         if entry.file_type().is_dir() {
@@ -169,9 +167,6 @@ pub fn canonical_or_ancestor_path(p: &Path) -> PathBuf {
             }
             return canon_parent;
         }
-        if parent == cur {
-            break;
-        }
         cur = parent;
     }
     abs
@@ -214,6 +209,16 @@ pub struct ProcessCollection {
     pub complete: bool,
 }
 
+impl ProcessCollection {
+    /// No process could be listed.
+    fn incomplete() -> Self {
+        Self {
+            by_worktree: BTreeMap::new(),
+            complete: false,
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> ProcessCollection {
     use std::process::Command;
@@ -230,17 +235,11 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
     let mut cmd = Command::new("lsof");
     cmd.args(["-a", "-d", "cwd", "-F", "pcn"]);
     let Ok(output) = run_output_with_timeout(cmd, timeout) else {
-        return ProcessCollection {
-            by_worktree: BTreeMap::new(),
-            complete: false,
-        };
+        return ProcessCollection::incomplete();
     };
 
     if !output.status.success() && output.stdout.is_empty() {
-        return ProcessCollection {
-            by_worktree: BTreeMap::new(),
-            complete: false,
-        };
+        return ProcessCollection::incomplete();
     }
 
     let (ports_by_pid, ports_ok) = collect_listening_ports_macos(timeout);
@@ -249,7 +248,6 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
     let mut result: BTreeMap<PathBuf, Vec<ProcessInfo>> = BTreeMap::new();
     let mut cur_pid: Option<u32> = None;
     let mut cur_cmd = String::new();
-    let mut saw_any_pid = false;
     let mut cwd_ok = output.status.success();
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -260,7 +258,6 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
             match pid_str.parse::<u32>() {
                 Ok(pid) => {
                     cur_pid = Some(pid);
-                    saw_any_pid = true;
                     cur_cmd.clear();
                 }
                 Err(_) => {
@@ -290,13 +287,6 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
             cwd_ok = false;
             break;
         }
-    }
-
-    if !output.status.success() && !saw_any_pid {
-        return ProcessCollection {
-            by_worktree: BTreeMap::new(),
-            complete: false,
-        };
     }
 
     for procs in result.values_mut() {
@@ -368,15 +358,9 @@ fn collect_listening_ports_macos(timeout: Duration) -> (BTreeMap<u32, Vec<u16>>,
 }
 
 #[cfg(target_os = "linux")]
-pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> ProcessCollection {
-    collect_live_processes_with_proc_root(None, worktree_roots, timeout)
-}
-
-#[cfg(target_os = "linux")]
 pub fn collect_live_processes_with_proc_root(
     proc_root: Option<&Path>,
     worktree_roots: &[PathBuf],
-    _timeout: Duration,
 ) -> ProcessCollection {
     inspect_proc(
         proc_root.unwrap_or_else(|| Path::new("/proc")),
@@ -406,10 +390,7 @@ fn inspect_proc(proc_root: &Path, worktree_roots: &[PathBuf]) -> ProcessCollecti
         std::fs::read_dir(proc_root),
         std::fs::metadata(proc_root.join("self")),
     ) else {
-        return ProcessCollection {
-            by_worktree: BTreeMap::new(),
-            complete: false,
-        };
+        return ProcessCollection::incomplete();
     };
     let unique_roots: BTreeSet<&PathBuf> = worktree_roots.iter().collect();
     let mut complete = true;
@@ -719,8 +700,5 @@ pub fn collect_live_processes(
     _worktree_roots: &[PathBuf],
     _timeout: Duration,
 ) -> ProcessCollection {
-    ProcessCollection {
-        by_worktree: BTreeMap::new(),
-        complete: false,
-    }
+    ProcessCollection::incomplete()
 }

@@ -219,6 +219,75 @@ impl ProcessCollection {
     }
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn decode_lsof_cwd(field: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    if !field.starts_with(b"/") {
+        return None;
+    }
+    let mut path = Vec::with_capacity(field.len());
+    let mut bytes = field.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        let decoded = match byte {
+            // lsof prints some controls as ^X without escaping literal ^X.
+            // Even an existing path with that spelling could be a different cwd.
+            b'^' if matches!(bytes.peek(), Some(b'A'..=b'_')) => return None,
+            b'\\' => match bytes.next()? {
+                b'\\' => b'\\',
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'f' => 12,
+                b'r' => b'\r',
+                b'x' => {
+                    let high = char::from(bytes.next()?).to_digit(16)?;
+                    let low = char::from(bytes.next()?).to_digit(16)?;
+                    match (high * 16 + low) as u8 {
+                        0 | b'/' => return None,
+                        value => value,
+                    }
+                }
+                _ => return None,
+            },
+            b if b.is_ascii_control() => return None,
+            b => b,
+        };
+        path.push(decoded);
+    }
+    Some(std::ffi::OsString::from_vec(path).into())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn lsof_cwd_preserves_exact_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    for (field, expected) in [
+        (&br"/caf\xc3\xa9"[..], &b"/caf\xc3\xa9"[..]),
+        (b"/caf\xc3\xa9", b"/caf\xc3\xa9"),
+        (br"/literal\\xc3\\n", br"/literal\xc3\n"),
+        (br"/a\b\t\n\f\r\x7f\xFF", b"/a\x08\t\n\x0c\r\x7f\xff"),
+        (br"/^lower", b"/^lower"),
+    ] {
+        assert_eq!(
+            decode_lsof_cwd(field).unwrap().as_os_str().as_bytes(),
+            expected
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn lsof_cwd_rejects_ambiguous_or_malformed_names() {
+    for field in [
+        "", "relative", "/^A", "/^\\n", "/^^", "/\\", "/\\q", "/\\x", "/\\x1", "/\\xgg", "/\\x00",
+        "/\\x2f", "/\0",
+    ] {
+        assert_eq!(decode_lsof_cwd(field.as_bytes()), None, "{field:?}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> ProcessCollection {
     use std::process::Command;
@@ -243,37 +312,58 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
     }
 
     let (ports_by_pid, ports_ok) = collect_listening_ports_macos(timeout);
+    let mut processes = parse_lsof_cwds(&output.stdout, worktree_roots, &ports_by_pid);
+    processes.complete &= output.status.success() && ports_ok;
+    processes
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn parse_lsof_cwds(
+    stdout: &[u8],
+    worktree_roots: &[PathBuf],
+    ports_by_pid: &BTreeMap<u32, Vec<u16>>,
+) -> ProcessCollection {
     let unique_roots: BTreeSet<&PathBuf> = worktree_roots.iter().collect();
 
     let mut result: BTreeMap<PathBuf, Vec<ProcessInfo>> = BTreeMap::new();
     let mut cur_pid: Option<u32> = None;
     let mut cur_cmd = String::new();
-    let mut cwd_ok = output.status.success();
+    let mut cwd_ok = stdout.ends_with(b"\n");
 
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for record in stdout.split_inclusive(|&byte| byte == b'\n') {
+        let Some(line) = record.strip_suffix(b"\n") else {
+            break;
+        };
         if line.is_empty() {
             continue;
         }
-        if let Some(pid_str) = line.strip_prefix('p') {
-            match pid_str.parse::<u32>() {
-                Ok(pid) => {
-                    cur_pid = Some(pid);
+        if let Some(pid_str) = line.strip_prefix(b"p") {
+            match std::str::from_utf8(pid_str)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                Some(pid) => {
+                    cwd_ok &= cur_pid.replace(pid).is_none();
                     cur_cmd.clear();
                 }
-                Err(_) => {
+                None => {
                     cwd_ok = false;
                     break;
                 }
             }
-        } else if let Some(cmd_str) = line.strip_prefix('c') {
+        } else if let Some(cmd_str) = line.strip_prefix(b"c") {
             if cur_pid.is_some() {
-                cur_cmd = cmd_str.to_owned();
+                cur_cmd = String::from_utf8_lossy(cmd_str).into_owned();
             }
-        } else if line.starts_with('f') {
+        } else if line.starts_with(b"f") {
             // File descriptor tag emitted by `lsof -F`.
-        } else if let Some(path_str) = line.strip_prefix('n') {
-            if let Some(pid) = cur_pid {
-                let cwd = canonical_path(Path::new(path_str));
+        } else if let Some(path_str) = line.strip_prefix(b"n") {
+            if let Some(pid) = cur_pid.take() {
+                let Some(path) = decode_lsof_cwd(path_str) else {
+                    cwd_ok = false;
+                    continue;
+                };
+                let cwd = canonical_path(&path);
                 if let Some(root) = innermost_root(&cwd, &unique_roots) {
                     let ports = ports_by_pid.get(&pid).cloned().unwrap_or_default();
                     result.entry(root.clone()).or_default().push(ProcessInfo {
@@ -282,6 +372,8 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
                         ports,
                     });
                 }
+            } else {
+                cwd_ok = false;
             }
         } else {
             cwd_ok = false;
@@ -295,8 +387,41 @@ pub fn collect_live_processes(worktree_roots: &[PathBuf], timeout: Duration) -> 
 
     ProcessCollection {
         by_worktree: result,
-        complete: cwd_ok && ports_ok,
+        complete: cwd_ok && cur_pid.is_none(),
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn lsof_cwd_keeps_confirmed_matches_around_invalid_records() {
+    let roots = ["ascii", "café", r"literal\name", "tab\t", "^A"]
+        .map(|name| Path::new("/synthetic").join(name));
+    let output = br"p10
+csleep
+fcwd
+n/synthetic/ascii
+p11
+n/synthetic/caf\xc3\xa9/subdir
+p12
+n/synthetic/literal\\name
+p13
+n/synthetic/tab\t
+";
+    let parsed = parse_lsof_cwds(output, &roots, &BTreeMap::new());
+    assert!(parsed.complete);
+    assert!(!parse_lsof_cwds(b"p8\ncsleep\nfcwd\n", &roots, &BTreeMap::new()).complete);
+    for (index, root) in roots[..4].iter().enumerate() {
+        assert_eq!(parsed.by_worktree[root][0].pid, 10 + index as u32);
+    }
+    let mixed = [
+        b"p8\nn/synthetic/^A\np9\nn/synthetic/\\xZZ\n".as_slice(),
+        output,
+    ]
+    .concat();
+    let parsed = parse_lsof_cwds(&mixed, &roots, &BTreeMap::new());
+    assert!(!parsed.complete);
+    assert_eq!(parsed.by_worktree.len(), 4);
+    assert!(!parsed.by_worktree.contains_key(&roots[4]));
 }
 
 #[cfg(target_os = "macos")]

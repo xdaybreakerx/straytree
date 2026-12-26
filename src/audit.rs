@@ -2208,8 +2208,8 @@ fn inspect_store_stashes(
             let out = runner.run_bytes(dir, &["stash", "list"])?;
             return Ok((parse_stash_list(&out)?, false));
         }
-        // No checkout to run in: `git stash list` requires a worktree,
-        // so inspect `refs/stash` directly using read-only plumbing commands.
+        // Check `refs/stash` first in a reftable store, or with no checkout to run in:
+        // `git stash list` requires a worktree, so the count then comes from the reflog.
         let ref_out = runner.run_bytes(
             entry_dir,
             &["for-each-ref", "--format=%(refname)", "refs/stash"],

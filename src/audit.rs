@@ -3074,11 +3074,29 @@ fn audit_store(
                         .map(|k| k.worktree_key(common_dir, &wt_key_path)),
                     path: (!opts.redact).then(|| wt_canon.to_string_lossy().into_owned()),
                     outside_scan_root: outside,
+                    bare: false,
+                    detached: false,
+                    stale: false,
+                    reclaimable_cache_bytes: 0,
+                    live_process_count: 0,
+                    live_processes: Vec::new(),
+                    findings: Vec::new(),
                     canon_path: Some(wt_canon.clone()),
+                    weight_incomplete: false,
+                    inspection: WorktreeInspection::Inspected,
+                    head: WorktreeHead::Unknown,
                     outside_cached: OutsideCachedCount::Unknown,
                     tip_committed: TipTimestamp::Unknown,
+                    moved_to: None,
+                    replaced: None,
+                    replaced_by: None,
+                    shares_registration_with: None,
+                    detached_commit_deduplicated: false,
+                    registered: None,
+                    linked: false,
+                    recorded_oid: None,
+                    recorded_branch: None,
                     vs_base: uncompared(base_status),
-                    ..WorktreeReport::default()
                 };
                 // Run weight + status without assuming HEAD state when worktree list failed.
                 inspect_active_worktree(
@@ -3479,7 +3497,14 @@ fn audit_store(
                     outside_scan_root: outside,
                     bare: wt.bare,
                     detached: wt.detached,
+                    stale: false,
+                    reclaimable_cache_bytes: 0,
+                    live_process_count: 0,
+                    live_processes: Vec::new(),
+                    findings: Vec::new(),
                     canon_path: Some(wt_canon.clone()),
+                    weight_incomplete: false,
+                    inspection: WorktreeInspection::Inspected,
                     head: if wt.bare {
                         WorktreeHead::NotApplicable
                     } else if wt.detached {
@@ -3489,8 +3514,13 @@ fn audit_store(
                     } else {
                         WorktreeHead::Unknown
                     },
+                    outside_cached: OutsideCachedCount::NotApplicable,
+                    tip_committed: TipTimestamp::NotApplicable,
+                    moved_to: None,
                     replaced: wt.replaced,
                     replaced_by,
+                    shares_registration_with: None,
+                    detached_commit_deduplicated: false,
                     registered: wt.registered.clone(),
                     linked,
                     recorded_oid: wt.head_oid.clone(),
@@ -3500,7 +3530,6 @@ fn audit_store(
                     } else {
                         BaseComparison::NotRequested
                     },
-                    ..WorktreeReport::default()
                 };
 
                 if wt.bare {

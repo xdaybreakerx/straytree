@@ -104,14 +104,14 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 
 ### Closed set of `EvidenceCode` values (16)
 
-| `code` | Typical scope | `severity` | `certainty` | `next_check` |
+| `code` | Scope | `severity` | `certainty` | `next_check` |
 | :--- | :--- | :--- | :--- | :--- |
 | `dirty_worktree` | worktree | `review` | `confirmed` | `git status --short` |
 | `detached_tip_outside_cached_refs` | worktree | `review` | `local_cache_only` | `git log --oneline -5 HEAD --not --remotes`; omitted on a `stale` entry, which has no checkout to run it in |
 | `detached_head_clean_on_cached_ref` | worktree | `ok` | `local_cache_only` | *(omitted)* |
 | `branch_outside_cached_refs` | store | `review` | `uncertain_may_be_squash_merged_or_stale_fetch` | `git log --oneline --branches --not --remotes` |
 | `branch_missing_upstream` | store | `review` | `confirmed` | `git branch -vv` |
-| `unborn_branch` | worktree / store | `review` | `confirmed` | `git status` |
+| `unborn_branch` | store | `review` | `confirmed` | `git status` |
 | `stale_worktree_registration` | worktree | `review` | `confirmed` | `git worktree list --verbose` |
 | `shared_stash_present` | store | `review` | `confirmed` | `git stash list` |
 | `ignored_possible_local_config` | worktree | `review` | `heuristic` | `git status --ignored --short` |
@@ -120,12 +120,30 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 | `missing_remote` | store | `unknown` | `unavailable` | `git remote -v` |
 | `missing_fetch_refspec` | store | `unknown` | `unavailable` | `git config --get-regexp '^remote\..*\.fetch$'` |
 | `inaccessible_path` | scan / store / worktree | `unknown` | `unavailable` | `ls -ld <path>` |
-| `git_command_failed` | store / worktree | `unknown` | `unavailable` | *(omitted)* |
-| `process_inspection_unavailable` | scan / store / worktree | `unknown` | `unavailable` | *(omitted)* |
+| `git_command_failed` | scan / store / worktree | `unknown` | `unavailable` | *(omitted)* |
+| `process_inspection_unavailable` | scan | `unknown` | `unavailable` | *(omitted)* |
+
+An unreadable submodule checkout can produce `inaccessible_path` at store scope if Git cannot list the worktrees. A failed common directory check can produce `git_command_failed` in `unscoped_errors`.
 
 ## Snapshot identity (`--identity-key FILE`)
 
-`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. `worktree_key` follows the path, except that an entry with `replaced_by` has a different key from the entry now at its path, and when several entries in a store still share the same path and role (for example multiple relative registrations resolving to one folder), each colliding entry's key also incorporates its registration identity so every entry in the store has a distinct, stable key. Positional IDs do not. Compare keyed reports only when their keys and coverage match. `config_digest` covers the Straytree config file, not the user's global Git ignore file, so a change there can move files between `dirty_worktree` and the `ignored_*` codes. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
+`scan_scope: {root_count, roots?, root_keys?, config_digest?, digest_kind?}` is always present. `roots` appear only unredacted. With a caller-held key file, the report adds `identity: {algorithm: "hmac-sha256-128", key_check}`, `store_key`, `worktree_key`, `branch_key` (on `branches[]` and `findings[].branch`) and `base.ref_key`. These are 32-hex HMAC values that survive renumbering and redaction. `worktree_key` follows the path, except that an entry with `replaced_by` has a different key from the entry now at its path, and when several entries in a store still share the same path and role (for example multiple relative registrations resolving to one folder), each colliding entry's key also incorporates its registration identity so every entry in the store has a distinct, stable key. Positional IDs do not. Compare keyed reports only when their keys and coverage match. Missing observations never establish deletion. Never generate, store or pass the key file yourself unless the user provides one.
+
+### Effective scan settings
+
+`scan_scope.config_digest` identifies the effective scan settings even when no config file was supplied. Changing `--weight` alone changes the digest. The normalized inputs are:
+
+- `exclude_dirs`, `extra_rebuildable_dirs` and `extra_local_config_patterns`, each sorted with duplicates and empty strings removed
+- the effective Git timeout in milliseconds (`--timeout`, then a positive `default_timeout_secs`, otherwise 10 seconds)
+- whether `--weight` and `--processes` were requested, and the raw `--base` ref or `null`
+
+Roots are recorded separately. Parallelism (`--jobs` or `default_jobs`), presentation options, the config file path and the global Git ignore file are excluded. Changes to global ignores can move files between `dirty_worktree` and `ignored_*` even when digests match.
+
+| Invocation | `digest_kind` | `config_digest` |
+| :--- | :--- | :--- |
+| With `--identity-key`, including redacted output | `hmac` | HMAC-SHA256-128, 32 lowercase hex characters |
+| Without a key, unredacted | `sha256` | SHA-256, 64 lowercase hex characters |
+| Without a key, redacted | omitted | omitted |
 
 ## Redaction
 

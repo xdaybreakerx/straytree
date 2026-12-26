@@ -16,7 +16,7 @@ For this example the caller supplies fictional session information for this scan
 
 ### Needs a look
 
-- **wt-01** · Outside the scan root, one detached commit is missing from cached remote refs.
+- **wt-01** · This checkout is outside the scan root. One detached commit is missing from cached remote refs.
 - **wt-03** · One untracked file needs review even though the detached commit appears on a cached remote ref.
 - **store-01** · The repository has one shared stash. The branch checked out in wt-02 has no upstream.
 
@@ -43,6 +43,6 @@ The scan covered three worktrees, one outside the root. Cache and process checks
 - `shared_stash_present` counts one stash for the whole repository. Inspect with `git stash list`.
 - `branch_missing_upstream` names `br-01`. Its entry in `branches[]` points to `wt-02` and reports zero commits outside cached refs. Inspect with `git branch -vv`.
 - `missing_fetch_refspec` left the Git check incomplete (exit 2). Inspect with `git config --get-regexp '^remote\..*\.fetch$'`. Fetch age is unknown (`last_fetch_age_days: null`). The scan cannot establish what is on the remote.
-- There were no scan-level errors. No base comparison was requested. Usage of `wt-03` remains unknown.
+- There were no scan-level errors. No base comparison was requested. The caller doesn't know who is using `wt-03`.
 
 Keep the untracked file, stash and commits pending review. Any destructive step requires an explicit decision for that item.

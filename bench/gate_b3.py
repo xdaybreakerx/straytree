@@ -31,6 +31,16 @@ def main():
     view = handoff(sample, report["exit_code"])
     require(report["exit_code"] != 2 or view["review"], "sample should show review on exit 2")
 
+    walkthrough = (SKILL / "examples" / "handoff-walkthrough.md").read_text()
+    lead = walkthrough.split("### Worktree details", 1)[0]
+    require(re.findall(r"^### (.+)$", lead, re.M) ==
+            ["Needs a look", "Couldn't check", "Nothing found"], "walkthrough summary groups")
+    worktrees = [wt["worktree_id"] for store in report["stores"] for wt in store["worktrees"]]
+    require(re.findall(r"^\| `(wt-\d+)`", walkthrough, re.M) == worktrees,
+            "walkthrough worktrees differ from sample")
+    for finding in view["review"] + view["unknown"]:
+        require(f"`{finding['code']}`" in walkthrough, "walkthrough omits " + finding["code"])
+
     help_text = subprocess.run([RUST_BIN, "--help"], capture_output=True, text=True,
                                timeout=10, check=True).stdout
     # Only Straytree's own invocation guidance; anti-patterns quote git/gh flags.

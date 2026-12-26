@@ -131,7 +131,7 @@ An unreadable submodule checkout can produce `inaccessible_path` at store scope 
 
 ### Effective scan settings
 
-`scan_scope.config_digest` identifies the effective scan settings even when no config file was supplied. Changing `--weight` alone changes the digest. The normalized inputs are:
+`scan_scope.config_digest` identifies the effective scan settings even when no config file was supplied. Changing `--weight` alone changes the digest. It covers these normalized inputs.
 
 - `exclude_dirs`, `extra_rebuildable_dirs` and `extra_local_config_patterns`, each sorted with duplicates and empty strings removed
 - the effective Git timeout in milliseconds (`--timeout`, then a positive `default_timeout_secs`, otherwise 10 seconds)

@@ -1065,6 +1065,37 @@ fn inspect_unlisted_checkout(
 /// The stores, by common Git directory, with the discovered directories that lead to each.
 type StorePairs = Vec<(PathBuf, Vec<PathBuf>)>;
 
+/// Runs `job(0..count)` on up to `jobs` threads and returns the results in index order.
+fn run_indexed<T: Send>(count: usize, jobs: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if jobs <= 1 || count <= 1 {
+        return (0..count).map(job).collect();
+    }
+    let next_idx = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<T>>> = Mutex::new((0..count).map(|_| None).collect());
+    thread::scope(|s| {
+        for _ in 0..jobs.min(count) {
+            s.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let result = job(i);
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[i] = Some(result);
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// Audits every store that the discovered directories and their removed submodules belong to.
 fn audit_discovered(
     runner: &GitRunner,
@@ -1080,43 +1111,11 @@ fn audit_discovered(
     type ResolvedStore = (PathBuf, Result<PathBuf, GitError>);
 
     // Resolve --git-common-dir concurrently with deterministic deduplication.
-    let resolved: Vec<ResolvedStore> = if jobs <= 1 || discovered.len() <= 1 {
-        discovered
-            .into_iter()
-            .map(|dir| {
-                let res = resolve_common_dir(runner, &dir);
-                (dir, res)
-            })
-            .collect()
-    } else {
-        let worker_count = jobs.min(discovered.len());
-        let next_idx = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<ResolvedStore>>> =
-            Mutex::new((0..discovered.len()).map(|_| None).collect());
-        thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= discovered.len() {
-                            break;
-                        }
-                        let dir = discovered[i].clone();
-                        let res = resolve_common_dir(runner, &dir);
-                        if let Ok(mut guard) = slots.lock() {
-                            guard[i] = Some((dir, res));
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_inner()
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .collect()
-    };
+    let resolved: Vec<ResolvedStore> = run_indexed(discovered.len(), jobs, |i| {
+        let dir = discovered[i].clone();
+        let res = resolve_common_dir(runner, &dir);
+        (dir, res)
+    });
 
     let mut stores_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for (dir, res) in resolved {
@@ -1158,76 +1157,27 @@ fn audit_discovered(
     let store_pairs: StorePairs = stores_map.into_iter().collect();
 
     // Audit unique stores concurrently into pre-indexed deterministic slots.
-    let mut stores: Vec<StoreReport> = if jobs <= 1 || store_pairs.len() <= 1 {
-        store_pairs
-            .iter()
-            .enumerate()
-            .map(|(idx, (common_dir, store_dirs))| {
-                let needs_override = override_stores.contains(common_dir);
-                let is_submodule = needs_override || submodule_stores.contains(common_dir);
-                let checkouts = store_checkouts
-                    .get(common_dir)
-                    .unwrap_or(&default_checkouts);
-                audit_store(
-                    runner,
-                    common_dir,
-                    store_dirs,
-                    all_checkouts,
-                    canon_roots,
-                    idx + 1,
-                    opts,
-                    rebuildable,
-                    needs_override,
-                    is_submodule,
-                    checkouts,
-                )
-            })
-            .collect()
-    } else {
-        let worker_count = jobs.min(store_pairs.len());
-        let next_idx = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<StoreReport>>> = Mutex::new(vec![None; store_pairs.len()]);
-        thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= store_pairs.len() {
-                            break;
-                        }
-                        let (ref common_dir, ref store_dirs) = store_pairs[i];
-                        let needs_override = override_stores.contains(common_dir);
-                        let is_submodule = needs_override || submodule_stores.contains(common_dir);
-                        let checkouts = store_checkouts
-                            .get(common_dir)
-                            .unwrap_or(&default_checkouts);
-                        let st = audit_store(
-                            runner,
-                            common_dir,
-                            store_dirs,
-                            all_checkouts,
-                            canon_roots,
-                            i + 1,
-                            opts,
-                            rebuildable,
-                            needs_override,
-                            is_submodule,
-                            checkouts,
-                        );
-                        if let Ok(mut guard) = slots.lock() {
-                            guard[i] = Some(st);
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_inner()
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .collect()
-    };
+    let mut stores: Vec<StoreReport> = run_indexed(store_pairs.len(), jobs, |i| {
+        let (ref common_dir, ref store_dirs) = store_pairs[i];
+        let needs_override = override_stores.contains(common_dir);
+        let is_submodule = needs_override || submodule_stores.contains(common_dir);
+        let checkouts = store_checkouts
+            .get(common_dir)
+            .unwrap_or(&default_checkouts);
+        audit_store(
+            runner,
+            common_dir,
+            store_dirs,
+            all_checkouts,
+            canon_roots,
+            i + 1,
+            opts,
+            rebuildable,
+            needs_override,
+            is_submodule,
+            checkouts,
+        )
+    });
 
     for ((common_dir, _), st) in store_pairs.iter().zip(stores.iter_mut()) {
         if let Some(errs) = sub_expansion.store_errors.remove(common_dir) {

@@ -2851,6 +2851,30 @@ fn resolve_duplicate_worktree_keys(
     }
 }
 
+// FETCH_HEAD is per worktree. A failed fetch can truncate it before contacting the remote.
+fn fetch_age_days(common_dir: &Path, now: SystemTime) -> Option<u64> {
+    fn fetch_mtime(dir: &Path) -> Option<SystemTime> {
+        let meta = fs::symlink_metadata(dir.join("FETCH_HEAD")).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        meta.modified().ok()
+    }
+
+    let mut newest = fetch_mtime(common_dir);
+    let worktrees = common_dir.join("worktrees");
+    if fs::symlink_metadata(&worktrees).is_ok_and(|m| m.is_dir())
+        && let Ok(entries) = fs::read_dir(worktrees)
+    {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                newest = newest.max(fetch_mtime(&entry.path()));
+            }
+        }
+    }
+    Some(now.duration_since(newest?).ok()?.as_secs() / 86_400)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_store(
     runner: &GitRunner,
@@ -2875,11 +2899,7 @@ fn audit_store(
     let entry_dir = store_dirs[0].as_path();
     let mut findings: Vec<Finding> = Vec::new();
 
-    let last_fetch_age_days = fs::metadata(common_dir.join("FETCH_HEAD"))
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .map(|d| d.as_secs() / 86_400);
+    let last_fetch_age_days = fetch_age_days(common_dir, SystemTime::now());
 
     // 1. Remotes and fetch refspecs
     let mut may_have_cached_remote_refs = true;
@@ -4092,6 +4112,66 @@ fn compute_store_status(st: &StoreReport) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::{safe_branch_label, validate_base_ref};
+
+    #[test]
+    fn fetch_age_uses_newest_nonempty_regular_file_across_worktrees() {
+        use super::{Duration, UNIX_EPOCH, fetch_age_days, fs};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let common = tmp.path();
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let age = || fetch_age_days(common, now);
+        let write = |dir: &str, days: u64, contents: &str| {
+            let dir = common.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("FETCH_HEAD");
+            fs::write(&path, contents).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(days * 86_400 + 60))
+                .unwrap();
+        };
+
+        assert_eq!(age(), None);
+        write("", 24, "main");
+        assert_eq!(age(), Some(24));
+        write("", 0, "");
+        assert_eq!(age(), None);
+        write("worktrees/a", 5, "a");
+        assert_eq!(age(), Some(5));
+        write("", 24, "main");
+        write("worktrees/b", 2, "b");
+        write("worktrees/c", 0, "");
+        assert_eq!(age(), Some(2));
+        write("", 1, "main");
+        assert_eq!(age(), Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_age_skips_symlinks_and_directories() {
+        use super::{SystemTime, fetch_age_days, fs};
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let common = tmp.path().join("common");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("a")).unwrap();
+        let file = outside.join("a/FETCH_HEAD");
+        fs::write(&file, "outside").unwrap();
+        fs::create_dir_all(common.join("FETCH_HEAD")).unwrap();
+        let worktrees = common.join("worktrees");
+        symlink(&outside, &worktrees).unwrap();
+        assert_eq!(fetch_age_days(&common, SystemTime::now()), None);
+
+        fs::remove_file(&worktrees).unwrap();
+        fs::create_dir_all(worktrees.join("b")).unwrap();
+        symlink(outside.join("a"), worktrees.join("a")).unwrap();
+        symlink(file, worktrees.join("b/FETCH_HEAD")).unwrap();
+        assert_eq!(fetch_age_days(&common, SystemTime::now()), None);
+    }
 
     #[cfg(unix)]
     #[test]

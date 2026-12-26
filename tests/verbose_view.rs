@@ -2,6 +2,8 @@
 
 mod common;
 
+use common::one_line;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,27 +21,6 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 const FILTER_ADVICE: &str = "Git filters are programs, so Straytree doesn't run them.";
 const SQUASH: &str = "squash-merged or rebased";
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(["-c", "protocol.file.allow=always"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Verbose Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Verbose Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 struct Fixture {
     _tmp: TempDir,
@@ -67,8 +48,8 @@ impl Fixture {
     /// A repository with one commit and no remote.
     fn local_repo(&self, at: &Path) -> PathBuf {
         fs::create_dir_all(at).unwrap();
-        git(at, &["init", "-b", "main"]);
-        git(at, &["commit", "--allow-empty", "-m", "one"]);
+        common::git(at, &["init", "-b", "main"]);
+        common::git(at, &["commit", "--allow-empty", "-m", "one"]);
         at.to_path_buf()
     }
 
@@ -76,14 +57,14 @@ impl Fixture {
     fn pushed_repo(&self, name: &str) -> PathBuf {
         let origin = self.root.join(format!("{name}-origin.git"));
         fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
+        common::git(&origin, &["init", "--bare", "-b", "main"]);
         let repo = self.workspace.join(name);
-        git(
+        common::git(
             &self.workspace,
             &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
         );
-        git(&repo, &["commit", "--allow-empty", "-m", "one"]);
-        git(&repo, &["push", "-u", "origin", "main"]);
+        common::git(&repo, &["commit", "--allow-empty", "-m", "one"]);
+        common::git(&repo, &["push", "-u", "origin", "main"]);
         repo
     }
 
@@ -110,10 +91,6 @@ impl Fixture {
             &AuditOptions::default(),
         )
     }
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn assert_no_codes_or_ids(text: &str) {
@@ -181,16 +158,16 @@ fn every_finding_and_failure_reason_appears_in_plain_words() {
 fn redacted_verbose_shows_no_path_name_or_base() {
     let fx = Fixture::new();
     let repo = fx.pushed_repo("secretrepo");
-    git(&repo, &["branch", "secretbase"]);
-    git(&repo, &["checkout", "-b", "secretbranch"]);
+    common::git(&repo, &["branch", "secretbase"]);
+    common::git(&repo, &["checkout", "-b", "secretbranch"]);
     fs::write(repo.join(".gitignore"), ".env.secretname\n").unwrap();
-    git(&repo, &["add", ".gitignore"]);
-    git(&repo, &["commit", "-m", "secretsubject"]);
+    common::git(&repo, &["add", ".gitignore"]);
+    common::git(&repo, &["commit", "-m", "secretsubject"]);
     fs::write(repo.join(".env.secretname"), "x\n").unwrap();
     fs::write(repo.join("secretfile.txt"), "x\n").unwrap();
-    git(&repo, &["branch", "secretspare"]);
+    common::git(&repo, &["branch", "secretspare"]);
     let gone = fx.root.join("secretgone");
-    git(
+    common::git(
         &repo,
         &[
             "worktree",
@@ -303,7 +280,7 @@ fn awkward_branch_names_are_quoted_in_commands() {
     let repo = fx.local_repo(&fx.workspace.join("app"));
     let names = ["a$HOME", "b`id`", "c'd", "e;f"];
     for name in names {
-        git(&repo, &["branch", name]);
+        common::git(&repo, &["branch", name]);
     }
     let text = fx.verbose();
     for name in names {
@@ -341,10 +318,10 @@ fn a_path_that_cannot_be_printed_as_it_is_gets_no_command() {
 fn nothing_found_is_never_said_of_a_checkout_with_something_to_report() {
     let fx = Fixture::new();
     let app = fx.pushed_repo("app");
-    git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
+    common::git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
     // A second checkout of the same branch, which Git allows when forced.
     let twin = fx.workspace.join("app-twin");
-    git(
+    common::git(
         &app,
         &["worktree", "add", "-f", twin.to_str().unwrap(), "main"],
     );
@@ -384,12 +361,12 @@ fn no_status_command_is_printed_where_a_git_filter_skipped_files() {
     let fx = Fixture::new();
     let app = fx.pushed_repo("app");
     let other = fx.workspace.join("app-other");
-    git(
+    common::git(
         &app,
         &["worktree", "add", "-b", "side", other.to_str().unwrap()],
     );
     fs::write(other.join("draft.txt"), "x\n").unwrap();
-    git(&app, &["config", "filter.demo.clean", "cat"]);
+    common::git(&app, &["config", "filter.demo.clean", "cat"]);
 
     let text = fx.verbose();
     assert!(
@@ -442,7 +419,7 @@ fn verbose_stays_within_100_columns_apart_from_commands_and_footers() {
     }
     fs::write(app.join("x.log"), "x\n").unwrap();
     fs::write(app.join("draft.txt"), "x\n").unwrap();
-    git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
+    common::git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
 
     let text = fx.verbose();
     let body = text.split("\nCommands follow").next().unwrap();
@@ -493,15 +470,15 @@ fn log_commands_are_not_confused_by_files_named_like_the_revision() {
     let detached = fx.workspace.join("detached");
     let gone = fx.workspace.join("gone");
     for path in [&detached, &gone] {
-        git(
+        common::git(
             &app,
             &["worktree", "add", "--detach", path.to_str().unwrap()],
         );
     }
-    git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
-    git(&detached, &["commit", "--allow-empty", "-m", "unpushed"]);
-    git(&gone, &["commit", "--allow-empty", "-m", "unpushed"]);
-    git(&app, &["branch", "spike"]);
+    common::git(&app, &["commit", "--allow-empty", "-m", "unpushed"]);
+    common::git(&detached, &["commit", "--allow-empty", "-m", "unpushed"]);
+    common::git(&gone, &["commit", "--allow-empty", "-m", "unpushed"]);
+    common::git(&app, &["branch", "spike"]);
     let recorded = Command::new("git")
         .current_dir(&gone)
         .args(["rev-parse", "HEAD"])
@@ -535,7 +512,7 @@ fn status_commands_show_what_was_counted_whatever_the_settings() {
     }
     let empty = fx.workspace.join("empty");
     fs::create_dir(&empty).unwrap();
-    git(&empty, &["init", "-b", "main"]);
+    common::git(&empty, &["init", "-b", "main"]);
     let config = fx.root.join("person.gitconfig");
     fs::write(&config, "[status]\n\tshowUntrackedFiles = no\n").unwrap();
 

@@ -1,14 +1,11 @@
-use std::collections::BTreeMap;
 mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use walkdir::WalkDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 
@@ -17,77 +14,25 @@ const VS_BASE_CAVEAT: &str =
     "Commits shown as ahead of the base may already be squash-merged or rebased.";
 const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
 
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn git_setup_at(dir: &Path, args: &[&str], committer_unix: Option<i64>) {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Gate B6 Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Gate B6 Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(ts) = committer_unix {
-        let val = format!("{ts} +0000");
-        cmd.env("GIT_AUTHOR_DATE", &val);
-        cmd.env("GIT_COMMITTER_DATE", &val);
-    }
-    let out = cmd.output().expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn init_origin_and_clone_at(root: &Path, name: &str, ts: i64) -> (PathBuf, PathBuf) {
+    init_origin_and_clone_in(root, &root.join("workspace"), name, ts)
+}
+
+/// `origin` under `root/remotes`, cloned to `ws/<name>` with one pushed commit.
+fn init_origin_and_clone_in(root: &Path, ws: &Path, name: &str, ts: i64) -> (PathBuf, PathBuf) {
     let origin = root.join("remotes").join(format!("{name}.git"));
     fs::create_dir_all(&origin).unwrap();
-    git_setup_at(&origin, &["init", "--bare", "-b", "main"], Some(ts));
+    common::git_checked(&origin, &["init", "--bare", "-b", "main"], Some(ts));
 
-    let ws = root.join("workspace");
-    fs::create_dir_all(&ws).unwrap();
-    git_setup_at(&ws, &["clone", origin.to_str().unwrap(), name], Some(ts));
+    fs::create_dir_all(ws).unwrap();
+    common::git_checked(ws, &["clone", origin.to_str().unwrap(), name], Some(ts));
 
     let local = ws.join(name);
     fs::write(local.join("README.md"), format!("# {name}\n")).unwrap();
-    git_setup_at(&local, &["add", "README.md"], Some(ts));
-    git_setup_at(&local, &["commit", "-m", "initial commit"], Some(ts));
-    git_setup_at(&local, &["push", "-u", "origin", "main"], Some(ts));
+    common::git_checked(&local, &["add", "README.md"], Some(ts));
+    common::git_checked(&local, &["commit", "-m", "initial commit"], Some(ts));
+    common::git_checked(&local, &["push", "-u", "origin", "main"], Some(ts));
     (origin, local)
-}
-
-fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut map = BTreeMap::new();
-    for entry_res in WalkDir::new(root).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-        if entry.file_type().is_dir() {
-            map.insert(rel, "DIR".to_owned());
-            continue;
-        }
-        match fs::read(entry.path()) {
-            Ok(bytes) => {
-                let sum = Sha256::digest(&bytes);
-                map.insert(rel, format!("{sum:x}"));
-            }
-            Err(_) => {
-                map.insert(rel, "UNREADABLE".to_owned());
-            }
-        }
-    }
-    map
 }
 
 #[test]
@@ -108,7 +53,7 @@ fn ok_stores_collapse_by_default_and_expand_with_verbose() {
     let ws_s = ws.to_str().unwrap();
 
     // Default human output (B.8 short view): dirty repo in Needs a look, clean repo in Nothing found, no tables.
-    let def = run_cli(&["--color=never", ws_s]);
+    let def = common::run_cli(&["--color=never", ws_s]);
     assert_eq!(def.status.code(), Some(1));
     let def_txt = String::from_utf8_lossy(&def.stdout);
 
@@ -130,7 +75,7 @@ fn ok_stores_collapse_by_default_and_expand_with_verbose() {
     );
 
     // --verbose shows EVERY repository, including ones with nothing to report.
-    let verb = run_cli(&["--verbose", "--color=never", ws_s]);
+    let verb = common::run_cli(&["--verbose", "--color=never", ws_s]);
     assert_eq!(verb.status.code(), Some(1));
     let verb_txt = String::from_utf8_lossy(&verb.stdout);
 
@@ -163,44 +108,44 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
     // 3 clean pushed branches that are contained in origin/main and not checked out.
     for (idx, name) in ["rel/v1", "rel/v2", "rel/v3"].iter().enumerate() {
         let b_ts = ts + ((idx as i64 + 1) * 60);
-        git_setup_at(&repo, &["checkout", "-b", name], Some(b_ts));
-        git_setup_at(&repo, &["push", "-u", "origin", name], Some(b_ts));
+        common::git_checked(&repo, &["checkout", "-b", name], Some(b_ts));
+        common::git_checked(&repo, &["push", "-u", "origin", name], Some(b_ts));
     }
 
     // 1 clean pushed branch that has 1 commit ahead of origin/main (NOT contained in origin/main),
     // has upstream and is pushed, so ZERO Git findings, and not checked out.
-    git_setup_at(
+    common::git_checked(
         &repo,
         &["checkout", "-b", "feat/pushed-ahead", "main"],
         Some(ts + 300),
     );
     fs::write(repo.join("ahead.txt"), "pushed ahead\n").unwrap();
-    git_setup_at(&repo, &["add", "ahead.txt"], Some(ts + 300));
-    git_setup_at(&repo, &["commit", "-m", "pushed ahead"], Some(ts + 300));
-    git_setup_at(
+    common::git_checked(&repo, &["add", "ahead.txt"], Some(ts + 300));
+    common::git_checked(&repo, &["commit", "-m", "pushed ahead"], Some(ts + 300));
+    common::git_checked(
         &repo,
         &["push", "-u", "origin", "feat/pushed-ahead"],
         Some(ts + 300),
     );
 
     // 1 local-only branch with findings (missing upstream + outside cached remotes), not checked out.
-    git_setup_at(
+    common::git_checked(
         &repo,
         &["checkout", "-b", "feat/local-wip", "main"],
         Some(ts + 400),
     );
     fs::write(repo.join("wip.txt"), "local wip\n").unwrap();
-    git_setup_at(&repo, &["add", "wip.txt"], Some(ts + 400));
-    git_setup_at(&repo, &["commit", "-m", "local wip"], Some(ts + 400));
+    common::git_checked(&repo, &["add", "wip.txt"], Some(ts + 400));
+    common::git_checked(&repo, &["commit", "-m", "local wip"], Some(ts + 400));
 
     // Return to main (checked out in wt-01).
-    git_setup_at(&repo, &["checkout", "main"], Some(ts + 500));
+    common::git_checked(&repo, &["checkout", "main"], Some(ts + 500));
 
     let ws_s = ws.to_str().unwrap();
 
     // 1. Default without --base (B.8 short view): shows feat/local-wip (finding) on its own branch line;
     //    hides clean non-checked-out branches feat/pushed-ahead, rel/v1, rel/v2, rel/v3.
-    let def = run_cli(&["--color=never", ws_s]);
+    let def = common::run_cli(&["--color=never", ws_s]);
     assert_eq!(def.status.code(), Some(1));
     let def_txt = String::from_utf8_lossy(&def.stdout);
     assert!(
@@ -228,7 +173,7 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
 
     // 2. --verbose with --base origin/main: shows all 6 branches in full table, drops duplicated vs-base bullets,
     //    and adds single VS BASE footer caveat.
-    let with_base = run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
+    let with_base = common::run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
     assert_eq!(with_base.status.code(), Some(1));
     let base_txt = String::from_utf8_lossy(&with_base.stdout);
     assert!(
@@ -249,7 +194,7 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
     );
 
     // 3. --verbose lists all 6 branches and omits the truncation line.
-    let verb = run_cli(&["--verbose", "--color=never", ws_s]);
+    let verb = common::run_cli(&["--verbose", "--color=never", ws_s]);
     assert_eq!(verb.status.code(), Some(1));
     let verb_txt = String::from_utf8_lossy(&verb.stdout);
     for br in [
@@ -276,12 +221,12 @@ fn branch_table_truncation_respects_findings_checked_out_base_and_verbose() {
     let tmp2 = TempDir::new().unwrap();
     let ws2 = tmp2.path().join("workspace");
     let (_, det_repo) = init_origin_and_clone_at(tmp2.path(), "all-hidden", ts);
-    git_setup_at(&det_repo, &["checkout", "-b", "rel/a"], Some(ts + 60));
-    git_setup_at(&det_repo, &["push", "-u", "origin", "rel/a"], Some(ts + 60));
-    git_setup_at(&det_repo, &["checkout", "--detach", "main"], Some(ts + 120));
+    common::git_checked(&det_repo, &["checkout", "-b", "rel/a"], Some(ts + 60));
+    common::git_checked(&det_repo, &["push", "-u", "origin", "rel/a"], Some(ts + 60));
+    common::git_checked(&det_repo, &["checkout", "--detach", "main"], Some(ts + 120));
     fs::write(det_repo.join("dirty.txt"), "wip\n").unwrap();
 
-    let det_out = run_cli(&["--color=never", ws2.to_str().unwrap()]);
+    let det_out = common::run_cli(&["--color=never", ws2.to_str().unwrap()]);
     assert_eq!(det_out.status.code(), Some(1));
     let det_txt = String::from_utf8_lossy(&det_out.stdout);
     assert!(
@@ -311,7 +256,7 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     let (_, main_wt) = init_origin_and_clone_at(root, "01-paths-repo", ts);
     let nested_wt = main_wt.join(".worktrees").join("nested");
     fs::create_dir_all(nested_wt.parent().unwrap()).unwrap();
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -323,7 +268,7 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
         ],
         Some(ts + 60),
     );
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -341,13 +286,13 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     let (origin2, seed2) = init_origin_and_clone_at(root, "seed-bare", ts);
     fs::remove_dir_all(&seed2).unwrap();
     let bare_hub = ws.join("02-hub.git");
-    git_setup_at(
+    common::git_checked(
         &ws,
         &["clone", "--bare", origin2.to_str().unwrap(), "02-hub.git"],
         Some(ts),
     );
     let bare_linked = ws.join("02-hub-linked");
-    git_setup_at(
+    common::git_checked(
         &bare_hub,
         &["worktree", "add", bare_linked.to_str().unwrap(), "main"],
         Some(ts),
@@ -357,7 +302,7 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     let ws_canon = fs::canonicalize(&ws).unwrap();
     let ext_canon = fs::canonicalize(&external).unwrap();
 
-    let local = run_cli(&["--verbose", "--color=never", ws_s]);
+    let local = common::run_cli(&["--verbose", "--color=never", ws_s]);
     assert_eq!(local.status.code(), Some(2));
     let local_txt = String::from_utf8_lossy(&local.stdout);
 
@@ -377,7 +322,7 @@ fn unredacted_path_column_shows_relative_and_absolute_paths_and_omits_when_redac
     common::repo_block(&local_txt, "02-hub.git");
 
     // Redacted --verbose names no path, anywhere.
-    let redacted = run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
+    let redacted = common::run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
     assert_eq!(redacted.status.code(), Some(2));
     let red_txt = String::from_utf8_lossy(&redacted.stdout);
     for leaked in [
@@ -468,7 +413,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
     ];
 
     for (args, expected_cmd, _) in cases {
-        let out = run_cli(&args);
+        let out = common::run_cli(&args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let combined = format!("{stdout}{stderr}");
@@ -493,7 +438,7 @@ fn redacted_guidance_reconstructs_flags_without_leaking_paths_config_or_base_ref
     }
 
     // Unredacted output omits redacted guidance lines.
-    let unred = run_cli(&["--color=never", ws_s]);
+    let unred = common::run_cli(&["--color=never", ws_s]);
     let unred_txt = String::from_utf8_lossy(&unred.stdout);
     assert!(!unred_txt.contains("IDs (store-NN, wt-NN, br-NN)"));
     assert!(!unred_txt.contains(REDACTED_GUIDE));
@@ -507,16 +452,16 @@ fn schema_0_3_with_generator_json_base_removed_flags_and_zero_writes() {
     let ts = 1_700_000_000i64;
 
     let (_, repo) = init_origin_and_clone_at(root, "SECRET_SCHEMA_REPO", ts);
-    git_setup_at(&repo, &["checkout", "-b", "feat/SECRET_BR"], Some(ts + 60));
+    common::git_checked(&repo, &["checkout", "-b", "feat/SECRET_BR"], Some(ts + 60));
     fs::write(repo.join("f.txt"), "f\n").unwrap();
-    git_setup_at(&repo, &["add", "f.txt"], Some(ts + 60));
-    git_setup_at(&repo, &["commit", "-m", "feat commit"], Some(ts + 60));
+    common::git_checked(&repo, &["add", "f.txt"], Some(ts + 60));
+    common::git_checked(&repo, &["commit", "-m", "feat commit"], Some(ts + 60));
 
     let ws_s = ws.to_str().unwrap();
-    let before = snapshot_hashes(root);
+    let before = common::snapshot_hashes(root);
 
     // 1. Unredacted --json --base works unconditionally and emits schema 0.3 + generator.
-    let unred = run_cli(&["--json", "--base", "origin/main", ws_s]);
+    let unred = common::run_cli(&["--json", "--base", "origin/main", ws_s]);
     assert_eq!(unred.status.code(), Some(1));
     let v: Value = serde_json::from_slice(&unred.stdout).unwrap();
     assert_eq!(v["schema_version"], "0.3");
@@ -537,7 +482,7 @@ fn schema_0_3_with_generator_json_base_removed_flags_and_zero_writes() {
     );
 
     // 2. Redacted --json --base omits base.label, paths, and branch labels.
-    let red = run_cli(&["--json", "--redact", "--base", "origin/main", ws_s]);
+    let red = common::run_cli(&["--json", "--redact", "--base", "origin/main", ws_s]);
     assert_eq!(red.status.code(), Some(1));
     let red_str = String::from_utf8_lossy(&red.stdout);
     assert!(!red_str.contains("SECRET_SCHEMA_REPO"));
@@ -565,7 +510,7 @@ fn schema_0_3_with_generator_json_base_removed_flags_and_zero_writes() {
         vec!["--json", "--schema", "0.2", ws_s],
         vec!["--json", "--schema", "0.3", ws_s],
     ] {
-        let out = run_cli(&args);
+        let out = common::run_cli(&args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
@@ -582,7 +527,7 @@ fn schema_0_3_with_generator_json_base_removed_flags_and_zero_writes() {
 
     assert_eq!(
         before,
-        snapshot_hashes(root),
+        common::snapshot_hashes(root),
         "zero-write SHA-256 invariant violated"
     );
 }
@@ -602,21 +547,9 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     let ts = 1_700_000_000i64;
 
     // Build repo-a inside root-a with an in-root sibling and two outside-root worktrees
-    let origin_a = root.join("remotes").join("app.git");
-    fs::create_dir_all(&origin_a).unwrap();
-    git_setup_at(&origin_a, &["init", "--bare", "-b", "main"], Some(ts));
-    git_setup_at(
-        &root_a,
-        &["clone", origin_a.to_str().unwrap(), "app"],
-        Some(ts),
-    );
-    let app = root_a.join("app");
-    fs::write(app.join("README.md"), "# app\n").unwrap();
-    git_setup_at(&app, &["add", "README.md"], Some(ts));
-    git_setup_at(&app, &["commit", "-m", "init"], Some(ts));
-    git_setup_at(&app, &["push", "-u", "origin", "main"], Some(ts));
+    let (_, app) = init_origin_and_clone_in(root, &root_a, "app", ts);
     let app_sib = root_a.join("app-feature");
-    git_setup_at(
+    common::git_checked(
         &app,
         &[
             "worktree",
@@ -628,7 +561,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
         ],
         Some(ts + 60),
     );
-    git_setup_at(
+    common::git_checked(
         &app,
         &[
             "worktree",
@@ -639,7 +572,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
         ],
         Some(ts + 120),
     );
-    git_setup_at(
+    common::git_checked(
         &app,
         &[
             "worktree",
@@ -653,19 +586,16 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     fs::write(app.join("wip.txt"), "wip\n").unwrap();
 
     // Build clean repo-b inside root-b
-    let origin_b = root.join("remotes").join("lib.git");
-    fs::create_dir_all(&origin_b).unwrap();
-    git_setup_at(&origin_b, &["init", "--bare", "-b", "main"], Some(ts));
-    git_setup_at(
-        &root_b,
-        &["clone", origin_b.to_str().unwrap(), "lib"],
-        Some(ts),
-    );
-    let lib = root_b.join("lib");
-    fs::write(lib.join("README.md"), "# lib\n").unwrap();
-    git_setup_at(&lib, &["add", "README.md"], Some(ts));
-    git_setup_at(&lib, &["commit", "-m", "init"], Some(ts));
-    git_setup_at(&lib, &["push", "-u", "origin", "main"], Some(ts));
+    init_origin_and_clone_in(root, &root_b, "lib", ts);
+
+    let run_at_home = |args: &[&str]| {
+        Command::new(BIN)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .env("HOME", &fake_home)
+            .output()
+            .expect("run straytree CLI")
+    };
 
     let root_a_canon = fs::canonicalize(&root_a).unwrap();
     let root_b_canon = fs::canonicalize(&root_b).unwrap();
@@ -676,12 +606,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
 
     // 1. Single root (--verbose) with fake HOME: in-root paths relative, outside under HOME -> ~/...,
     //    outside not under HOME -> absolute canonical path.
-    let single = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--verbose", "--color=never", root_a.to_str().unwrap()])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let single = run_at_home(&["--verbose", "--color=never", root_a.to_str().unwrap()]);
     assert_eq!(single.status.code(), Some(1));
     let single_txt = String::from_utf8_lossy(&single.stdout);
     assert!(
@@ -705,12 +630,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     );
 
     // 2. Single root passed as the repo itself (--verbose): store is `.git`, main wt is `.`, sibling is outside (absolute).
-    let repo_root = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--verbose", "--color=never", app.to_str().unwrap()])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let repo_root = run_at_home(&["--verbose", "--color=never", app.to_str().unwrap()]);
     assert_eq!(repo_root.status.code(), Some(1));
     let repo_root_txt = String::from_utf8_lossy(&repo_root.stdout);
     assert!(repo_root_txt.starts_with(&format!("Straytree · {} · ", app_canon.display())));
@@ -721,17 +641,12 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     );
 
     // 3. Multiple roots (--verbose): numbered Root [1] / Root [2] headers and [1]/ / [2]/ prefixes.
-    let multi = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "--verbose",
-            "--color=never",
-            root_b.to_str().unwrap(),
-            root_a.to_str().unwrap(),
-        ])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let multi = run_at_home(&[
+        "--verbose",
+        "--color=never",
+        root_b.to_str().unwrap(),
+        root_a.to_str().unwrap(),
+    ]);
     assert_eq!(multi.status.code(), Some(1));
     let multi_txt = String::from_utf8_lossy(&multi.stdout);
     assert!(
@@ -751,18 +666,13 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     common::row(&multi_txt, "~/.codex/worktrees/ext-home");
 
     // 4. Redacted --verbose human output omits Root lines and paths completely.
-    let red = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "--verbose",
-            "--redact",
-            "--color=never",
-            root_a.to_str().unwrap(),
-            root_b.to_str().unwrap(),
-        ])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let red = run_at_home(&[
+        "--verbose",
+        "--redact",
+        "--color=never",
+        root_a.to_str().unwrap(),
+        root_b.to_str().unwrap(),
+    ]);
     assert_eq!(red.status.code(), Some(1));
     let red_txt = String::from_utf8_lossy(&red.stdout);
     assert!(!red_txt.contains("Root [1]:"));
@@ -771,12 +681,7 @@ fn human_relative_paths_single_root_multi_root_outside_home_and_json_absolute() 
     assert!(red_txt.starts_with("Straytree · 2 repos, "), "{red_txt}");
 
     // 5. Unredacted JSON output still preserves full absolute canonical paths (never relative or ~).
-    let json_out = Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--json", root_a.to_str().unwrap(), root_b.to_str().unwrap()])
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run straytree CLI");
+    let json_out = run_at_home(&["--json", root_a.to_str().unwrap(), root_b.to_str().unwrap()]);
     assert_eq!(json_out.status.code(), Some(1));
     let j: Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(

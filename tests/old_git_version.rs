@@ -14,39 +14,6 @@ use tempfile::TempDir;
 
 mod common;
 
-fn find_real_git() -> PathBuf {
-    let path_var = std::env::var_os("PATH").expect("PATH must be set");
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("git");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate git on PATH");
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(find_real_git())
-        .current_dir(dir)
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture User")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture User")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
 struct Fixture {
     _tmp: TempDir,
     root: PathBuf,
@@ -69,16 +36,16 @@ impl Fixture {
     fn add_repo(&self, name: &str) -> PathBuf {
         let origin = self.root.join("remotes").join(format!("{name}.git"));
         fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
+        common::git(&origin, &["init", "--bare", "-b", "main"]);
         let repo = self.ws.join(name);
-        git(
+        common::git(
             &self.root,
             &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
         );
         fs::write(repo.join("README.md"), format!("# {name}\n")).unwrap();
-        git(&repo, &["add", "README.md"]);
-        git(&repo, &["commit", "-m", "initial commit"]);
-        git(&repo, &["push", "-u", "origin", "main"]);
+        common::git(&repo, &["add", "README.md"]);
+        common::git(&repo, &["commit", "-m", "initial commit"]);
+        common::git(&repo, &["push", "-u", "origin", "main"]);
         repo
     }
 
@@ -92,7 +59,7 @@ impl Fixture {
         fault_action: &str,
         version_action: Option<&str>,
     ) -> (PathBuf, PathBuf) {
-        let real_git = find_real_git();
+        let real_git = common::find_real_bin("git");
         let wrapper = self.root.join(format!("git-wrapper-{name}"));
         let log_file = self.root.join(format!("version-calls-{name}.log"));
         let version_clause = match version_action {
@@ -143,7 +110,7 @@ fn old_git_with_several_repositories_explains_once_and_checks_version_once() {
     // Leave confirmed findings in two repos to verify they are retained on exit 2.
     fs::write(alpha.join("README.md"), "modified\n").unwrap();
     fs::write(gamma.join("README.md"), "stashed\n").unwrap();
-    git(&gamma, &["stash", "push", "-m", "saved work"]);
+    common::git(&gamma, &["stash", "push", "-m", "saved work"]);
 
     let (wrapper, log_file) = fx.fake_git(
         "old-2-35",
@@ -555,7 +522,7 @@ fn cli_exits_2_and_prints_old_git_message_once_across_repos() {
 
     let bin_dir = fx.root.join("fake-bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    let real_git = find_real_git();
+    let real_git = common::find_real_bin("git");
     let fake_git = bin_dir.join("git");
     let script = format!(
         "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *\" worktree list \"*) exit 129 ;;\n  *\" --version \"*) echo 'git version 2.34.1'; exit 0 ;;\nesac\nexec \"{}\" \"$@\"\n",

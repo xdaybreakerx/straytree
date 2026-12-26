@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -6,11 +5,9 @@ use std::process::{Child, Command, Output};
 use std::time::Duration;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use straytree::audit::{AuditOptions, audit_roots};
 use straytree::model::{Certainty, EvidenceCode, Finding, Report, Severity, StoreReport};
 use tempfile::TempDir;
-use walkdir::WalkDir;
 
 mod common;
 
@@ -24,84 +21,22 @@ const PLANTED_SECRETS: &[&str] = &[
     "user:tok@example.invalid",
 ];
 
-fn find_real_bin(name: &str) -> PathBuf {
-    let path_var = std::env::var_os("PATH").expect("PATH must be set");
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate `{name}` on PATH");
-}
-
-fn git_setup(dir: &Path, args: &[&str]) {
-    let out = Command::new(find_real_bin("git"))
-        .current_dir(dir)
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture User")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture User")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn init_origin_and_clone(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let origin = root.join("remotes").join(format!("{name}.git"));
     fs::create_dir_all(&origin).unwrap();
-    git_setup(&origin, &["init", "--bare", "-b", "main"]);
+    common::git_setup(&origin, &["init", "--bare", "-b", "main"]);
 
     let ws = root.join("workspace");
     fs::create_dir_all(&ws).unwrap();
-    git_setup(&ws, &["clone", origin.to_str().unwrap(), name]);
+    common::git_setup(&ws, &["clone", origin.to_str().unwrap(), name]);
 
     let local = ws.join(name);
     fs::write(local.join("README.md"), format!("# {name}\n")).unwrap();
     fs::write(local.join(".gitignore"), ".env.local\nnode_modules/\n").unwrap();
-    git_setup(&local, &["add", "README.md", ".gitignore"]);
-    git_setup(&local, &["commit", "-m", "initial commit"]);
-    git_setup(&local, &["push", "-u", "origin", "main"]);
+    common::git_setup(&local, &["add", "README.md", ".gitignore"]);
+    common::git_setup(&local, &["commit", "-m", "initial commit"]);
+    common::git_setup(&local, &["push", "-u", "origin", "main"]);
     (origin, local)
-}
-
-fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut map = BTreeMap::new();
-    for entry_res in WalkDir::new(root).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-        if entry.file_type().is_dir() {
-            map.insert(rel, "DIR".to_owned());
-            continue;
-        }
-        if entry.path_is_symlink() {
-            let target = fs::read_link(entry.path())
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            map.insert(rel, format!("SYMLINK:{target}"));
-            continue;
-        }
-        match fs::read(entry.path()) {
-            Ok(bytes) => {
-                let sum = Sha256::digest(&bytes);
-                map.insert(rel, format!("{sum:x}"));
-            }
-            Err(_) => {
-                map.insert(rel, "UNREADABLE".to_owned());
-            }
-        }
-    }
-    map
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,10 +55,6 @@ fn create_git_fault_shim(
     extra_match: Option<&str>,
     mode: FaultMode<'_>,
 ) -> PathBuf {
-    fs::create_dir_all(bin_dir).unwrap();
-    let real_git = find_real_bin("git");
-    let shim_path = bin_dir.join("git");
-
     let fault_action = match mode {
         FaultMode::Exit(code) => format!(
             "echo 'SECRET_REPO_TOKEN_991 simulated git failure on {target_subcmd}' >&2\nexit {code}"
@@ -133,53 +64,7 @@ fn create_git_fault_shim(
             format!("printf '{payload_printf}'\nexit 0")
         }
     };
-
-    let extra_cond = match extra_match {
-        Some(pat) => {
-            format!("case \"$*\" in\n    *{pat}*) matched=1 ;;\n    *) matched=0 ;;\nesac")
-        }
-        None => "matched=1".to_owned(),
-    };
-
-    let script = format!(
-        r#"#!/bin/sh
-subcmd=""
-skip_next=0
-for arg in "$@"; do
-    if [ "$skip_next" = "1" ]; then
-        skip_next=0
-        continue
-    fi
-    case "$arg" in
-        -c|-C|--git-dir|--work-tree)
-            skip_next=1
-            continue
-            ;;
-        -*)
-            continue
-            ;;
-        *)
-            subcmd="$arg"
-            break
-            ;;
-    esac
-done
-
-if [ "$subcmd" = "{target_subcmd}" ]; then
-    {extra_cond}
-    if [ "$matched" = "1" ]; then
-        {fault_action}
-    fi
-fi
-
-exec "{real_git}" "$@"
-"#,
-        real_git = real_git.display(),
-    );
-
-    common::write_script(&shim_path, script);
-    common::warm_up(&shim_path);
-    shim_path
+    common::create_git_fault_shim(bin_dir, target_subcmd, extra_match, &fault_action)
 }
 
 /// Scans with a fake Git. Only a hanging call gets the short limit.
@@ -197,20 +82,12 @@ fn audit_fault(ws: &PathBuf, git_bin: PathBuf, mode: FaultMode<'_>) -> Report {
     }
 }
 
-fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
-    let mut paths = vec![bin_dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing));
-    }
-    std::env::join_paths(paths).unwrap()
-}
-
 fn run_cli(args: &[&str], extra_path: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.args(args);
     if let Some(dir) = extra_path {
-        cmd.env("PATH", prepend_path(dir));
+        cmd.env("PATH", common::prepend_path(dir));
     }
     cmd.output().expect("run straytree CLI")
 }
@@ -232,7 +109,7 @@ fn gate_a_stash_list_failure_never_reports_false_clean_and_retains_dirty_finding
 
     // Create 1 stash in an otherwise clean checkout.
     fs::write(repo.join("README.md"), "stash change\n").unwrap();
-    git_setup(&repo, &["stash", "push", "-m", "saved wip"]);
+    common::git_setup(&repo, &["stash", "push", "-m", "saved wip"]);
 
     // 1. Control run (normal git): clean checkout with 1 stash -> review (exit 1).
     let json_ok = run_cli(&["--json", ws.to_str().unwrap()], None);
@@ -412,7 +289,7 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     // confirmed review findings are retained alongside `git_command_failed` (exit 2).
     let (_, repo) = init_origin_and_clone(root, "fault-matrix");
     fs::write(repo.join("README.md"), "stash content\n").unwrap();
-    git_setup(&repo, &["stash", "push", "-m", "shared stash"]);
+    common::git_setup(&repo, &["stash", "push", "-m", "shared stash"]);
     fs::write(repo.join("dirty.txt"), "dirty\n").unwrap();
 
     // A. Discovery (`rev-parse --git-common-dir`): exit, timeout, empty, relative, multi-line.
@@ -629,8 +506,8 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
 
     // H. Detached HEAD `rev-list --count <commit> --not --remotes`: exit, timeout, malformed ->
     //    worktree git_command_failed (exit 2), never false clean, retains dirty_worktree.
-    git_setup(&repo, &["checkout", "--detach", "HEAD"]);
-    let head = Command::new(find_real_bin("git"))
+    common::git_setup(&repo, &["checkout", "--detach", "HEAD"]);
+    let head = Command::new(common::find_real_bin("git"))
         .current_dir(&repo)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -662,6 +539,27 @@ fn gate_a_all_required_git_paths_propagate_unknown_on_failure_timeout_and_malfor
     }
 }
 
+/// A bare clone `<ws>/<bare_name>` of a fresh origin, with the fetch refspec set and fetched.
+fn bare_clone(root: &Path, ws: &Path, seed_name: &str, bare_name: &str) -> PathBuf {
+    let (origin, seed) = init_origin_and_clone(root, seed_name);
+    fs::remove_dir_all(&seed).unwrap();
+    let bare = ws.join(bare_name);
+    common::git_setup(
+        ws,
+        &["clone", "--bare", origin.to_str().unwrap(), bare_name],
+    );
+    common::git_setup(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    common::git_setup(&bare, &["fetch", "origin"]);
+    bare
+}
+
 #[test]
 fn gate_a_bare_hub_and_pure_bare_stash_handling() {
     let tmp = TempDir::new().unwrap();
@@ -671,63 +569,23 @@ fn gate_a_bare_hub_and_pure_bare_stash_handling() {
     fs::create_dir_all(&outside).unwrap();
 
     // 1. Bare hub discovered ONLY via its bare dir (linked worktree is outside scan root) with 1 stash.
-    let (origin1, seed1) = init_origin_and_clone(root, "bare-seed-1");
-    fs::remove_dir_all(&seed1).unwrap();
-    let bare1 = ws.join("01-bare-with-outside-wt.git");
-    git_setup(
-        &ws,
-        &[
-            "clone",
-            "--bare",
-            origin1.to_str().unwrap(),
-            "01-bare-with-outside-wt.git",
-        ],
-    );
-    git_setup(
-        &bare1,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    git_setup(&bare1, &["fetch", "origin"]);
+    let bare1 = bare_clone(root, &ws, "bare-seed-1", "01-bare-with-outside-wt.git");
     let ext_wt = outside.join("linked-main");
-    git_setup(
+    common::git_setup(
         &bare1,
         &["worktree", "add", ext_wt.to_str().unwrap(), "main"],
     );
-    git_setup(
+    common::git_setup(
         &ext_wt,
         &["branch", "--set-upstream-to=origin/main", "main"],
     );
     fs::write(ext_wt.join("README.md"), "stash from linked wt\n").unwrap();
-    git_setup(&ext_wt, &["stash", "push", "-m", "bare hub stash"]);
+    common::git_setup(&ext_wt, &["stash", "push", "-m", "bare hub stash"]);
 
     // 2. Pure bare repo with NO linked worktrees and NO stashes (configured fetch refspec + fetched).
-    let (origin2, seed2) = init_origin_and_clone(root, "bare-seed-2");
-    fs::remove_dir_all(&seed2).unwrap();
-    let bare2 = ws.join("02-pure-bare-clean.git");
-    git_setup(
-        &ws,
-        &[
-            "clone",
-            "--bare",
-            origin2.to_str().unwrap(),
-            "02-pure-bare-clean.git",
-        ],
-    );
-    git_setup(
-        &bare2,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    git_setup(&bare2, &["fetch", "origin"]);
-    git_setup(&bare2, &["config", "branch.main.remote", "origin"]);
-    git_setup(&bare2, &["config", "branch.main.merge", "refs/heads/main"]);
+    let bare2 = bare_clone(root, &ws, "bare-seed-2", "02-pure-bare-clean.git");
+    common::git_setup(&bare2, &["config", "branch.main.remote", "origin"]);
+    common::git_setup(&bare2, &["config", "branch.main.merge", "refs/heads/main"]);
 
     let rep = audit_roots(
         std::slice::from_ref(&ws),
@@ -766,14 +624,14 @@ fn gate_a_local_only_git_hardening_and_env_sanitization() {
     // Plant hostile repo-local config canaries.
     let canary = root.join("HARDENING_CANARY_HIT");
     let canary_cmd = format!("touch {}", canary.display());
-    git_setup(&repo, &["config", "core.fsmonitor", &canary_cmd]);
-    git_setup(&repo, &["config", "diff.external", &canary_cmd]);
-    git_setup(&repo, &["config", "core.sshCommand", &canary_cmd]);
-    git_setup(&repo, &["config", "core.pager", &canary_cmd]);
-    git_setup(&repo, &["config", "credential.helper", &canary_cmd]);
+    common::git_setup(&repo, &["config", "core.fsmonitor", &canary_cmd]);
+    common::git_setup(&repo, &["config", "diff.external", &canary_cmd]);
+    common::git_setup(&repo, &["config", "core.sshCommand", &canary_cmd]);
+    common::git_setup(&repo, &["config", "core.pager", &canary_cmd]);
+    common::git_setup(&repo, &["config", "credential.helper", &canary_cmd]);
     let hooks_dir = root.join("hostile-hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
-    git_setup(
+    common::git_setup(
         &repo,
         &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
     );
@@ -782,7 +640,7 @@ fn gate_a_local_only_git_hardening_and_env_sanitization() {
     let shim_dir = root.join("recording-bin");
     fs::create_dir_all(&shim_dir).unwrap();
     let log_file = root.join("git-invocations.log");
-    let real_git = find_real_bin("git");
+    let real_git = common::find_real_bin("git");
     let shim_path = shim_dir.join("git");
     let script = format!(
         r#"#!/bin/sh
@@ -799,7 +657,7 @@ exec "{real_git}" "$@"
     let out = Command::new(BIN)
         .env("GIT_CONFIG_GLOBAL", "/nonexistent/poison-global")
         .args(["--json", ws.to_str().unwrap()])
-        .env("PATH", prepend_path(&shim_dir))
+        .env("PATH", common::prepend_path(&shim_dir))
         .env("GIT_DIR", "/nonexistent/poison-git-dir")
         .env("GIT_WORK_TREE", "/nonexistent/poison-wt")
         .env("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=echo poison'")
@@ -867,13 +725,13 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
 
     // 2. Detached HEAD on already-pushed commit (control)
     let (_, r2) = init_origin_and_clone(root, "02-detached-clean-control");
-    git_setup(&r2, &["checkout", "--detach", "HEAD"]);
+    common::git_setup(&r2, &["checkout", "--detach", "HEAD"]);
 
     // 3. Shared store + 2 linked worktrees (1 dirty, 1 clean)
     let (_, r3) = init_origin_and_clone(root, "03-shared-store");
     let wt3_clean = workspace.join("03-shared-store-wt-clean");
     let wt3_dirty = workspace.join("03-shared-store-wt-dirty");
-    git_setup(
+    common::git_setup(
         &r3,
         &[
             "worktree",
@@ -884,8 +742,8 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
             "main",
         ],
     );
-    git_setup(&r3, &["push", "-u", "origin", "feat/clean"]);
-    git_setup(
+    common::git_setup(&r3, &["push", "-u", "origin", "feat/clean"]);
+    common::git_setup(
         &r3,
         &[
             "worktree",
@@ -901,19 +759,19 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
     // 4. Detached HEAD agent worktree with 1 local commit
     let (_, r4) = init_origin_and_clone(root, "04-detached-agent");
     let wt4 = workspace.join("04-detached-agent-wt");
-    git_setup(
+    common::git_setup(
         &r4,
         &["worktree", "add", "--detach", wt4.to_str().unwrap(), "main"],
     );
     fs::write(wt4.join("exp.py"), "print(1)\n").unwrap();
-    git_setup(&wt4, &["add", "exp.py"]);
-    git_setup(&wt4, &["commit", "-m", "detached agent commit"]);
+    common::git_setup(&wt4, &["add", "exp.py"]);
+    common::git_setup(&wt4, &["commit", "-m", "detached agent commit"]);
 
     // 5. Bare hub + linked worktree + un-checked-out local branch + missing fetch refspec
     let (origin5, seed5) = init_origin_and_clone(root, "05-bare-seed");
     fs::remove_dir_all(&seed5).unwrap();
     let bare5 = workspace.join("05-bare-hub.git");
-    git_setup(
+    common::git_setup(
         &workspace,
         &[
             "clone",
@@ -923,9 +781,9 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
         ],
     );
     let wt5 = workspace.join("05-bare-hub-main");
-    git_setup(&bare5, &["worktree", "add", wt5.to_str().unwrap(), "main"]);
+    common::git_setup(&bare5, &["worktree", "add", wt5.to_str().unwrap(), "main"]);
     let wt5_tmp = workspace.join("05-bare-hub-tmp");
-    git_setup(
+    common::git_setup(
         &bare5,
         &[
             "worktree",
@@ -937,14 +795,14 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
         ],
     );
     fs::write(wt5_tmp.join("note.txt"), "bare local commit\n").unwrap();
-    git_setup(&wt5_tmp, &["add", "note.txt"]);
-    git_setup(&wt5_tmp, &["commit", "-m", "local commit in bare hub"]);
-    git_setup(&bare5, &["worktree", "remove", wt5_tmp.to_str().unwrap()]);
+    common::git_setup(&wt5_tmp, &["add", "note.txt"]);
+    common::git_setup(&wt5_tmp, &["commit", "-m", "local commit in bare hub"]);
+    common::git_setup(&bare5, &["worktree", "remove", wt5_tmp.to_str().unwrap()]);
 
     // 6. Stale rm -rf worktree + abandoned unpushed branch
     let (_, r6) = init_origin_and_clone(root, "06-stale-wt");
     let wt6 = workspace.join("06-stale-wt-gone");
-    git_setup(
+    common::git_setup(
         &r6,
         &[
             "worktree",
@@ -956,17 +814,17 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
         ],
     );
     fs::write(wt6.join("draft.txt"), "abandoned\n").unwrap();
-    git_setup(&wt6, &["add", "draft.txt"]);
-    git_setup(&wt6, &["commit", "-m", "abandoned commit"]);
+    common::git_setup(&wt6, &["add", "draft.txt"]);
+    common::git_setup(&wt6, &["commit", "-m", "abandoned commit"]);
     fs::remove_dir_all(&wt6).unwrap();
 
     // 7. Branch with missing upstream + planted secret identifiers
     let (_, r7) = init_origin_and_clone(root, "07-SECRET_REPO_TOKEN_991");
-    git_setup(&r7, &["checkout", "-b", "secret-branch-xyz"]);
+    common::git_setup(&r7, &["checkout", "-b", "secret-branch-xyz"]);
     fs::write(r7.join("f.py"), "x = 1\n").unwrap();
-    git_setup(&r7, &["add", "f.py"]);
-    git_setup(&r7, &["commit", "-m", "PRIVATE_SUBJECT_42"]);
-    git_setup(
+    common::git_setup(&r7, &["add", "f.py"]);
+    common::git_setup(&r7, &["commit", "-m", "PRIVATE_SUBJECT_42"]);
+    common::git_setup(
         &r7,
         &[
             "remote",
@@ -979,32 +837,32 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
     // 8. Clean HEAD, 2 historical non-current branches ahead of cached remotes
     let (_, r8) = init_origin_and_clone(root, "08-historical-branches");
     for idx in [1, 2] {
-        git_setup(&r8, &["checkout", "-b", &format!("old/exp-{idx}"), "main"]);
+        common::git_setup(&r8, &["checkout", "-b", &format!("old/exp-{idx}"), "main"]);
         fs::write(r8.join(format!("exp{idx}.txt")), format!("exp {idx}\n")).unwrap();
-        git_setup(&r8, &["add", &format!("exp{idx}.txt")]);
-        git_setup(&r8, &["commit", "-m", &format!("historical {idx}")]);
+        common::git_setup(&r8, &["add", &format!("exp{idx}.txt")]);
+        common::git_setup(&r8, &["commit", "-m", &format!("historical {idx}")]);
     }
-    git_setup(&r8, &["checkout", "main"]);
+    common::git_setup(&r8, &["checkout", "main"]);
 
     // 9. 2-commit squash-merged branch onto origin/main
     let (_, r9) = init_origin_and_clone(root, "09-squash-merged");
-    git_setup(&r9, &["checkout", "-b", "feat/squashed"]);
+    common::git_setup(&r9, &["checkout", "-b", "feat/squashed"]);
     fs::write(r9.join("a.txt"), "a\n").unwrap();
-    git_setup(&r9, &["add", "a.txt"]);
-    git_setup(&r9, &["commit", "-m", "wip 1"]);
+    common::git_setup(&r9, &["add", "a.txt"]);
+    common::git_setup(&r9, &["commit", "-m", "wip 1"]);
     fs::write(r9.join("b.txt"), "b\n").unwrap();
-    git_setup(&r9, &["add", "b.txt"]);
-    git_setup(&r9, &["commit", "-m", "wip 2"]);
-    git_setup(&r9, &["checkout", "main"]);
-    git_setup(&r9, &["merge", "--squash", "feat/squashed"]);
-    git_setup(&r9, &["commit", "-m", "feat: squashed (#1)"]);
-    git_setup(&r9, &["push", "origin", "main"]);
-    git_setup(&r9, &["checkout", "feat/squashed"]);
+    common::git_setup(&r9, &["add", "b.txt"]);
+    common::git_setup(&r9, &["commit", "-m", "wip 2"]);
+    common::git_setup(&r9, &["checkout", "main"]);
+    common::git_setup(&r9, &["merge", "--squash", "feat/squashed"]);
+    common::git_setup(&r9, &["commit", "-m", "feat: squashed (#1)"]);
+    common::git_setup(&r9, &["push", "origin", "main"]);
+    common::git_setup(&r9, &["checkout", "feat/squashed"]);
 
     // 10. Shared stash across 2 linked worktrees
     let (_, r10) = init_origin_and_clone(root, "10-shared-stash");
     let wt10 = workspace.join("10-shared-stash-wt2");
-    git_setup(
+    common::git_setup(
         &r10,
         &[
             "worktree",
@@ -1015,9 +873,9 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
             "main",
         ],
     );
-    git_setup(&r10, &["push", "-u", "origin", "feat/other"]);
+    common::git_setup(&r10, &["push", "-u", "origin", "feat/other"]);
     fs::write(r10.join("README.md"), "# modified\n").unwrap();
-    git_setup(&r10, &["stash", "push", "-m", "wip stash"]);
+    common::git_setup(&r10, &["stash", "push", "-m", "wip stash"]);
 
     // 11. Ignored .env.local (planted secret) + node_modules/ in clean repo
     let (_, r11) = init_origin_and_clone(root, "11-ignored-files");
@@ -1029,7 +887,7 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
     // 12a. Out-of-root agent worktree
     let (_, r12) = init_origin_and_clone(root, "12-out-of-root-agent");
     let wt12_out = outside.join("t3-agent-wt");
-    git_setup(
+    common::git_setup(
         &r12,
         &[
             "worktree",
@@ -1040,21 +898,21 @@ fn build_14_spec_fixtures(root: &Path) -> FullMatrixFixtures {
         ],
     );
     fs::write(wt12_out.join("agent.txt"), "outside scan root\n").unwrap();
-    git_setup(&wt12_out, &["add", "agent.txt"]);
-    git_setup(&wt12_out, &["commit", "-m", "commit outside scan root"]);
+    common::git_setup(&wt12_out, &["add", "agent.txt"]);
+    common::git_setup(&wt12_out, &["commit", "-m", "commit outside scan root"]);
 
     // 12b. Unborn branch + missing remote
     let r12_unborn = workspace.join("12b-unborn-no-remote");
     fs::create_dir_all(&r12_unborn).unwrap();
-    git_setup(&r12_unborn, &["init", "-b", "main"]);
+    common::git_setup(&r12_unborn, &["init", "-b", "main"]);
 
     // 13a. Hostile .git/config
     let (_, r13) = init_origin_and_clone(root, "13-hostile-config");
     let canary = root.join("CANARY_TRIGGERED");
     let cmd = format!("touch {}", canary.display());
-    git_setup(&r13, &["config", "core.fsmonitor", &cmd]);
-    git_setup(&r13, &["config", "diff.external", &cmd]);
-    git_setup(&r13, &["config", "core.sshCommand", &cmd]);
+    common::git_setup(&r13, &["config", "core.fsmonitor", &cmd]);
+    common::git_setup(&r13, &["config", "diff.external", &cmd]);
+    common::git_setup(&r13, &["config", "core.sshCommand", &cmd]);
 
     // 13b. Locked (chmod 000) directory
     let locked_dir = workspace.join("13b-locked-dir");
@@ -1090,7 +948,7 @@ fn gate_a_full_14_fixture_matrix_invariants_and_redaction() {
     let root = tmp.path();
     let mut fx = build_14_spec_fixtures(root);
 
-    let before = snapshot_hashes(root);
+    let before = common::snapshot_hashes(root);
 
     // Run unredacted library audit to inspect every fixture independently by store path.
     let rep = audit_roots(
@@ -1150,7 +1008,7 @@ fn gate_a_full_14_fixture_matrix_invariants_and_redaction() {
         None,
     );
 
-    let after = snapshot_hashes(root);
+    let after = common::snapshot_hashes(root);
 
     // Clean up child & permissions before assertions so TempDir cleanup always succeeds.
     let _ = fx.live_child.kill();
@@ -1438,7 +1296,7 @@ fn configured_filters_skip_status_without_executing_a_driver() {
     let marker = tmp.path().join("filter-executed");
     fs::write(repo.join(".gitattributes"), "*.md filter=fixture\n").unwrap();
     fs::write(repo.join("README.md"), "modified tracked content\n").unwrap();
-    git_setup(
+    common::git_setup(
         &repo,
         &[
             "config",

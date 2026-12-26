@@ -4,6 +4,8 @@
 
 mod common;
 
+use common::Fixture;
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
@@ -14,89 +16,14 @@ use std::time::{Duration, Instant};
 use straytree::audit::{AuditOptions, audit_roots};
 use straytree::model::{Report, WorktreeReport};
 use straytree::render::render_human_report;
-use tempfile::TempDir;
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "maintenance.auto=false"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture User")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture User")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-/// `workspace/app`, pushed to an origin outside the workspace.
-struct Fixture {
-    _tmp: TempDir,
-    root: PathBuf,
-    ws: PathBuf,
-    app: PathBuf,
-}
 
 impl Fixture {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let ws = root.join("workspace");
-        let app = ws.join("app");
-        let origin = root.join("origin.git");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
-        );
-        fs::write(app.join("README.md"), "hello\n").unwrap();
-        git(&app, &["add", "README.md"]);
-        git(&app, &["commit", "-m", "first"]);
-        git(&app, &["push", "-u", "origin", "main"]);
-        Self {
-            _tmp: tmp,
-            root,
-            ws,
-            app,
-        }
-    }
-
-    /// Adds `workspace/<name>`, on a new branch of that name or detached.
-    fn add_worktree(&self, name: &str, detached: bool) -> PathBuf {
-        let path = self.ws.join(name);
-        let at = path.to_str().unwrap();
-        if detached {
-            git(&self.app, &["worktree", "add", "--detach", at]);
-        } else {
-            git(&self.app, &["worktree", "add", "-b", name, at]);
-        }
-        path
-    }
-
     /// Moves a folder by hand, leaving Git's registration behind.
     fn mv(&self, from: &Path, to: &str) -> PathBuf {
         let to = self.root.join(to);
         fs::create_dir_all(to.parent().unwrap()).unwrap();
         fs::rename(from, &to).unwrap();
         to
-    }
-
-    fn scan(&self) -> Report {
-        self.scan_with(AuditOptions::default())
-    }
-
-    fn scan_with(&self, opts: AuditOptions) -> Report {
-        audit_roots(std::slice::from_ref(&self.ws), &opts)
     }
 }
 
@@ -236,7 +163,7 @@ fn recorded_values_that_no_longer_exist_are_omitted_without_a_new_failure() {
     let live = fx.add_worktree("live", false);
     fs::remove_dir_all(&branch).unwrap();
     fs::remove_dir_all(&commit).unwrap();
-    git(&fx.app, &["update-ref", "-d", "refs/heads/branch-gone"]);
+    common::git(&fx.app, &["update-ref", "-d", "refs/heads/branch-gone"]);
     fs::write(
         fx.app.join(".git/worktrees/commit-gone/HEAD"),
         format!("{}\n", "1".repeat(40)),
@@ -263,9 +190,9 @@ fn failed_check_of_a_recorded_commit_is_reported_not_read_as_deleted() {
     let fx = Fixture::new();
     let gone = fx.add_worktree("gone", true);
     fs::write(gone.join("work.txt"), "work\n").unwrap();
-    git(&gone, &["add", "work.txt"]);
-    git(&gone, &["commit", "-m", "only here"]);
-    let oid = git(&gone, &["rev-parse", "HEAD"]);
+    common::git(&gone, &["add", "work.txt"]);
+    common::git(&gone, &["commit", "-m", "only here"]);
+    let oid = common::git(&gone, &["rev-parse", "HEAD"]);
     fs::remove_dir_all(&gone).unwrap();
 
     // Both the existence check and the timestamp read must report their failures.
@@ -299,7 +226,7 @@ fn failed_check_of_a_recorded_commit_is_reported_not_read_as_deleted() {
 fn moved_orphan_worktree_keeps_its_unborn_head() {
     let fx = Fixture::new();
     let old = fx.ws.join("orphan");
-    git(
+    common::git(
         &fx.app,
         &[
             "worktree",
@@ -419,7 +346,7 @@ fn registration_with_a_relative_path_is_linked() {
     let registration = fx.app.join(".git/worktrees/feature/gitdir");
     fs::write(&registration, "../../../../feature/.git\n").unwrap();
     // Older Git cannot read relative registrations.
-    if !git(&fx.app, &["worktree", "list"]).contains(old.to_str().unwrap()) {
+    if !common::git(&fx.app, &["worktree", "list"]).contains(old.to_str().unwrap()) {
         return;
     }
     let new = fx.mv(&old, "workspace/moved");
@@ -432,7 +359,7 @@ fn redacted_reports_link_by_id_and_leak_nothing() {
     let fx = Fixture::new();
     let old = fx.add_worktree("private-branch", false);
     fx.mv(&old, "workspace/private-folder");
-    let oid = git(&fx.app, &["rev-parse", "HEAD"]);
+    let oid = common::git(&fx.app, &["rev-parse", "HEAD"]);
 
     let report = fx.scan_with(AuditOptions {
         redact: true,
@@ -559,11 +486,11 @@ fn a_move_is_linked_with_other_repositories_inside_and_around_it() {
     let new = fx.mv(&old, "workspace/moved");
     let nested = new.join("nested");
     fs::create_dir(&nested).unwrap();
-    git(&nested, &["init", "-b", "main"]);
+    common::git(&nested, &["init", "-b", "main"]);
     // The workspace is inside another repository, which tracks a file there.
-    git(&fx.root, &["init", "-b", "main"]);
+    common::git(&fx.root, &["init", "-b", "main"]);
     fs::write(fx.ws.join("notes.txt"), "notes\n").unwrap();
-    git(&fx.root, &["add", "workspace/notes.txt"]);
+    common::git(&fx.root, &["add", "workspace/notes.txt"]);
 
     let report = fx.scan();
     let entries: Vec<&WorktreeReport> = report.stores.iter().flat_map(|st| &st.worktrees).collect();
@@ -655,7 +582,7 @@ fn unresolved_folder_that_cannot_claim_the_registration_keeps_the_link() {
     let new = fx.mv(&old, "workspace/moved");
     let unrelated = fx.ws.join("unrelated");
     fs::create_dir(&unrelated).unwrap();
-    git(&unrelated, &["init", "-b", "main"]);
+    common::git(&unrelated, &["init", "-b", "main"]);
 
     let report = fx.scan_with(AuditOptions {
         git_bin: Some(git_failing_to_resolve(&fx, "unrelated")),
@@ -792,10 +719,10 @@ fn pointer_file_of_the_largest_size_git_accepts_is_a_claimant() {
 fn other_repository(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
     let repo = fx.ws.join(name);
     fs::create_dir(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["commit", "--allow-empty", "-m", "first"]);
+    common::git(&repo, &["init", "-b", "main"]);
+    common::git(&repo, &["commit", "--allow-empty", "-m", "first"]);
     let outside = fx.root.join(format!("{name}-outside"));
-    git(
+    common::git(
         &repo,
         &["worktree", "add", "-b", "side", outside.to_str().unwrap()],
     );
@@ -839,9 +766,9 @@ fn claim_from_a_submodule_outside_the_scan_root_prevents_the_link() {
     let (repo, outside) = other_repository(&fx, "zzz");
     let source = fx.root.join("source");
     fs::create_dir(&source).unwrap();
-    git(&source, &["init", "-b", "main"]);
-    git(&source, &["commit", "--allow-empty", "-m", "first"]);
-    git(
+    common::git(&source, &["init", "-b", "main"]);
+    common::git(&source, &["commit", "--allow-empty", "-m", "first"]);
+    common::git(
         &outside,
         &[
             "-c",
@@ -852,7 +779,7 @@ fn claim_from_a_submodule_outside_the_scan_root_prevents_the_link() {
             "sub",
         ],
     );
-    git(&outside, &["commit", "-m", "add submodule"]);
+    common::git(&outside, &["commit", "-m", "add submodule"]);
     assert!(repo.exists());
     fs::copy(new.join(".git"), outside.join("sub/.git")).unwrap();
 
@@ -867,7 +794,7 @@ fn claim_from_the_checkout_around_a_scan_root_prevents_the_link() {
     let around = fx.root.join("around");
     let inner = around.join("inner");
     fs::create_dir_all(inner.join("repo")).unwrap();
-    git(&inner.join("repo"), &["init", "-b", "main"]);
+    common::git(&inner.join("repo"), &["init", "-b", "main"]);
     fs::copy(new.join(".git"), around.join(".git")).unwrap();
 
     assert_no_link_whatever_the_jobs(&[fx.ws.clone(), inner]);

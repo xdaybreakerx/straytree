@@ -5,110 +5,17 @@
 
 mod common;
 
+use common::damaged::*;
+use common::one_line;
+
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
-
-/// Restores permissions on drop so `TempDir` cleanup always succeeds even if a test fails.
-struct PermissionGuard {
-    path: PathBuf,
-    mode: u32,
-}
-
-impl PermissionGuard {
-    fn set(path: &Path, new_mode: u32, restore_mode: u32) -> Self {
-        fs::set_permissions(path, fs::Permissions::from_mode(new_mode)).unwrap();
-        Self {
-            path: path.to_path_buf(),
-            mode: restore_mode,
-        }
-    }
-}
-
-impl Drop for PermissionGuard {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture User")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture User")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-struct CliRun {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_cli(ws: &Path, extra_args: &[&str]) -> CliRun {
-    let out = Command::new(env!("CARGO_BIN_EXE_straytree"))
-        .arg("--color=never")
-        .args(extra_args)
-        .arg(ws)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("spawn straytree");
-    CliRun {
-        code: out.status.code().expect("exit code"),
-        stdout: String::from_utf8(out.stdout).expect("utf8 stdout"),
-        stderr: String::from_utf8(out.stderr).expect("utf8 stderr"),
-    }
-}
-
-fn run_json(ws: &Path, extra_args: &[&str]) -> (i32, Value) {
-    let mut args = vec!["--json"];
-    args.extend_from_slice(extra_args);
-    let res = run_cli(ws, &args);
-    assert!(
-        !res.stdout.is_empty(),
-        "empty stdout (exit {}): stderr={}",
-        res.code,
-        res.stderr
-    );
-    let json: Value = serde_json::from_str(&res.stdout)
-        .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", res.stdout));
-    assert_eq!(
-        Some(res.code as i64),
-        json["exit_code"].as_i64(),
-        "process exit {} != report.exit_code {}: {}",
-        res.code,
-        json["exit_code"],
-        res.stdout
-    );
-    assert_eq!(json["schema_version"], "0.3");
-    assert_eq!(json["mode"], "read_only_local");
-    (res.code, json)
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 fn assert_safe_human_wording(text: &str) {
     let lower = text.to_lowercase();
@@ -128,26 +35,37 @@ fn assert_safe_human_wording(text: &str) {
     }
 }
 
-fn all_findings(json: &Value) -> Vec<&Value> {
-    let mut out = Vec::new();
-    if let Some(errs) = json["unscoped_errors"].as_array() {
-        out.extend(errs);
-    }
-    if let Some(stores) = json["stores"].as_array() {
-        for st in stores {
-            if let Some(fs) = st["findings"].as_array() {
-                out.extend(fs);
-            }
-            if let Some(wts) = st["worktrees"].as_array() {
-                for wt in wts {
-                    if let Some(fs) = wt["findings"].as_array() {
-                        out.extend(fs);
-                    }
-                }
-            }
+/// Both views exit 2, use safe wording and name `record` and `phrase` (the long view with its
+/// wrapping undone). Returns the short view.
+fn assert_human_reports(ws: &Path, record: &str, phrase: &str, label: &str) -> String {
+    let short = run_cli(ws, &[]);
+    assert_eq!(short.code, 2, "{label}");
+    assert_safe_human_wording(&short.stdout);
+    let verbose = run_cli(ws, &["--verbose"]);
+    assert_eq!(verbose.code, 2, "{label}");
+    assert_safe_human_wording(&verbose.stdout);
+    for (view, text) in [
+        ("short", short.stdout.clone()),
+        ("verbose", one_line(&verbose.stdout)),
+    ] {
+        for needle in [record, phrase] {
+            assert!(
+                text.contains(needle),
+                "{label} {view} missing `{needle}`:\n{text}"
+            );
         }
     }
-    out
+    short.stdout
+}
+
+/// The entry for the worktree at `path` in the first store.
+fn worktree_entry<'a>(json: &'a Value, path: &Path) -> &'a Value {
+    json["stores"][0]["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["path"].as_str() == path.to_str())
+        .unwrap_or_else(|| panic!("{path:?} missing: {json}"))
 }
 
 fn record_check_findings(findings: &[Value]) -> Vec<&Value> {
@@ -157,64 +75,6 @@ fn record_check_findings(findings: &[Value]) -> Vec<&Value> {
             f["code"] == "git_command_failed" && f["failure_context"] == "worktree_record_check"
         })
         .collect()
-}
-
-struct Fixture {
-    _tmp: TempDir,
-    root: PathBuf,
-    ws: PathBuf,
-    app: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let ws = root.join("workspace");
-        let app = ws.join("app");
-        let origin = root.join("origin.git");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
-        );
-        fs::write(app.join("README.md"), "hello\n").unwrap();
-        git(&app, &["add", "README.md"]);
-        git(&app, &["commit", "-m", "first"]);
-        git(&app, &["push", "-u", "origin", "main"]);
-        Self {
-            _tmp: tmp,
-            root,
-            ws,
-            app,
-        }
-    }
-
-    fn add_detached_worktree(&self, path: &Path) -> PathBuf {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        git(
-            &self.app,
-            &["worktree", "add", "--detach", path.to_str().unwrap()],
-        );
-        fs::write(path.join("work.txt"), "unpushed\n").unwrap();
-        git(path, &["add", "work.txt"]);
-        git(path, &["commit", "-m", "unpushed detached commit"]);
-        path.to_path_buf()
-    }
-
-    fn add_branch_worktree(&self, name: &str, path: &Path) -> PathBuf {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        git(
-            &self.app,
-            &["worktree", "add", "-b", name, path.to_str().unwrap()],
-        );
-        fs::write(path.join("branch.txt"), "branch work\n").unwrap();
-        git(path, &["add", "branch.txt"]);
-        git(path, &["commit", "-m", "unpushed branch commit"]);
-        path.to_path_buf()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -365,48 +225,19 @@ fn damaged_head_with_missing_folder_exits_2_and_keeps_stale_finding() {
             assert_eq!(rec[0]["worktree_record"], head_path.to_str().unwrap());
         }
 
-        let short = run_cli(&fx.ws, &[]);
-        assert_eq!(short.code, 2, "HEAD {}", damage.label());
-        assert_safe_human_wording(&short.stdout);
-        assert!(
-            short.stdout.contains("app/.git/worktrees/wt1/HEAD"),
-            "HEAD {} short missing record path:\n{}",
-            damage.label(),
-            short.stdout
-        );
-        assert!(
-            short.stdout.contains("commit could not be read"),
-            "HEAD {} short missing commit message:\n{}",
-            damage.label(),
-            short.stdout
+        let short = assert_human_reports(
+            &fx.ws,
+            "app/.git/worktrees/wt1/HEAD",
+            "commit could not be read",
+            &format!("HEAD {}", damage.label()),
         );
         if wt_entry.is_some() {
             assert!(
-                short
-                    .stdout
-                    .contains("worktree folder missing (stale registration)"),
-                "HEAD {} short missing stale phrase:\n{}",
-                damage.label(),
-                short.stdout
+                short.contains("worktree folder missing (stale registration)"),
+                "HEAD {} short missing stale phrase:\n{short}",
+                damage.label()
             );
         }
-
-        let verbose = run_cli(&fx.ws, &["--verbose"]);
-        assert_eq!(verbose.code, 2, "HEAD {}", damage.label());
-        assert_safe_human_wording(&verbose.stdout);
-        let verbose_flat = one_line(&verbose.stdout);
-        assert!(
-            verbose_flat.contains("app/.git/worktrees/wt1/HEAD"),
-            "HEAD {} verbose missing record path:\n{}",
-            damage.label(),
-            verbose.stdout
-        );
-        assert!(
-            verbose_flat.contains("commit could not be read"),
-            "HEAD {} verbose missing commit message:\n{}",
-            damage.label(),
-            verbose.stdout
-        );
     }
 }
 
@@ -446,32 +277,11 @@ fn damaged_head_with_present_folder_exits_2_and_reports_record() {
             assert_eq!(rec[0]["worktree_record"], head_path.to_str().unwrap());
         }
 
-        let short = run_cli(&fx.ws, &[]);
-        assert_eq!(short.code, 2);
-        assert_safe_human_wording(&short.stdout);
-        assert!(
-            short.stdout.contains("app/.git/worktrees/wt1/HEAD"),
-            "present HEAD {} short:\n{}",
-            damage.label(),
-            short.stdout
-        );
-        assert!(short.stdout.contains("commit could not be read"));
-
-        let verbose = run_cli(&fx.ws, &["--verbose"]);
-        assert_eq!(verbose.code, 2);
-        assert_safe_human_wording(&verbose.stdout);
-        let verbose_flat = one_line(&verbose.stdout);
-        assert!(
-            verbose_flat.contains("app/.git/worktrees/wt1/HEAD"),
-            "present HEAD {} verbose:\n{}",
-            damage.label(),
-            verbose.stdout
-        );
-        assert!(
-            verbose_flat.contains("commit could not be read"),
-            "present HEAD {} verbose:\n{}",
-            damage.label(),
-            verbose.stdout
+        assert_human_reports(
+            &fx.ws,
+            "app/.git/worktrees/wt1/HEAD",
+            "commit could not be read",
+            &format!("present HEAD {}", damage.label()),
         );
     }
 }
@@ -498,25 +308,11 @@ fn damaged_gitdir_reports_when_folder_missing_or_outside_and_stays_quiet_when_re
             assert_eq!(rec.len(), 1, "gitdir {} missing: {store}", damage.label());
             assert_eq!(rec[0]["worktree_record"], gitdir_path.to_str().unwrap());
 
-            let short = run_cli(&fx.ws, &[]);
-            assert_eq!(short.code, 2);
-            assert_safe_human_wording(&short.stdout);
-            assert!(
-                short.stdout.contains("app/.git/worktrees/wt1/gitdir"),
-                "gitdir {} missing short:\n{}",
-                damage.label(),
-                short.stdout
-            );
-            assert!(short.stdout.contains("commit could not be read"));
-
-            let verbose = run_cli(&fx.ws, &["--verbose"]);
-            assert_eq!(verbose.code, 2);
-            assert_safe_human_wording(&verbose.stdout);
-            assert!(
-                verbose.stdout.contains("app/.git/worktrees/wt1/gitdir"),
-                "gitdir {} missing verbose:\n{}",
-                damage.label(),
-                verbose.stdout
+            assert_human_reports(
+                &fx.ws,
+                "app/.git/worktrees/wt1/gitdir",
+                "commit could not be read",
+                &format!("gitdir {} missing", damage.label()),
             );
         }
 
@@ -565,14 +361,7 @@ fn damaged_gitdir_reports_when_folder_missing_or_outside_and_stays_quiet_when_re
                 damage.label()
             );
 
-            let wt_entry = json["stores"][0]["worktrees"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|w| w["path"].as_str() == wt.to_str())
-                .unwrap_or_else(|| {
-                    panic!("wt1 missing for gitdir {} inside: {json}", damage.label())
-                });
+            let wt_entry = worktree_entry(&json, &wt);
             assert!(
                 wt_entry["findings"]
                     .as_array()
@@ -607,33 +396,11 @@ fn unreadable_worktrees_dir_exits_2_and_names_directory() {
         assert_eq!(rec.len(), 1, "mode {mode:o}: {store}");
         assert_eq!(rec[0]["worktree_record"], wt_dir.to_str().unwrap());
 
-        let short = run_cli(&fx.ws, &[]);
-        assert_eq!(short.code, 2);
-        assert_safe_human_wording(&short.stdout);
-        assert!(
-            short.stdout.contains("app/.git/worktrees"),
-            "mode {mode:o} short:\n{}",
-            short.stdout
-        );
-        assert!(
-            short.stdout.contains("commits could not be read"),
-            "mode {mode:o} short:\n{}",
-            short.stdout
-        );
-
-        let verbose = run_cli(&fx.ws, &["--verbose"]);
-        assert_eq!(verbose.code, 2);
-        assert_safe_human_wording(&verbose.stdout);
-        let verbose_flat = one_line(&verbose.stdout);
-        assert!(
-            verbose_flat.contains("app/.git/worktrees"),
-            "mode {mode:o} verbose:\n{}",
-            verbose.stdout
-        );
-        assert!(
-            verbose_flat.contains("commits could not be read"),
-            "mode {mode:o} verbose:\n{}",
-            verbose.stdout
+        assert_human_reports(
+            &fx.ws,
+            "app/.git/worktrees",
+            "commits could not be read",
+            &format!("mode {mode:o}"),
         );
     }
 }
@@ -690,12 +457,7 @@ fn several_damaged_records_are_reported_deterministically_across_jobs() {
     );
 
     // Worktree-level damaged HEAD is reported on `m-empty-head`.
-    let m_entry = json1["stores"][0]["worktrees"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["path"].as_str() == wt_m.to_str())
-        .unwrap();
+    let m_entry = worktree_entry(&json1, &wt_m);
     let m_recs = record_check_findings(m_entry["findings"].as_array().unwrap());
     assert_eq!(m_recs.len(), 1);
     assert_eq!(
@@ -741,12 +503,7 @@ fn healthy_worktree_unpushed_commits_are_preserved_next_to_damaged_record() {
     assert_eq!(store["status"], "unknown");
 
     // Healthy detached worktree still reports its unpushed commit.
-    let detached_entry = store["worktrees"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["path"].as_str() == healthy_detached.to_str())
-        .unwrap();
+    let detached_entry = worktree_entry(&json, &healthy_detached);
     assert!(
         detached_entry["findings"]
             .as_array()
@@ -780,12 +537,7 @@ fn healthy_worktree_unpushed_commits_are_preserved_next_to_damaged_record() {
         record_check_findings(store["findings"].as_array().unwrap()).len(),
         1
     );
-    let broken_entry = store["worktrees"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["path"].as_str() == broken_head.to_str())
-        .unwrap();
+    let broken_entry = worktree_entry(&json, &broken_head);
     assert_eq!(
         record_check_findings(broken_entry["findings"].as_array().unwrap()).len(),
         1
@@ -872,12 +624,7 @@ fn bare_repository_with_linked_worktrees_reports_damaged_records() {
         store_recs[0]["worktree_record"],
         hub.join("worktrees/wt-gitdir/gitdir").to_str().unwrap()
     );
-    let wt_entry = store["worktrees"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["path"].as_str() == wt_head.to_str())
-        .unwrap();
+    let wt_entry = worktree_entry(&json, &wt_head);
     let wt_recs = record_check_findings(wt_entry["findings"].as_array().unwrap());
     assert_eq!(wt_recs.len(), 1, "{wt_entry}");
     assert_eq!(
@@ -998,17 +745,10 @@ fn real_orphan_worktree_keeps_unborn_head_while_damaged_head_exits_2() {
     let (code, json) = run_json(&fx.ws, &[]);
     assert_eq!(code, 1, "real orphans must not exit 2: {json}");
     assert_eq!(json["collectors"]["git"], "completed");
-    let wts = json["stores"][0]["worktrees"].as_array().unwrap();
-    let del_entry = wts
-        .iter()
-        .find(|w| w["path"].as_str() == orphan_deleted.to_str())
-        .unwrap();
+    let del_entry = worktree_entry(&json, &orphan_deleted);
     assert_eq!(del_entry["head"]["kind"], "unborn", "{del_entry}");
     assert_eq!(del_entry["findings"].as_array().unwrap().len(), 1);
-    let moved_entry = wts
-        .iter()
-        .find(|w| w["path"].as_str() == orphan_moved_old.to_str())
-        .unwrap();
+    let moved_entry = worktree_entry(&json, &orphan_moved_old);
     assert_eq!(moved_entry["head"]["kind"], "unborn", "{moved_entry}");
     assert!(moved_entry.get("moved_to").is_some(), "{moved_entry}");
 
@@ -1019,21 +759,14 @@ fn real_orphan_worktree_keeps_unborn_head_while_damaged_head_exits_2() {
 
     let (code, json) = run_json(&fx.ws, &[]);
     assert_eq!(code, 2, "{json}");
-    let wts = json["stores"][0]["worktrees"].as_array().unwrap();
-    let damaged_entry = wts
-        .iter()
-        .find(|w| w["path"].as_str() == damaged.to_str())
-        .unwrap();
+    let damaged_entry = worktree_entry(&json, &damaged);
     assert!(damaged_entry.get("head").is_none(), "{damaged_entry}");
     assert_eq!(
         record_check_findings(damaged_entry["findings"].as_array().unwrap()).len(),
         1
     );
     // Real orphan stays unborn and error-free.
-    let del_entry = wts
-        .iter()
-        .find(|w| w["path"].as_str() == orphan_deleted.to_str())
-        .unwrap();
+    let del_entry = worktree_entry(&json, &orphan_deleted);
     assert_eq!(del_entry["head"]["kind"], "unborn", "{del_entry}");
     assert!(record_check_findings(del_entry["findings"].as_array().unwrap()).is_empty());
 }
@@ -1088,12 +821,7 @@ fn unreadable_branch_of_a_missing_worktree_is_not_blamed_on_its_record() {
         .iter()
         .find(|b| b["label"] == "feat")
         .unwrap();
-    let entry = store["worktrees"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["path"].as_str() == wt.to_str())
-        .unwrap();
+    let entry = worktree_entry(&json, &wt);
     assert_eq!(entry["head"]["kind"], "branch", "{entry}");
     assert_eq!(entry["head"]["branch_id"], feat["branch_id"], "{entry}");
     let wt_findings = entry["findings"].as_array().unwrap();
@@ -1124,18 +852,13 @@ fn damaged_head_of_the_main_checkout_is_named_and_not_called_unborn() {
 
     let (code, json) = run_json(&fx.ws, &[]);
     assert_eq!(code, 2, "{json}");
-    let entries = json["stores"][0]["worktrees"].as_array().unwrap();
-    let entry = |path: &Path| {
-        let found = entries.iter().find(|w| w["path"].as_str() == path.to_str());
-        found.unwrap_or_else(|| panic!("{path:?} missing: {json}"))
-    };
-    let main = entry(&fx.app);
+    let main = worktree_entry(&json, &fx.app);
     assert!(main.get("head").is_none(), "{main}");
     let rec = record_check_findings(main["findings"].as_array().unwrap());
     assert_eq!(rec.len(), 1, "{main}");
     assert_eq!(rec[0]["worktree_record"], head_path.to_str().unwrap());
     assert!(
-        entry(&linked)["findings"]
+        worktree_entry(&json, &linked)["findings"]
             .as_array()
             .unwrap()
             .iter()

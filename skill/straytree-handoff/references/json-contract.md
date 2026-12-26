@@ -132,7 +132,7 @@ Clones and submodules inside a checkout are separate `stores[]` entries. A submo
 - **Under `--redact`:** `store.path` and `worktree.path` are omitted; raw remote URLs, commit subjects, raw stderr, process CLI arguments, and file contents are never emitted. Executable basenames (`command`), counts, byte sizes, `outside_scan_root`, `last_fetch_age_days`, `code`, `severity`, `certainty`, and generic `next_check` strings are retained.
 ## Branch, dirty, failure, tip and base fields
 
-`bench/gate_b4.py` checks these against the real CLI.
+The Rust tests check these against the real CLI, and `bench/gate_b4.py` checks a failed base comparison.
 
 | Location | Key | Meaning |
 | :--- | :--- | :--- |

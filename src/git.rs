@@ -179,15 +179,7 @@ struct StatusConfig {
 
 impl GitRunner {
     pub fn new(timeout: Duration) -> Self {
-        Self {
-            timeout,
-            git_bin: PathBuf::from("git"),
-            user_excludes_file: None,
-            worktree_override_dir: None,
-            inspected: Arc::default(),
-            possible_old_git: Arc::default(),
-            git_version: Arc::default(),
-        }
+        Self::with_git_bin(timeout, PathBuf::from("git"))
     }
 
     pub fn with_git_bin(timeout: Duration, git_bin: PathBuf) -> Self {
@@ -487,7 +479,7 @@ pub fn parse_git_version(out: &[u8]) -> Result<GitVersion, GitError> {
     let token = rest
         .split_whitespace()
         .next()
-        .filter(|tok| !tok.is_empty() && rest.starts_with(tok))
+        .filter(|tok| rest.starts_with(tok))
         .ok_or(GitError::MalformedOutput("empty git version token"))?;
 
     fn take_digits(s: &str) -> Result<(u32, &str), GitError> {
@@ -606,64 +598,60 @@ pub fn parse_absolute_dir(out: &[u8]) -> Result<PathBuf, GitError> {
     Ok(canonical_path(&path))
 }
 
-/// Parses `git remote`. Empty output is legitimate (no configured remotes).
-pub fn parse_remotes(out: &[u8]) -> Result<Vec<String>, GitError> {
+/// The text of one command's output, without its final newline.
+fn text_body(out: &[u8]) -> Result<&str, GitError> {
+    if out.contains(&0) {
+        return Err(GitError::MalformedOutput("NUL byte in git output"));
+    }
+    let text =
+        std::str::from_utf8(out).map_err(|_| GitError::MalformedOutput("non-UTF-8 git output"))?;
+    Ok(text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text))
+}
+
+/// One value per line, none empty or holding whitespace or control characters.
+/// Empty output is legitimate (nothing is configured).
+fn token_lines(
+    out: &[u8],
+    blank: &'static str,
+    invalid: &'static str,
+) -> Result<Vec<String>, GitError> {
     if out.is_empty() {
         return Ok(Vec::new());
     }
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in git remote output"));
-    }
-    let text = std::str::from_utf8(out)
-        .map_err(|_| GitError::MalformedOutput("non-UTF-8 git remote output"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
+    let body = text_body(out)?;
     if body.is_empty() {
-        return Err(GitError::MalformedOutput("blank line in git remote output"));
+        return Err(GitError::MalformedOutput(blank));
     }
-    let mut remotes = Vec::new();
+    let mut values = Vec::new();
     for raw_line in body.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() || line.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(GitError::MalformedOutput("invalid remote name"));
+            return Err(GitError::MalformedOutput(invalid));
         }
-        remotes.push(line.to_owned());
+        values.push(line.to_owned());
     }
-    Ok(remotes)
+    Ok(values)
+}
+
+/// Parses `git remote`. Empty output is legitimate (no configured remotes).
+pub fn parse_remotes(out: &[u8]) -> Result<Vec<String>, GitError> {
+    token_lines(
+        out,
+        "blank line in git remote output",
+        "invalid remote name",
+    )
 }
 
 /// Parses `git config --get-all remote.<name>.fetch` on exit 0.
 pub fn parse_fetch_refspecs(out: &[u8]) -> Result<Vec<String>, GitError> {
-    if out.is_empty() {
-        return Ok(Vec::new());
-    }
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput(
-            "NUL byte in fetch refspec output",
-        ));
-    }
-    let text = std::str::from_utf8(out)
-        .map_err(|_| GitError::MalformedOutput("non-UTF-8 fetch refspec output"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    if body.is_empty() {
-        return Err(GitError::MalformedOutput(
-            "blank line in fetch refspec output",
-        ));
-    }
-    let mut specs = Vec::new();
-    for raw_line in body.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() || line.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(GitError::MalformedOutput("invalid fetch refspec value"));
-        }
-        specs.push(line.to_owned());
-    }
-    Ok(specs)
+    token_lines(
+        out,
+        "blank line in fetch refspec output",
+        "invalid fetch refspec value",
+    )
 }
 
 /// Parses `git stash list`. Empty output is legitimate (0 stashes).
@@ -729,32 +717,10 @@ fn parse_unix_timestamp_str(s: &str) -> Result<i64, GitError> {
         .map_err(|_| GitError::MalformedOutput("unix timestamp overflow"))
 }
 
-/// Parses `git log -1 --format=%ct HEAD` output. Must be a single integer Unix timestamp line.
-pub fn parse_unix_timestamp(out: &[u8]) -> Result<i64, GitError> {
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in unix timestamp"));
-    }
-    let text = std::str::from_utf8(out)
-        .map_err(|_| GitError::MalformedOutput("non-UTF-8 unix timestamp"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    parse_unix_timestamp_str(body)
-}
-
 /// Parses batched `git log --no-walk --format=%H%x09%ct <oids...> --` output.
 /// Must contain at least one `<oid>\t<unix_ts>` line with 40- or 64-char hex OIDs.
 pub fn parse_commit_timestamps(out: &[u8]) -> Result<BTreeMap<String, i64>, GitError> {
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in commit timestamps"));
-    }
-    let text = std::str::from_utf8(out)
-        .map_err(|_| GitError::MalformedOutput("non-UTF-8 commit timestamps"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
+    let body = text_body(out)?;
     if body.is_empty() {
         return Err(GitError::MalformedOutput("empty commit timestamps output"));
     }
@@ -785,15 +751,7 @@ pub fn parse_commit_timestamps(out: &[u8]) -> Result<BTreeMap<String, i64>, GitE
 /// Parses `git rev-parse --verify --quiet --end-of-options <REF>^{commit}` output on exit 0.
 /// Must be a single 40-char (SHA-1) or 64-char (SHA-256) hexadecimal commit object ID.
 pub fn parse_commit_oid(out: &[u8]) -> Result<String, GitError> {
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in commit oid"));
-    }
-    let text =
-        std::str::from_utf8(out).map_err(|_| GitError::MalformedOutput("non-UTF-8 commit oid"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
+    let body = text_body(out)?;
     if !(body.len() == 40 || body.len() == 64) || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(GitError::MalformedOutput("invalid commit oid"));
     }
@@ -803,17 +761,7 @@ pub fn parse_commit_oid(out: &[u8]) -> Result<String, GitError> {
 /// Parses `git rev-list --left-right --count <base_oid>...<tip>` output.
 /// Git emits `<behind>\t<ahead>\n` where left is base-only (behind) and right is tip-only (ahead).
 pub fn parse_rev_list_left_right_count(out: &[u8]) -> Result<BaseAheadBehind, GitError> {
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput(
-            "NUL byte in rev-list left-right count",
-        ));
-    }
-    let text = std::str::from_utf8(out)
-        .map_err(|_| GitError::MalformedOutput("non-UTF-8 rev-list left-right count"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
+    let body = text_body(out)?;
     let Some((left_str, right_str)) = body.split_once('\t') else {
         return Err(GitError::MalformedOutput(
             "missing tab in rev-list left-right count",
@@ -837,10 +785,9 @@ pub fn parse_rev_list_left_right_count(out: &[u8]) -> Result<BaseAheadBehind, Gi
     Ok(BaseAheadBehind { ahead, behind })
 }
 
-fn parse_for_each_ref_branches_inner(
-    out: &[u8],
-    expect_committer_unix: bool,
-) -> Result<Vec<BranchRef>, GitError> {
+/// Parses `git for-each-ref --format=%(refname)%09%(upstream:short)%09%(committerdate:unix)%00 refs/heads`.
+/// Empty output is legitimate (unborn repository with no local branch refs).
+pub fn parse_for_each_ref_branches_with_committer(out: &[u8]) -> Result<Vec<BranchRef>, GitError> {
     if out.is_empty() {
         return Ok(Vec::new());
     }
@@ -872,26 +819,17 @@ fn parse_for_each_ref_branches_inner(
                 "missing tab delimiter in for-each-ref record",
             ));
         };
-        let (upstream, committer_unix) = if expect_committer_unix {
-            let Some((up, ts_str)) = rest.split_once('\t') else {
-                return Err(GitError::MalformedOutput(
-                    "missing committer timestamp in for-each-ref record",
-                ));
-            };
-            if ts_str.contains('\t') {
-                return Err(GitError::MalformedOutput(
-                    "extra tab delimiter in for-each-ref record",
-                ));
-            }
-            (up, Some(parse_unix_timestamp_str(ts_str)?))
-        } else {
-            if rest.contains('\t') {
-                return Err(GitError::MalformedOutput(
-                    "extra tab delimiter in for-each-ref record",
-                ));
-            }
-            (rest, None)
+        let Some((upstream, ts_str)) = rest.split_once('\t') else {
+            return Err(GitError::MalformedOutput(
+                "missing committer timestamp in for-each-ref record",
+            ));
         };
+        if ts_str.contains('\t') {
+            return Err(GitError::MalformedOutput(
+                "extra tab delimiter in for-each-ref record",
+            ));
+        }
+        let committer_unix = Some(parse_unix_timestamp_str(ts_str)?);
         let Some(short) = full_ref.strip_prefix("refs/heads/") else {
             return Err(GitError::MalformedOutput(
                 "branch ref missing refs/heads/ prefix",
@@ -920,29 +858,9 @@ fn parse_for_each_ref_branches_inner(
     Ok(branches)
 }
 
-/// Parses `git for-each-ref --format=%(refname)%09%(upstream:short)%00 refs/heads`.
-/// Empty output is legitimate (unborn repository with no local branch refs).
-pub fn parse_for_each_ref_branches(out: &[u8]) -> Result<Vec<BranchRef>, GitError> {
-    parse_for_each_ref_branches_inner(out, false)
-}
-
-/// Parses `git for-each-ref --format=%(refname)%09%(upstream:short)%09%(committerdate:unix)%00 refs/heads`.
-/// Empty output is legitimate (unborn repository with no local branch refs).
-pub fn parse_for_each_ref_branches_with_committer(out: &[u8]) -> Result<Vec<BranchRef>, GitError> {
-    parse_for_each_ref_branches_inner(out, true)
-}
-
 /// Parses `git rev-list --count ...` output. Must be a single non-negative integer line.
 pub fn parse_rev_list_count(out: &[u8]) -> Result<usize, GitError> {
-    if out.contains(&0) {
-        return Err(GitError::MalformedOutput("NUL byte in rev-list count"));
-    }
-    let text = std::str::from_utf8(out)
-        .map_err(|_| GitError::MalformedOutput("non-UTF-8 rev-list count"))?;
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
+    let body = text_body(out)?;
     if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
         return Err(GitError::MalformedOutput("non-numeric rev-list count"));
     }
@@ -1041,19 +959,7 @@ pub fn parse_worktree_porcelain_z(out: &[u8]) -> Result<Vec<PorcelainWorktree>, 
             }
             cur = Some(PorcelainWorktree {
                 path,
-                bare: false,
-                detached: false,
-                prunable: false,
-                head_unborn: false,
-                head_oid: None,
-                branch: None,
-                replaced: None,
-                shares_folder_with: None,
-                registered: None,
-                head_damaged: false,
-                branch_damaged: false,
-                damaged_record_path: None,
-                checkout_override: None,
+                ..PorcelainWorktree::default()
             });
             continue;
         }
@@ -1417,39 +1323,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_for_each_ref_branches_distinguishes_unborn_from_malformed() {
-        assert_eq!(parse_for_each_ref_branches(b"").unwrap(), Vec::new());
-        let rows = parse_for_each_ref_branches(
-            b"refs/heads/feat/x\t\x00\nrefs/heads/main\torigin/main\x00\n",
-        )
-        .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                BranchRef {
-                    full_ref: "refs/heads/feat/x".to_owned(),
-                    upstream: String::new(),
-                    committer_unix: None,
-                },
-                BranchRef {
-                    full_ref: "refs/heads/main".to_owned(),
-                    upstream: "origin/main".to_owned(),
-                    committer_unix: None,
-                },
-            ]
-        );
-
-        // Non-empty malformed outputs must NOT masquerade as unborn (empty) or missing upstream.
-        assert!(parse_for_each_ref_branches(b"\n").is_err());
-        assert!(parse_for_each_ref_branches(b"\0").is_err());
-        assert!(parse_for_each_ref_branches(b"refs/heads/main\torigin/main\n").is_err());
-        assert!(parse_for_each_ref_branches(b"refs/heads/main\x00\n").is_err());
-        assert!(parse_for_each_ref_branches(b"main\torigin/main\x00\n").is_err());
-        assert!(parse_for_each_ref_branches(b"refs/heads/\torigin/main\x00\n").is_err());
-        assert!(parse_for_each_ref_branches(b"refs/heads/main\ta\tb\x00\n").is_err());
-    }
-
-    #[test]
     fn parse_for_each_ref_branches_with_committer_valid_and_malformed() {
         assert_eq!(
             parse_for_each_ref_branches_with_committer(b"").unwrap(),
@@ -1475,10 +1348,18 @@ mod tests {
             ]
         );
 
-        assert!(
-            parse_for_each_ref_branches_with_committer(b"refs/heads/main\torigin/main\x00\n")
-                .is_err()
-        );
+        // Non-empty malformed outputs must NOT masquerade as unborn (empty) or missing upstream.
+        for bad in [
+            &b"\n"[..],
+            b"\0",
+            b"refs/heads/main\torigin/main\t1\n",
+            b"refs/heads/main\x00\n",
+            b"main\torigin/main\t1\x00\n",
+            b"refs/heads/\torigin/main\t1\x00\n",
+            b"refs/heads/main\torigin/main\x00\n",
+        ] {
+            assert!(parse_for_each_ref_branches_with_committer(bad).is_err());
+        }
         assert!(
             parse_for_each_ref_branches_with_committer(
                 b"refs/heads/main\torigin/main\tnot-a-ts\x00\n"
@@ -1498,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_commit_oid_rev_list_left_right_and_unix_timestamp() {
+    fn parse_commit_oid_and_rev_list_left_right() {
         let sha1 = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             parse_commit_oid(format!("{sha1}\n").as_bytes()).unwrap(),
@@ -1530,16 +1411,6 @@ mod tests {
         assert!(parse_rev_list_left_right_count(b"2 3\n").is_err());
         assert!(parse_rev_list_left_right_count(b"2\t-1\n").is_err());
         assert!(parse_rev_list_left_right_count(b"2\t3\t4\n").is_err());
-
-        assert_eq!(
-            parse_unix_timestamp(b"1700000000\n").unwrap(),
-            1_700_000_000
-        );
-        assert_eq!(parse_unix_timestamp(b"-86400\n").unwrap(), -86400);
-        assert!(parse_unix_timestamp(b"").is_err());
-        assert!(parse_unix_timestamp(b"\n").is_err());
-        assert!(parse_unix_timestamp(b"+100\n").is_err());
-        assert!(parse_unix_timestamp(b"1700000000\n1700000001\n").is_err());
     }
 
     #[test]
@@ -1681,6 +1552,8 @@ mod tests {
         assert!(parse_commit_timestamps(format!("{sha1_a}\n").as_bytes()).is_err());
         assert!(parse_commit_timestamps(format!("{sha1_a}\t1700\textra\n").as_bytes()).is_err());
         assert!(parse_commit_timestamps(format!("{sha1_a}\tabc\n").as_bytes()).is_err());
+        assert!(parse_commit_timestamps(format!("{sha1_a}\t+100\n").as_bytes()).is_err());
+        assert!(parse_commit_timestamps(format!("{sha1_a}\t\n").as_bytes()).is_err());
         assert!(parse_commit_timestamps(format!("{sha1_a}\t1700\0\n").as_bytes()).is_err());
         assert!(parse_commit_timestamps(format!("{sha1_a}\t1700\n\n").as_bytes()).is_err());
     }

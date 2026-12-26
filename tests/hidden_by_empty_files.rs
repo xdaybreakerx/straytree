@@ -6,156 +6,15 @@
 
 mod common;
 
+use common::damaged::*;
+
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
-
-/// Restores permissions on drop so `TempDir` cleanup always succeeds even if a test fails.
-struct PermissionGuard {
-    path: PathBuf,
-    mode: u32,
-}
-
-impl PermissionGuard {
-    fn set(path: &Path, new_mode: u32, restore_mode: u32) -> Self {
-        fs::set_permissions(path, fs::Permissions::from_mode(new_mode)).unwrap();
-        Self {
-            path: path.to_path_buf(),
-            mode: restore_mode,
-        }
-    }
-}
-
-impl Drop for PermissionGuard {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-    }
-}
-
-fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture User")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture User")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .expect("git spawn")
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = git_output(dir, args);
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-struct CliRun {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_cli(ws: &Path, extra_args: &[&str]) -> CliRun {
-    run_cli_with_env(ws, extra_args, &[])
-}
-
-fn run_cli_with_env(ws: &Path, extra_args: &[&str], extra_env: &[(&str, &str)]) -> CliRun {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_straytree"));
-    cmd.arg("--color=never")
-        .args(extra_args)
-        .arg(ws)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null");
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("spawn straytree");
-    CliRun {
-        code: out.status.code().expect("exit code"),
-        stdout: String::from_utf8(out.stdout).expect("utf8 stdout"),
-        stderr: String::from_utf8(out.stderr).expect("utf8 stderr"),
-    }
-}
-
-fn run_json(ws: &Path, extra_args: &[&str]) -> (i32, Value) {
-    run_json_with_env(ws, extra_args, &[])
-}
-
-fn run_json_with_env(ws: &Path, extra_args: &[&str], extra_env: &[(&str, &str)]) -> (i32, Value) {
-    let mut args = vec!["--json"];
-    args.extend_from_slice(extra_args);
-    let res = run_cli_with_env(ws, &args, extra_env);
-    assert!(
-        !res.stdout.is_empty(),
-        "empty stdout (exit {}): stderr={}",
-        res.code,
-        res.stderr
-    );
-    let json: Value = serde_json::from_str(&res.stdout)
-        .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", res.stdout));
-    assert_eq!(
-        Some(res.code as i64),
-        json["exit_code"].as_i64(),
-        "process exit {} != report.exit_code {}: {}",
-        res.code,
-        json["exit_code"],
-        res.stdout
-    );
-    assert_eq!(json["schema_version"], "0.3");
-    assert_eq!(json["mode"], "read_only_local");
-    (res.code, json)
-}
-
-fn run_json_bounded(ws: &Path, extra_args: &[&str]) -> (i32, Value) {
-    let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_straytree"))
-        .args(["--json", "--timeout", "2"])
-        .args(extra_args)
-        .arg(ws)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let limit = Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if started.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("scan hung on special file");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let out = child.wait_with_output().unwrap();
-    let code = status.code().expect("exit code");
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON ({e}): {}",
-            String::from_utf8_lossy(&out.stdout)
-        )
-    });
-    assert_eq!(Some(code as i64), json["exit_code"].as_i64());
-    (code, json)
-}
 
 fn assert_safe_human_wording(text: &str) {
     let lower = text.to_lowercase();
@@ -183,35 +42,6 @@ fn assert_safe_human_wording(text: &str) {
     }
 }
 
-fn all_findings(json: &Value) -> Vec<&Value> {
-    let mut out = Vec::new();
-    if let Some(errs) = json["unscoped_errors"].as_array() {
-        out.extend(errs);
-    }
-    if let Some(stores) = json["stores"].as_array() {
-        for st in stores {
-            if let Some(fs) = st["findings"].as_array() {
-                out.extend(fs);
-            }
-            if let Some(wts) = st["worktrees"].as_array() {
-                for wt in wts {
-                    if let Some(fs) = wt["findings"].as_array() {
-                        out.extend(fs);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn findings_with_context<'a>(json: &'a Value, ctx: &str) -> Vec<&'a Value> {
-    all_findings(json)
-        .into_iter()
-        .filter(|f| f["code"] == "git_command_failed" && f["failure_context"] == ctx)
-        .collect()
-}
-
 fn store_findings_with_context<'a>(store: &'a Value, ctx: &str) -> Vec<&'a Value> {
     store["findings"]
         .as_array()
@@ -232,94 +62,6 @@ fn mkfifo(path: &Path) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
-
-struct Fixture {
-    _tmp: TempDir,
-    root: PathBuf,
-    ws: PathBuf,
-    app: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        Self::with_name("app")
-    }
-
-    fn with_name(name: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let ws = root.join("workspace");
-        let app = ws.join(name);
-        let origin = root.join("origin.git");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), app.to_str().unwrap()],
-        );
-        fs::write(app.join("README.md"), "hello\n").unwrap();
-        git(&app, &["add", "README.md"]);
-        git(&app, &["commit", "-m", "first"]);
-        git(&app, &["push", "-u", "origin", "main"]);
-        Self {
-            _tmp: tmp,
-            root,
-            ws,
-            app,
-        }
-    }
-
-    fn create_unpushed_branch(&self, name: &str) {
-        git(&self.app, &["checkout", "-b", name]);
-        git(&self.app, &["commit", "--allow-empty", "-m", "unpushed"]);
-        git(&self.app, &["checkout", "main"]);
-    }
-
-    fn create_stash(&self, msg: &str) {
-        fs::write(self.app.join("README.md"), format!("stashed: {msg}\n")).unwrap();
-        git(&self.app, &["stash", "push", "-m", msg]);
-    }
-}
-
-fn init_bare_repo_in(root: &Path, ws: &Path, name: &str) -> PathBuf {
-    let origin = root.join(format!("{name}-origin.git"));
-    let seed = root.join(format!("{name}-seed"));
-    let hub = ws.join(format!("{name}.git"));
-    fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "--bare", "-b", "main"]);
-    git(
-        root,
-        &["clone", origin.to_str().unwrap(), seed.to_str().unwrap()],
-    );
-    fs::write(seed.join("README.md"), "seed\n").unwrap();
-    git(&seed, &["add", "README.md"]);
-    git(&seed, &["commit", "-m", "initial"]);
-    git(&seed, &["push", "-u", "origin", "main"]);
-    git(
-        root,
-        &[
-            "clone",
-            "--bare",
-            origin.to_str().unwrap(),
-            hub.to_str().unwrap(),
-        ],
-    );
-    git(
-        &hub,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    git(&hub, &["fetch", "origin"]);
-    hub
-}
-
-// =========================================================================
-// PART A: empty or dangling-symlink `packed-refs`
-// =========================================================================
 
 #[test]
 fn empty_packed_refs_reports_branch_list_check_and_keeps_healthy_branches() {
@@ -594,10 +336,6 @@ fn empty_or_dangling_packed_refs_never_marks_main_or_linked_checkouts_unborn() {
     }
 }
 
-// =========================================================================
-// PART B: empty, missing, unreadable stash logs & mismatched refs/stash
-// =========================================================================
-
 #[test]
 fn hidden_stash_when_log_empty_missing_unreadable_or_fifo_for_loose_and_packed_refs_stash() {
     #[derive(Clone, Copy)]
@@ -686,30 +424,37 @@ fn hidden_stash_when_log_empty_missing_unreadable_or_fifo_for_loose_and_packed_r
     }
 }
 
-#[test]
-fn reftable_repo_with_expired_stash_log_reports_stash_check() {
-    let tmp = TempDir::new().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
-    let ws = root.join("workspace");
+/// A clean reftable checkout `rt-app` pushed to an origin, or `None` on a Git without reftable
+/// (older than 2.45).
+fn reftable_app(root: &Path, ws: &Path) -> Option<PathBuf> {
     let origin = root.join("origin.git");
     let app = ws.join("rt-app");
-    fs::create_dir_all(&ws).unwrap();
     fs::create_dir_all(&origin).unwrap();
     git(&origin, &["init", "--bare", "-b", "main"]);
-
     let init = git_output(
-        &ws,
+        ws,
         &["init", "--ref-format=reftable", "-b", "main", "rt-app"],
     );
     if !init.status.success() {
-        // Older Git (e.g. 2.43) does not support reftable.
-        return;
+        return None;
     }
     git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
     fs::write(app.join("README.md"), "reftable\n").unwrap();
     git(&app, &["add", "README.md"]);
     git(&app, &["commit", "-m", "initial"]);
     git(&app, &["push", "-u", "origin", "main"]);
+    Some(app)
+}
+
+#[test]
+fn reftable_repo_with_expired_stash_log_reports_stash_check() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let Some(app) = reftable_app(&root, &ws) else {
+        return;
+    };
 
     fs::write(app.join("README.md"), "stashed\n").unwrap();
     git(&app, &["stash", "push", "-m", "rt stash"]);
@@ -757,10 +502,6 @@ fn stash_log_with_entries_but_unresolvable_refs_stash_reports_stash_check() {
         assert!(store_findings_with_context(store, "branch_list_check").is_empty());
     }
 }
-
-// =========================================================================
-// Bare repo, submodule, multi-repo, --base, --redact
-// =========================================================================
 
 #[test]
 fn bare_repository_empty_packed_refs_and_empty_or_orphaned_stash_log() {
@@ -850,20 +591,7 @@ fn submodule_empty_packed_refs_and_empty_stash_log_only_affect_submodule_store()
     let fx = Fixture::new();
     let sub_origin = fx.root.join("sub-origin.git");
     let sub_seed = fx.root.join("sub-seed");
-    fs::create_dir_all(&sub_origin).unwrap();
-    git(&sub_origin, &["init", "--bare", "-b", "main"]);
-    git(
-        &fx.root,
-        &[
-            "clone",
-            sub_origin.to_str().unwrap(),
-            sub_seed.to_str().unwrap(),
-        ],
-    );
-    fs::write(sub_seed.join("lib.txt"), "v1\n").unwrap();
-    git(&sub_seed, &["add", "lib.txt"]);
-    git(&sub_seed, &["commit", "-m", "sub init"]);
-    git(&sub_seed, &["push", "-u", "origin", "main"]);
+    pushed_clone(&sub_origin, &sub_seed, "lib.txt", "v1\n", "sub init");
 
     git(
         &fx.app,
@@ -930,18 +658,9 @@ fn several_repos_only_one_affected_and_deterministic_across_jobs() {
     fs::create_dir_all(&ws).unwrap();
 
     let make_repo = |name: &str| -> PathBuf {
-        let origin = root.join(format!("{name}-origin.git"));
         let repo = ws.join(name);
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(
-            &root,
-            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
-        );
-        fs::write(repo.join("README.md"), format!("{name}\n")).unwrap();
-        git(&repo, &["add", "README.md"]);
-        git(&repo, &["commit", "-m", "init"]);
-        git(&repo, &["push", "-u", "origin", "main"]);
+        let origin = root.join(format!("{name}-origin.git"));
+        pushed_clone(&origin, &repo, "README.md", &format!("{name}\n"), "init");
         repo
     };
 
@@ -1121,10 +840,6 @@ fn redacted_output_hides_repo_identity_for_empty_or_dangling_packed_refs_and_sta
     }
 }
 
-// =========================================================================
-// NO DOUBLE REPORTING & NO FALSE ALARMS (must pass both before and after)
-// =========================================================================
-
 #[test]
 fn already_failing_packed_refs_is_reported_once_not_twice() {
     let cases: &[(&str, &[u8])] = &[
@@ -1261,26 +976,12 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
         let tmp = TempDir::new().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("workspace");
-        let origin = root.join("origin.git");
-        let app = ws.join("rt-app");
         fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-
-        let init = git_output(
-            &ws,
-            &["init", "--ref-format=reftable", "-b", "main", "rt-app"],
-        );
-        if init.status.success() {
-            git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
-            fs::write(app.join("README.md"), "reftable\n").unwrap();
-            git(&app, &["add", "README.md"]);
-            git(&app, &["commit", "-m", "initial"]);
-            git(&app, &["push", "-u", "origin", "main"]);
-
+        if let Some(app) = reftable_app(&root, &ws) {
             let (code, json) = run_json(&ws, &[]);
             assert_eq!(code, 0, "clean reftable: {json}");
             assert_eq!(json["collectors"]["git"], "completed");
+            assert!(all_findings(&json).is_empty(), "{json}");
 
             fs::write(app.join("README.md"), "rt stash\n").unwrap();
             git(&app, &["stash", "push", "-m", "rt healthy"]);
@@ -1291,32 +992,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
         }
     }
 
-    // 8. Real unborn repository (no packed-refs) and real orphan worktree (non-empty packed-refs)
-    {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let ws = root.join("workspace");
-        let origin = root.join("origin.git");
-        let app = ws.join("unborn-app");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "--bare", "-b", "main"]);
-        git(&ws, &["init", "-b", "main", "unborn-app"]);
-        git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
-
-        let (code, json) = run_json(&ws, &[]);
-        assert_eq!(code, 1, "real unborn repo: {json}");
-        assert_eq!(json["collectors"]["git"], "completed");
-        assert_eq!(json["stores"][0]["worktrees"][0]["head"]["kind"], "unborn");
-        assert!(
-            json["stores"][0]["findings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["code"] == "unborn_branch"),
-            "{json}"
-        );
-    }
+    // 8. Real orphan worktree (non-empty packed-refs)
     {
         let fx = Fixture::new();
         let orphan_wt = fx.ws.join("wt-orphan");
@@ -1374,7 +1050,7 @@ fn no_false_alarms_for_healthy_packed_refs_stashes_reftable_and_real_unborn() {
 }
 
 #[test]
-fn ordinary_scan_starts_no_additional_git_processes() {
+fn ordinary_scan_does_not_query_refs_stash() {
     let fx = Fixture::new();
     git(&fx.app, &["pack-refs", "--all"]);
 

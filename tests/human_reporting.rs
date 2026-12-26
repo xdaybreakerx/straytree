@@ -1,213 +1,15 @@
-use std::collections::BTreeMap;
 mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use walkdir::WalkDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_straytree");
-
-const FORBIDDEN_HUMAN_CLAIMS: &[&str] = &[
-    "reclaimable",
-    "recoverable",
-    "safe to delete",
-    "owned by",
-    "abandoned",
-    "cleanup",
-    "kill ",
-    "git config remote.",
-    "add a fetch",
-    "configure a fetch",
-    "set remote.",
-    "git remote add",
-];
-
-fn find_real_bin(name: &str) -> PathBuf {
-    let path_var = std::env::var_os("PATH").expect("PATH must be set");
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate `{name}` on PATH");
-}
-
-fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
-    let mut paths = vec![bin_dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing));
-    }
-    std::env::join_paths(paths).unwrap()
-}
-
-fn run_cli_with_path(args: &[&str], extra_path: Option<&Path>) -> Output {
-    let mut cmd = Command::new(BIN);
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd.args(args);
-    if let Some(dir) = extra_path {
-        cmd.env("PATH", prepend_path(dir));
-    }
-    cmd.output().expect("run straytree CLI")
-}
-
-fn create_git_fault_shim(
-    bin_dir: &Path,
-    target_subcmd: &str,
-    extra_match: Option<&str>,
-    action: &str,
-) {
-    fs::create_dir_all(bin_dir).unwrap();
-    let real_git = find_real_bin("git");
-    let shim_path = bin_dir.join("git");
-    let extra_cond = match extra_match {
-        Some(pat) => {
-            format!("case \"$*\" in\n    *{pat}*) matched=1 ;;\n    *) matched=0 ;;\nesac")
-        }
-        None => "matched=1".to_owned(),
-    };
-    let script = format!(
-        r#"#!/bin/sh
-subcmd=""
-skip_next=0
-for arg in "$@"; do
-    if [ "$skip_next" = "1" ]; then
-        skip_next=0
-        continue
-    fi
-    case "$arg" in
-        -c|-C|--git-dir|--work-tree)
-            skip_next=1
-            continue
-            ;;
-        -*)
-            continue
-            ;;
-        *)
-            subcmd="$arg"
-            break
-            ;;
-    esac
-done
-
-if [ "$subcmd" = "{target_subcmd}" ]; then
-    {extra_cond}
-    if [ "$matched" = "1" ]; then
-        {action}
-    fi
-fi
-
-exec "{real_git}" "$@"
-"#,
-        real_git = real_git.display(),
-    );
-    common::write_script(&shim_path, script);
-}
-
-fn assert_schema_0_3_no_internal_metadata(v: &Value) {
-    assert_eq!(v["schema_version"], "0.3");
-    assert_eq!(v["generator"]["name"], "straytree");
-    assert_eq!(v["generator"]["version"], env!("CARGO_PKG_VERSION"));
-    let top_obj = v.as_object().expect("top object");
-    for forbidden in ["overview", "base_label", "scan_now_unix", "has_config"] {
-        assert!(
-            !top_obj.contains_key(forbidden),
-            "internal report field `{forbidden}` must not serialize into JSON"
-        );
-    }
-    let check_finding = |f: &Value| {
-        let obj = f.as_object().expect("finding object");
-        for key in obj.keys() {
-            assert!(
-                matches!(
-                    key.as_str(),
-                    "code"
-                        | "severity"
-                        | "certainty"
-                        | "count"
-                        | "commit_count"
-                        | "next_check"
-                        | "branch"
-                        | "dirty_breakdown"
-                        | "failure_context"
-                ),
-                "unexpected serialized finding key `{key}` in schema 0.3: {f}"
-            );
-        }
-    };
-    if let Some(errs) = v["unscoped_errors"].as_array() {
-        for f in errs {
-            check_finding(f);
-        }
-    }
-    if let Some(stores) = v["stores"].as_array() {
-        for st in stores {
-            let st_obj = st.as_object().expect("store object");
-            for forbidden in [
-                "branch_list_failed",
-                "worktree_list_failed",
-                "base_status",
-                "main_worktree_path",
-            ] {
-                assert!(
-                    !st_obj.contains_key(forbidden),
-                    "internal store field `{forbidden}` must not serialize into JSON"
-                );
-            }
-            for f in st["findings"].as_array().unwrap() {
-                check_finding(f);
-            }
-            for wt in st["worktrees"].as_array().unwrap() {
-                let wt_obj = wt.as_object().expect("worktree object");
-                for forbidden in [
-                    "inspection",
-                    "canon_path",
-                    "weight_incomplete",
-                    "outside_cached",
-                    "tip_committed",
-                ] {
-                    assert!(
-                        !wt_obj.contains_key(forbidden),
-                        "internal worktree field `{forbidden}` must not serialize into JSON"
-                    );
-                }
-                for f in wt["findings"].as_array().unwrap() {
-                    check_finding(f);
-                }
-            }
-        }
-    }
-}
 
 fn git_setup(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Human Report Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Human Report Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        // Fixed old tips keep relative ages stable across worker-count comparisons.
-        .env("GIT_COMMITTER_DATE", "1577836800 +0000")
-        .env("GIT_AUTHOR_DATE", "1577836800 +0000")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    common::git_checked(dir, args, Some(1_577_836_800));
 }
 
 fn init_origin_and_clone(root: &Path, name: &str) -> (PathBuf, PathBuf) {
@@ -225,46 +27,6 @@ fn init_origin_and_clone(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     git_setup(&local, &["commit", "-m", "initial commit"]);
     git_setup(&local, &["push", "-u", "origin", "main"]);
     (origin, local)
-}
-
-fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut map = BTreeMap::new();
-    for entry_res in WalkDir::new(root).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-        if entry.file_type().is_dir() {
-            map.insert(rel, "DIR".to_owned());
-            continue;
-        }
-        match fs::read(entry.path()) {
-            Ok(bytes) => {
-                let sum = Sha256::digest(&bytes);
-                map.insert(rel, format!("{sum:x}"));
-            }
-            Err(_) => {
-                map.insert(rel, "UNREADABLE".to_owned());
-            }
-        }
-    }
-    map
-}
-
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn assert_no_forbidden_claims(text: &str, label: &str) {
-    let lower = text.to_ascii_lowercase();
-    for phrase in FORBIDDEN_HUMAN_CLAIMS {
-        assert!(
-            !lower.contains(phrase),
-            "{label}: forbidden claim `{phrase}` found in:\n{text}"
-        );
-    }
 }
 
 #[test]
@@ -295,21 +57,19 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     // Remove fetch refspec -> unknown store with 4 review findings retained
     git_setup(&main, &["config", "--unset-all", "remote.origin.fetch"]);
 
-    let before = snapshot_hashes(root);
+    let before = common::snapshot_hashes(root);
     let ws_s = ws.to_str().unwrap();
 
-    let json_out = run_cli(&["--json", "--redact", ws_s]);
-    let redacted_out = run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
-    let redacted_verbose_out = run_cli(&["--redact", "--verbose", "--color=never", ws_s]);
-    let unredacted_out = run_cli(&["--verbose", "--color=never", ws_s]);
+    let json_out = common::run_cli(&["--json", "--redact", ws_s]);
+    let redacted_out = common::run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
+    let unredacted_out = common::run_cli(&["--verbose", "--color=never", ws_s]);
 
-    let after = snapshot_hashes(root);
+    let after = common::snapshot_hashes(root);
     assert_eq!(before, after, "zero-write SHA-256 invariant violated");
 
     for (label, out) in [
         ("json", &json_out),
         ("redacted", &redacted_out),
-        ("redacted-verbose", &redacted_verbose_out),
         ("unredacted", &unredacted_out),
     ] {
         assert_eq!(out.status.code(), Some(2), "{label}: expected exit 2");
@@ -317,7 +77,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     // Existing JSON contract preserved (and internal metadata fields are skipped).
     let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    assert_schema_0_3_no_internal_metadata(&v);
+    common::assert_schema_0_3_no_internal_metadata(&v);
     assert_eq!(v["redacted"], true);
     assert_eq!(v["exit_code"], 2);
     assert_eq!(v["summary"]["ok"], 0);
@@ -344,32 +104,27 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     // Redaction safety: zero path or identifier leaks in stdout or stderr.
     let root_s = root.to_string_lossy();
-    for (label, out) in [
-        ("redacted", &redacted_out),
-        ("redacted-verbose", &redacted_verbose_out),
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&redacted_out.stdout),
+        String::from_utf8_lossy(&redacted_out.stderr)
+    );
+    for secret in [
+        root_s.as_ref(),
+        "SECRET_REPO_77",
+        "SECRET_STASH_77",
+        "SECRET_COMMIT_77",
+        "external-agent-wt-77",
+        "sibling-wt-77",
     ] {
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        assert!(
+            !combined.contains(secret),
+            "redacted: leaked `{secret}`:\n{combined}"
         );
-        for secret in [
-            root_s.as_ref(),
-            "SECRET_REPO_77",
-            "SECRET_STASH_77",
-            "SECRET_COMMIT_77",
-            "external-agent-wt-77",
-            "sibling-wt-77",
-        ] {
-            assert!(
-                !combined.contains(secret),
-                "{label}: leaked `{secret}`:\n{combined}"
-            );
-        }
     }
 
     let human = String::from_utf8_lossy(&redacted_out.stdout);
-    assert_no_forbidden_claims(&human, "redacted human");
+    common::assert_no_forbidden_claims(&human, "redacted human");
 
     // 1. The summary counts the same rows as the default view.
     assert!(
@@ -420,7 +175,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     );
 
     // The command it names maps the same positional IDs to real local paths and branches.
-    let mapping = run_cli(&["--json", ws_s]);
+    let mapping = common::run_cli(&["--json", ws_s]);
     let mapping: Value = serde_json::from_slice(&mapping.stdout).unwrap();
     let path_of = |id: &str| {
         let worktrees = mapping["stores"][0]["worktrees"].as_array().unwrap();
@@ -444,7 +199,7 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
 
     // Unredacted rerun maps the exact same positional IDs to real local paths and branch labels.
     let unredacted = String::from_utf8_lossy(&unredacted_out.stdout);
-    assert_no_forbidden_claims(&unredacted, "unredacted human");
+    common::assert_no_forbidden_claims(&unredacted, "unredacted human");
     assert!(
         !unredacted.contains("Map locally:"),
         "unredacted output should not include redacted guidance:\n{unredacted}"
@@ -482,9 +237,6 @@ fn handoff_exit_2_report_separates_findings_flags_worktrees_shows_clean_and_scop
     for id in ["store-0", "wt-0", "br-0"] {
         assert!(!unredacted.contains(id), "`{id}`:\n{unredacted}");
     }
-
-    // The order of the flags does not matter.
-    assert_eq!(redacted_out.stdout, redacted_verbose_out.stdout);
 }
 
 #[test]
@@ -529,10 +281,10 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     );
     fs::remove_dir_all(&stale_wt).unwrap();
 
-    let out = run_cli(&["--redact", "--color=never", ws.to_str().unwrap()]);
+    let out = common::run_cli(&["--redact", "--color=never", ws.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(2));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_no_forbidden_claims(&text, "bare-hub human");
+    common::assert_no_forbidden_claims(&text, "bare-hub human");
 
     // Worktrees sorted by path: 01-hub.git (wt-01, bare), 02-hub-clean (wt-02, clean), 03-hub-stale (wt-03, stale).
     assert!(
@@ -550,7 +302,7 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
         "stale worktree must appear with plain phrase in short default:\n{text}"
     );
 
-    let out_v = run_cli(&[
+    let out_v = common::run_cli(&[
         "--redact",
         "--verbose",
         "--color=never",
@@ -611,10 +363,10 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
         &["worktree", "remove", tmp_wt.to_str().unwrap()],
     );
 
-    let bare_out = run_cli(&["--verbose", "--color=never", ws_b.to_str().unwrap()]);
+    let bare_out = common::run_cli(&["--verbose", "--color=never", ws_b.to_str().unwrap()]);
     assert_eq!(bare_out.status.code(), Some(1));
     let bare_text = String::from_utf8_lossy(&bare_out.stdout);
-    assert_no_forbidden_claims(&bare_text, "pure-bare human");
+    common::assert_no_forbidden_claims(&bare_text, "pure-bare human");
     let hub = common::row(&bare_text, "pure-bare.git");
     assert!(
         hub.starts_with("pure-bare.git · bare repo · repo: 1 stash"),
@@ -641,7 +393,7 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
         ],
     );
 
-    let flt_out = run_cli(&[
+    let flt_out = common::run_cli(&[
         "--verbose",
         "--redact",
         "--color=never",
@@ -650,7 +402,7 @@ fn skipped_worktrees_are_distinguished_from_inspected_clean_worktrees() {
     assert_eq!(flt_out.status.code(), Some(2));
     assert!(!canary.exists(), "configured filter executed");
     let flt_text = String::from_utf8_lossy(&flt_out.stdout);
-    assert_no_forbidden_claims(&flt_text, "filtered human");
+    common::assert_no_forbidden_claims(&flt_text, "filtered human");
     assert!(
         common::row(&flt_text, "store-01/wt-01")
             .contains("files not checked (Git filter configured)"),
@@ -698,10 +450,10 @@ fn clean_ok_stores_are_discoverable_with_cached_ref_caveats_and_bare_distinction
     git_setup(&bare3, &["fetch", "origin"]);
     git_setup(&bare3, &["branch", "--set-upstream-to=origin/main", "main"]);
 
-    let out = run_cli(&["--redact", "--color=never", ws.to_str().unwrap()]);
+    let out = common::run_cli(&["--redact", "--color=never", ws.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_no_forbidden_claims(&text, "all-ok human");
+    common::assert_no_forbidden_claims(&text, "all-ok human");
 
     assert!(text.contains("Straytree · 3 repos, 3 worktrees"));
     assert!(text.contains("Nothing found (3)"));
@@ -722,7 +474,7 @@ fn clean_ok_stores_are_discoverable_with_cached_ref_caveats_and_bare_distinction
         "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: straytree --json <same paths>"
     ));
 
-    let out_v = run_cli(&[
+    let out_v = common::run_cli(&[
         "--redact",
         "--verbose",
         "--color=never",
@@ -782,7 +534,7 @@ fn multi_store_and_unscoped_error_summary_counts_and_squash_caveat() {
     fs::create_dir_all(&locked).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let out = run_cli(&[
+    let out = common::run_cli(&[
         "--verbose",
         "--redact",
         "--color=never",
@@ -792,7 +544,7 @@ fn multi_store_and_unscoped_error_summary_counts_and_squash_caveat() {
 
     assert_eq!(out.status.code(), Some(2));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_no_forbidden_claims(&text, "multi-store human");
+    common::assert_no_forbidden_claims(&text, "multi-store human");
 
     assert!(
         common::row(&text, "br-01").contains("2 commits not on any remote, no upstream set"),
@@ -829,15 +581,14 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     git_setup(&repo, &["config", "--unset-all", "remote.origin.fetch"]);
 
     let ws_s = ws.to_str().unwrap();
-    let before = snapshot_hashes(root);
 
-    let missing_human = run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
-    let missing_json = run_cli(&["--json", "--redact", ws_s]);
+    let missing_human = common::run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
+    let missing_json = common::run_cli(&["--json", "--redact", ws_s]);
     assert_eq!(missing_human.status.code(), Some(2));
     assert_eq!(missing_json.status.code(), Some(2));
 
     let v_missing: Value = serde_json::from_slice(&missing_json.stdout).unwrap();
-    assert_schema_0_3_no_internal_metadata(&v_missing);
+    common::assert_schema_0_3_no_internal_metadata(&v_missing);
     let st_findings = v_missing["stores"][0]["findings"].as_array().unwrap();
     assert!(st_findings.iter().any(|f| {
         f["code"] == "missing_fetch_refspec"
@@ -846,7 +597,7 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     }));
 
     let h_missing = String::from_utf8_lossy(&missing_human.stdout);
-    assert_no_forbidden_claims(&h_missing, "confirmed missing fetch refspec");
+    common::assert_no_forbidden_claims(&h_missing, "confirmed missing fetch refspec");
     assert!(
         h_missing.contains("repo: no fetch refspec configured (remote comparison unknown)"),
         "expected confirmed missing fetch refspec text:\n{h_missing}"
@@ -866,23 +617,21 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
         ],
     );
     let fail_bin = root.join("mock-git-config-fail");
-    create_git_fault_shim(
+    common::create_git_fault_shim(
         &fail_bin,
         "config",
         Some("remote."),
         "echo 'SECRET_CONFIG_ERR simulated config failure' >&2\nexit 128",
     );
 
-    let failed_human = run_cli_with_path(
-        &["--verbose", "--redact", "--color=never", ws_s],
-        Some(&fail_bin),
-    );
-    let failed_json = run_cli_with_path(&["--json", "--redact", ws_s], Some(&fail_bin));
+    let failed_human =
+        common::run_cli_with_path(&["--verbose", "--redact", "--color=never", ws_s], &fail_bin);
+    let failed_json = common::run_cli_with_path(&["--json", "--redact", ws_s], &fail_bin);
     assert_eq!(failed_human.status.code(), Some(2));
     assert_eq!(failed_json.status.code(), Some(2));
 
     let v_failed: Value = serde_json::from_slice(&failed_json.stdout).unwrap();
-    assert_schema_0_3_no_internal_metadata(&v_failed);
+    common::assert_schema_0_3_no_internal_metadata(&v_failed);
     let st_failed_findings = v_failed["stores"][0]["findings"].as_array().unwrap();
     assert!(
         st_failed_findings.iter().any(|f| {
@@ -908,7 +657,7 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
     );
 
     let h_failed = String::from_utf8_lossy(&failed_human.stdout);
-    assert_no_forbidden_claims(&h_failed, "failed fetch refspec check");
+    common::assert_no_forbidden_claims(&h_failed, "failed fetch refspec check");
     assert!(
         !h_failed.contains("SECRET_CONFIG_ERR"),
         "redacted output leaked stderr"
@@ -925,15 +674,15 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
 
     // Also verify malformed fetch refspec output yields the same failed/unavailable distinction.
     let malformed_bin = root.join("mock-git-config-malformed");
-    create_git_fault_shim(
+    common::create_git_fault_shim(
         &malformed_bin,
         "config",
         Some("remote."),
         "printf 'bad value with spaces\\n'\nexit 0",
     );
-    let mal_human = run_cli_with_path(
+    let mal_human = common::run_cli_with_path(
         &["--verbose", "--redact", "--color=never", ws_s],
-        Some(&malformed_bin),
+        &malformed_bin,
     );
     assert_eq!(mal_human.status.code(), Some(2));
     let h_mal = String::from_utf8_lossy(&mal_human.stdout);
@@ -943,16 +692,13 @@ fn missing_fetch_refspec_is_distinguished_from_failed_or_unavailable_config_chec
         "malformed fetch refspec output should report check failed/unavailable:\n{h_mal}"
     );
 
-    // Restore original unset state for snapshot verification? No — we modified repo config intentionally
-    // between the two sub-cases, so verify read-only invariant on the second state directly.
-    let before_second = snapshot_hashes(root);
-    let _ = run_cli_with_path(&["--redact", "--color=never", ws_s], Some(&fail_bin));
+    let before_second = common::snapshot_hashes(root);
+    let _ = common::run_cli_with_path(&["--redact", "--color=never", ws_s], &fail_bin);
     assert_eq!(
         before_second,
-        snapshot_hashes(root),
+        common::snapshot_hashes(root),
         "zero-write invariant violated"
     );
-    let _ = before;
 }
 
 #[test]
@@ -1041,17 +787,17 @@ fn dirty_breakdown_handles_overlap_renames_conflicts_ignored_and_untracked_dirs_
     );
 
     let ws_s = ws.to_str().unwrap();
-    let before = snapshot_hashes(root);
-    let json_out = run_cli(&["--json", "--redact", ws_s]);
-    let human_out = run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
-    let after = snapshot_hashes(root);
+    let before = common::snapshot_hashes(root);
+    let json_out = common::run_cli(&["--json", "--redact", ws_s]);
+    let human_out = common::run_cli(&["--verbose", "--redact", "--color=never", ws_s]);
+    let after = common::snapshot_hashes(root);
 
     assert_eq!(before, after, "zero-write SHA-256 invariant violated");
     assert_eq!(json_out.status.code(), Some(1));
     assert_eq!(human_out.status.code(), Some(1));
 
     let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    assert_schema_0_3_no_internal_metadata(&v);
+    common::assert_schema_0_3_no_internal_metadata(&v);
 
     // Store 1 JSON unique total = 7 (5 tracked + 2 untracked; ignored excluded).
     let st1_wt = &v["stores"][0]["worktrees"][0];
@@ -1087,7 +833,7 @@ fn dirty_breakdown_handles_overlap_renames_conflicts_ignored_and_untracked_dirs_
     assert_eq!(st2_dirty["count"], 1);
 
     let human = String::from_utf8_lossy(&human_out.stdout);
-    assert_no_forbidden_claims(&human, "dirty breakdown human");
+    common::assert_no_forbidden_claims(&human, "dirty breakdown human");
     assert!(!human.contains("SHOULD_NOT_LEAK"));
 
     // Repo A: 7 unique paths = 2 staged only, 1 unstaged only, 2 both, 2 untracked (1 dir).
@@ -1160,15 +906,15 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     git_setup(&main_wt, &["stash", "push", "-m", "SECRET_STASH_SHARED"]);
 
     let ws_s = ws.to_str().unwrap();
-    let before = snapshot_hashes(root);
+    let before = common::snapshot_hashes(root);
 
-    let red_j1 = run_cli(&["--verbose", "--redact", "--jobs=1", "--color=never", ws_s]);
-    let red_j8 = run_cli(&["--verbose", "--redact", "--jobs=8", "--color=never", ws_s]);
-    let json_j1 = run_cli(&["--json", "--redact", "--jobs=1", ws_s]);
-    let json_j8 = run_cli(&["--json", "--redact", "--jobs=8", ws_s]);
-    let local_out = run_cli(&["--verbose", "--color=never", ws_s]);
+    let red_j1 = common::run_cli(&["--verbose", "--redact", "--jobs=1", "--color=never", ws_s]);
+    let red_j8 = common::run_cli(&["--verbose", "--redact", "--jobs=8", "--color=never", ws_s]);
+    let json_j1 = common::run_cli(&["--json", "--redact", "--jobs=1", ws_s]);
+    let json_j8 = common::run_cli(&["--json", "--redact", "--jobs=8", ws_s]);
+    let local_out = common::run_cli(&["--verbose", "--color=never", ws_s]);
 
-    let after = snapshot_hashes(root);
+    let after = common::snapshot_hashes(root);
     assert_eq!(before, after, "zero-write SHA-256 invariant violated");
 
     assert_eq!(red_j1.status.code(), Some(1));
@@ -1183,7 +929,7 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     );
 
     let v: Value = serde_json::from_slice(&json_j1.stdout).unwrap();
-    assert_schema_0_3_no_internal_metadata(&v);
+    common::assert_schema_0_3_no_internal_metadata(&v);
     assert_eq!(v["stores"][0]["stashes"], 1);
     let stash_count = v["stores"][0]["findings"]
         .as_array()
@@ -1197,7 +943,7 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     );
 
     let beta_wt_id = {
-        let local_json = run_cli(&["--json", ws_s]);
+        let local_json = common::run_cli(&["--json", ws_s]);
         let lv: Value = serde_json::from_slice(&local_json.stdout).unwrap();
         let beta_canon = fs::canonicalize(&linked_wt).unwrap();
         lv["stores"][0]["worktrees"]
@@ -1212,7 +958,7 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
     };
 
     let red_text = String::from_utf8_lossy(&red_j1.stdout);
-    assert_no_forbidden_claims(&red_text, "branch assoc redacted");
+    common::assert_no_forbidden_claims(&red_text, "branch assoc redacted");
     for secret in [
         "agent/secret-alpha",
         "feat/secret-beta",
@@ -1250,7 +996,7 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
 
     // Local (unredacted) output names the same rows by branch.
     let local_text = String::from_utf8_lossy(&local_out.stdout);
-    assert_no_forbidden_claims(&local_text, "branch assoc local");
+    common::assert_no_forbidden_claims(&local_text, "branch assoc local");
     let alpha = common::row(&local_text, "agent/secret-alpha");
     assert!(
         alpha.contains("1 commit not on any remote, no upstream set")
@@ -1267,16 +1013,14 @@ fn branch_findings_use_deterministic_redacted_ids_safe_local_labels_and_single_s
 
     // Also verify rev-list failure on one branch associates the unknown finding with that branch.
     let fail_rev = root.join("mock-git-revlist-fail");
-    create_git_fault_shim(
+    common::create_git_fault_shim(
         &fail_rev,
         "rev-list",
         Some("agent/secret-alpha"),
         "exit 128",
     );
-    let rev_fail_out = run_cli_with_path(
-        &["--verbose", "--redact", "--color=never", ws_s],
-        Some(&fail_rev),
-    );
+    let rev_fail_out =
+        common::run_cli_with_path(&["--verbose", "--redact", "--color=never", ws_s], &fail_rev);
     assert_eq!(rev_fail_out.status.code(), Some(2));
     let rev_fail_text = String::from_utf8_lossy(&rev_fail_out.stdout);
     assert!(

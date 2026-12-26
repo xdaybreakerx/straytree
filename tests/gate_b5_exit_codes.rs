@@ -15,72 +15,24 @@ const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (e
 const CONFIG_FINAL_LINE: &str = "straytree: config error; no scan was performed (exit 78)";
 const HELP_EXIT_CODES_LINE: &str = "Exit codes: 0 ok, 1 review, 2 incomplete (report produced), 64 usage error, 78 config error (no scan performed)";
 
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
-    let orig = std::env::var_os("PATH").unwrap_or_default();
-    let mut joined = std::ffi::OsString::from(extra_path.as_os_str());
-    joined.push(":");
-    joined.push(orig);
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .env("PATH", joined)
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn git_setup(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("git setup");
-    assert!(
-        out.status.success(),
-        "git {:?} in {:?} failed:\nstdout: {}\nstderr: {}",
-        args,
-        dir,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn init_origin_and_clone(root: &Path, ws: &Path, name: &str) -> (PathBuf, PathBuf) {
     let remotes = root.join("_remotes");
     fs::create_dir_all(&remotes).unwrap();
     let origin = remotes.join(format!("{name}.git"));
     fs::create_dir_all(&origin).unwrap();
-    git_setup(&origin, &["init", "--bare", "-b", "main"]);
+    common::git_setup(&origin, &["init", "--bare", "-b", "main"]);
 
     let repo = ws.join(name);
     fs::create_dir_all(&repo).unwrap();
-    git_setup(&repo, &["init", "-b", "main"]);
-    git_setup(&repo, &["config", "user.name", "Fixture"]);
-    git_setup(&repo, &["config", "user.email", "fixture@example.invalid"]);
-    git_setup(
+    common::git_setup(&repo, &["init", "-b", "main"]);
+    common::git_setup(
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     fs::write(repo.join("README.md"), format!("# {name}\n")).unwrap();
-    git_setup(&repo, &["add", "README.md"]);
-    git_setup(&repo, &["commit", "-m", "initial commit"]);
-    git_setup(&repo, &["push", "-u", "origin", "main"]);
+    common::git_setup(&repo, &["add", "README.md"]);
+    common::git_setup(&repo, &["commit", "-m", "initial commit"]);
+    common::git_setup(&repo, &["push", "-u", "origin", "main"]);
     (origin, repo)
 }
 
@@ -135,11 +87,6 @@ fn assert_usage_error(out: &Output, label: &str) {
         stderr.ends_with(&format!("\n{USAGE_FINAL_LINE}\n")),
         "{label}: expected exact final line on its own line, got:\n{stderr}"
     );
-    assert_eq!(
-        stderr.lines().last(),
-        Some(USAGE_FINAL_LINE),
-        "{label}: unexpected final stderr line:\n{stderr}"
-    );
 }
 
 fn assert_config_error(out: &Output, label: &str, redacted: bool) {
@@ -171,11 +118,6 @@ fn assert_config_error(out: &Output, label: &str, redacted: bool) {
         assert!(
             lines[0].starts_with("config error: "),
             "{label}: expected existing config error prefix, got:\n{stderr}"
-        );
-        assert_eq!(
-            lines.last().copied(),
-            Some(CONFIG_FINAL_LINE),
-            "{label}: unexpected final stderr line:\n{stderr}"
         );
         assert!(
             stderr.ends_with(&format!("\n{CONFIG_FINAL_LINE}\n")),
@@ -247,7 +189,7 @@ fn usage_errors_return_64_with_empty_stdout_and_exact_final_stderr_line() {
     ];
 
     for (label, args) in cases {
-        let out = run_cli(&args);
+        let out = common::run_cli(&args);
         assert_usage_error(&out, label);
     }
 }
@@ -301,11 +243,11 @@ fn config_errors_return_78_with_empty_stdout_exact_stderr_and_redaction() {
         let cfg_s = cfg_path.to_str().unwrap();
 
         // Unredacted human invocation.
-        let unredacted = run_cli(&["--config", cfg_s, ws_s]);
+        let unredacted = common::run_cli(&["--config", cfg_s, ws_s]);
         assert_config_error(&unredacted, &format!("{label} (unredacted)"), false);
 
         // Redacted human invocation: no path or content leak.
-        let redacted = run_cli(&["--redact", "--config", cfg_s, ws_s]);
+        let redacted = common::run_cli(&["--redact", "--config", cfg_s, ws_s]);
         assert_config_error(&redacted, &format!("{label} (redacted)"), true);
         let red_stderr = String::from_utf8_lossy(&redacted.stderr);
         assert!(
@@ -314,7 +256,7 @@ fn config_errors_return_78_with_empty_stdout_exact_stderr_and_redaction() {
         );
 
         // Redacted JSON invocation: still exit 78, empty stdout, no leak.
-        let redacted_json = run_cli(&["--json", "--redact", "--config", cfg_s, ws_s]);
+        let redacted_json = common::run_cli(&["--json", "--redact", "--config", cfg_s, ws_s]);
         assert_config_error(&redacted_json, &format!("{label} (json+redacted)"), true);
         let red_json_stderr = String::from_utf8_lossy(&redacted_json.stderr);
         assert!(
@@ -333,7 +275,7 @@ fn config_errors_return_78_with_empty_stdout_exact_stderr_and_redaction() {
         r#"{"default_jobs": 1, "default_timeout_secs": 10}"#,
     )
     .unwrap();
-    let ok = run_cli(&["--json", "--config", valid_cfg.to_str().unwrap(), ws_s]);
+    let ok = common::run_cli(&["--json", "--config", valid_cfg.to_str().unwrap(), ws_s]);
     assert_eq!(ok.status.code(), Some(0));
     assert!(ok.stderr.is_empty());
 }
@@ -341,7 +283,7 @@ fn config_errors_return_78_with_empty_stdout_exact_stderr_and_redaction() {
 #[test]
 fn help_exits_0_and_documents_exit_codes_and_version() {
     for flag in ["--help", "-h"] {
-        let out = run_cli(&[flag]);
+        let out = common::run_cli(&[flag]);
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -379,7 +321,7 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
         vec!["--json", ws_ok_s],
         vec!["--json", "--base", "origin/main", ws_ok_s],
     ] {
-        let out = run_cli(&args);
+        let out = common::run_cli(&args);
         assert_eq!(out.status.code(), Some(0), "expected exit 0 for {args:?}");
         assert!(
             !out.stdout.is_empty(),
@@ -401,7 +343,7 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
         vec!["--json", ws_rev_s],
         vec!["--json", "--base", "origin/main", ws_rev_s],
     ] {
-        let out = run_cli(&args);
+        let out = common::run_cli(&args);
         assert_eq!(out.status.code(), Some(1), "expected exit 1 for {args:?}");
         assert!(
             !out.stdout.is_empty(),
@@ -416,18 +358,13 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
     fs::create_dir_all(&ws_unk).unwrap();
     let no_remote = ws_unk.join("local-only");
     fs::create_dir_all(&no_remote).unwrap();
-    git_setup(&no_remote, &["init", "-b", "main"]);
-    git_setup(&no_remote, &["config", "user.name", "Fixture"]);
-    git_setup(
-        &no_remote,
-        &["config", "user.email", "fixture@example.invalid"],
-    );
+    common::git_setup(&no_remote, &["init", "-b", "main"]);
     fs::write(no_remote.join("README.md"), "local only\n").unwrap();
-    git_setup(&no_remote, &["add", "README.md"]);
-    git_setup(&no_remote, &["commit", "-m", "initial"]);
+    common::git_setup(&no_remote, &["add", "README.md"]);
+    common::git_setup(&no_remote, &["commit", "-m", "initial"]);
     let ws_unk_s = ws_unk.to_str().unwrap();
 
-    let unk_human = run_cli(&["--color=never", ws_unk_s]);
+    let unk_human = common::run_cli(&["--color=never", ws_unk_s]);
     assert_eq!(unk_human.status.code(), Some(2));
     let human_stdout = String::from_utf8_lossy(&unk_human.stdout);
     assert!(
@@ -440,7 +377,7 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
         vec!["--json", ws_unk_s],
         vec!["--json", "--base", "origin/main", ws_unk_s],
     ] {
-        let unk_json = run_cli(&schema_args);
+        let unk_json = common::run_cli(&schema_args);
         assert_eq!(unk_json.status.code(), Some(2));
         let parsed: Value =
             serde_json::from_slice(&unk_json.stdout).expect("exit 2 must emit valid JSON report");
@@ -456,19 +393,12 @@ fn scan_exit_codes_0_1_2_are_unchanged_on_synthetic_fixtures() {
 #[test]
 fn version_prints_one_line_and_runs_no_scan() {
     let tmp = TempDir::new().unwrap();
-    let sentinel_bin = tmp.path().join("sentinel-bin");
-    fs::create_dir_all(&sentinel_bin).unwrap();
-    let git_invoked = tmp.path().join("git-was-invoked");
-    let fake_git = sentinel_bin.join("git");
-    common::write_script(
-        &fake_git,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    );
+    let (sentinel_bin, git_invoked) = common::sentinel_git(tmp.path());
     let ws = tmp.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
     let ws_s = ws.to_str().unwrap();
 
-    let out = run_cli_with_path(&["--version", ws_s], &sentinel_bin);
+    let out = common::run_cli_with_path(&["--version", ws_s], &sentinel_bin);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -478,7 +408,7 @@ fn version_prints_one_line_and_runs_no_scan() {
     assert!(!git_invoked.exists(), "--version ran a scan");
 
     // A scan of the same folder does call Git, so the check above can fail.
-    run_cli_with_path(&[ws_s], &sentinel_bin);
+    common::run_cli_with_path(&[ws_s], &sentinel_bin);
     assert!(git_invoked.exists());
 }
 
@@ -494,19 +424,12 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
     // Plant hostile git config canary inside the repo.
     let canary = tmp.path().join("canary-ran");
     let canary_cmd = format!("touch '{}'", canary.display());
-    git_setup(&repo, &["config", "core.fsmonitor", &canary_cmd]);
-    git_setup(&repo, &["config", "diff.external", &canary_cmd]);
-    git_setup(&repo, &["config", "core.sshCommand", &canary_cmd]);
+    common::git_setup(&repo, &["config", "core.fsmonitor", &canary_cmd]);
+    common::git_setup(&repo, &["config", "diff.external", &canary_cmd]);
+    common::git_setup(&repo, &["config", "core.sshCommand", &canary_cmd]);
 
     // Plant a sentinel `git` wrapper on PATH that records any git invocation.
-    let sentinel_bin = tmp.path().join("sentinel-bin");
-    fs::create_dir_all(&sentinel_bin).unwrap();
-    let git_invoked = tmp.path().join("git-was-invoked");
-    let fake_git = sentinel_bin.join("git");
-    common::write_script(
-        &fake_git,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    );
+    let (sentinel_bin, git_invoked) = common::sentinel_git(tmp.path());
 
     let missing_cfg = tmp.path().join("missing.json");
     let bad_cfg = tmp.path().join("bad.json");
@@ -536,7 +459,7 @@ fn error_paths_perform_zero_writes_and_run_no_scan() {
             78,
         ),
     ] {
-        let out = run_cli_with_path(&args, &sentinel_bin);
+        let out = common::run_cli_with_path(&args, &sentinel_bin);
         assert_eq!(out.status.code(), Some(expected_code), "{label}");
         assert!(out.stdout.is_empty(), "{label}: stdout must be empty");
     }
@@ -566,7 +489,7 @@ fn unknown_config_keys_are_config_errors() {
     fs::write(&config, r#"{"exclude_dir": ["app"]}"#).unwrap();
     let (config, ws) = (config.to_str().unwrap(), ws.to_str().unwrap());
 
-    let out = run_cli(&["--config", config, ws]);
+    let out = common::run_cli(&["--config", config, ws]);
     assert_eq!(out.status.code(), Some(78));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8(out.stderr).unwrap();
@@ -574,7 +497,7 @@ fn unknown_config_keys_are_config_errors() {
     assert!(stderr.contains("`exclude_dirs`"), "{stderr}");
     assert!(stderr.trim_end().ends_with(CONFIG_FINAL_LINE), "{stderr}");
 
-    let out = run_cli(&["--redact", "--config", config, ws]);
+    let out = common::run_cli(&["--redact", "--config", config, ws]);
     assert_eq!(out.status.code(), Some(78));
     assert!(
         !String::from_utf8(out.stderr)

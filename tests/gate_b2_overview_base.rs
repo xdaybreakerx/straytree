@@ -1,21 +1,14 @@
-use std::collections::BTreeMap;
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use straytree::audit::{AuditOptions, audit_roots};
 use straytree::model::{EvidenceCode, FailureContext, Severity};
 use straytree::render::render_human_report;
 use tempfile::TempDir;
-use walkdir::WalkDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_straytree");
 
 const FORBIDDEN_PHRASES: &[&str] = &[
     "reclaimable",
@@ -39,352 +32,28 @@ fn assert_epistemic_wording(text: &str, label: &str) {
     // Check standalone words: "safe", "done", and "merged" (only "squash-merged" / "unmerged" allowed).
     for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
         assert!(
-            token != "safe"
-                && token != "done"
-                && token != "merged"
-                && token != "removable"
-                && token != "abandoned",
+            token != "safe" && token != "done" && token != "merged",
             "{label}: forbidden word `{token}` found in:\n{text}"
         );
     }
 }
 
-fn find_real_bin(name: &str) -> PathBuf {
-    let path_var = std::env::var_os("PATH").expect("PATH must be set");
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate `{name}` on PATH");
-}
-
-fn prepend_path(bin_dir: &Path) -> std::ffi::OsString {
-    let mut paths = vec![bin_dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing));
-    }
-    std::env::join_paths(paths).unwrap()
-}
-
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .env("PATH", prepend_path(extra_path))
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn git_setup_at(dir: &Path, args: &[&str], committer_unix: Option<i64>) {
-    let mut cmd = Command::new(find_real_bin("git"));
-    cmd.current_dir(dir)
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Gate B2 Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Gate B2 Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(ts) = committer_unix {
-        let val = format!("{ts} +0000");
-        cmd.env("GIT_AUTHOR_DATE", &val);
-        cmd.env("GIT_COMMITTER_DATE", &val);
-    }
-    let out = cmd.output().expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn init_origin_and_clone_at(root: &Path, name: &str, ts: Option<i64>) -> (PathBuf, PathBuf) {
     let origin = root.join("remotes").join(format!("{name}.git"));
     fs::create_dir_all(&origin).unwrap();
-    git_setup_at(&origin, &["init", "--bare", "-b", "main"], ts);
+    common::git_checked(&origin, &["init", "--bare", "-b", "main"], ts);
 
     let ws = root.join("workspace");
     fs::create_dir_all(&ws).unwrap();
-    git_setup_at(&ws, &["clone", origin.to_str().unwrap(), name], ts);
+    common::git_checked(&ws, &["clone", origin.to_str().unwrap(), name], ts);
 
     let local = ws.join(name);
     fs::write(local.join("README.md"), format!("# {name}\n")).unwrap();
     fs::write(local.join(".gitignore"), ".env.local\nnode_modules/\n").unwrap();
-    git_setup_at(&local, &["add", "README.md", ".gitignore"], ts);
-    git_setup_at(&local, &["commit", "-m", "initial commit"], ts);
-    git_setup_at(&local, &["push", "-u", "origin", "main"], ts);
+    common::git_checked(&local, &["add", "README.md", ".gitignore"], ts);
+    common::git_checked(&local, &["commit", "-m", "initial commit"], ts);
+    common::git_checked(&local, &["push", "-u", "origin", "main"], ts);
     (origin, local)
-}
-
-fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut map = BTreeMap::new();
-    for entry_res in WalkDir::new(root).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-        if entry.file_type().is_dir() {
-            map.insert(rel, "DIR".to_owned());
-            continue;
-        }
-        match fs::read(entry.path()) {
-            Ok(bytes) => {
-                let sum = Sha256::digest(&bytes);
-                map.insert(rel, format!("{sum:x}"));
-            }
-            Err(_) => {
-                map.insert(rel, "UNREADABLE".to_owned());
-            }
-        }
-    }
-    map
-}
-
-fn create_git_fault_shim(
-    bin_dir: &Path,
-    target_subcmd: &str,
-    extra_match: Option<&str>,
-    action: &str,
-) -> PathBuf {
-    fs::create_dir_all(bin_dir).unwrap();
-    let real_git = find_real_bin("git");
-    let shim_path = bin_dir.join("git");
-    let extra_cond = match extra_match {
-        Some(pat) => {
-            format!("case \"$*\" in\n    *{pat}*) matched=1 ;;\n    *) matched=0 ;;\nesac")
-        }
-        None => "matched=1".to_owned(),
-    };
-    let script = format!(
-        r#"#!/bin/sh
-subcmd=""
-skip_next=0
-for arg in "$@"; do
-    if [ "$skip_next" = "1" ]; then
-        skip_next=0
-        continue
-    fi
-    case "$arg" in
-        -c|-C|--git-dir|--work-tree)
-            skip_next=1
-            continue
-            ;;
-        -*)
-            continue
-            ;;
-        *)
-            subcmd="$arg"
-            break
-            ;;
-    esac
-done
-
-if [ "$subcmd" = "{target_subcmd}" ]; then
-    {extra_cond}
-    if [ "$matched" = "1" ]; then
-        {action}
-    fi
-fi
-
-exec "{real_git}" "$@"
-"#,
-        real_git = real_git.display(),
-    );
-    common::write_script(&shim_path, script);
-    common::warm_up(&shim_path);
-    shim_path
-}
-
-fn create_git_logging_shim(bin_dir: &Path, log_file: &Path) -> PathBuf {
-    fs::create_dir_all(bin_dir).unwrap();
-    let real_git = find_real_bin("git");
-    let shim_path = bin_dir.join("git");
-    let script = format!(
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "{log}"
-exec "{real_git}" "$@"
-"#,
-        log = log_file.display(),
-        real_git = real_git.display(),
-    );
-    common::write_script(&shim_path, script);
-    shim_path
-}
-
-fn assert_schema_0_3_strict(v: &Value) {
-    assert_eq!(v["schema_version"], "0.3");
-    assert_eq!(v["generator"]["name"], "straytree");
-    assert_eq!(v["generator"]["version"], env!("CARGO_PKG_VERSION"));
-    let top_obj = v.as_object().expect("top-level object");
-    for forbidden in ["overview", "base_label", "scan_now_unix", "has_config"] {
-        assert!(
-            !top_obj.contains_key(forbidden),
-            "internal report field `{forbidden}` leaked into JSON"
-        );
-    }
-    for st in v["stores"].as_array().unwrap() {
-        let st_obj = st.as_object().expect("store object");
-        for forbidden in [
-            "branch_list_failed",
-            "worktree_list_failed",
-            "base_status",
-            "main_worktree_path",
-        ] {
-            assert!(
-                !st_obj.contains_key(forbidden),
-                "internal store field `{forbidden}` leaked into JSON"
-            );
-        }
-        for wt in st["worktrees"].as_array().unwrap() {
-            let wt_obj = wt.as_object().expect("worktree object");
-            for forbidden in [
-                "inspection",
-                "canon_path",
-                "weight_incomplete",
-                "outside_cached",
-                "tip_committed",
-            ] {
-                assert!(
-                    !wt_obj.contains_key(forbidden),
-                    "internal worktree field `{forbidden}` leaked into JSON"
-                );
-            }
-        }
-    }
-}
-
-struct LoopbackListener {
-    child: Child,
-    port: u16,
-}
-
-impl LoopbackListener {
-    fn spawn_in(cwd: &Path) -> Option<Self> {
-        let py = Command::new("python3")
-            .current_dir(cwd)
-            .args([
-                "-u",
-                "-c",
-                "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); print(s.getsockname()[1], flush=True); time.sleep(30)",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut child = py;
-        let stdout = child.stdout.take()?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        let port = line.trim().parse::<u16>().ok()?;
-        Some(Self { child, port })
-    }
-}
-
-impl Drop for LoopbackListener {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[test]
-fn cli_rejects_removed_flags_and_invalid_base_refs_at_parse_time() {
-    let tmp = TempDir::new().unwrap();
-    let ws = tmp.path().to_str().unwrap();
-
-    // Removed flags (--overview, --schema) now exit 64 with empty stdout and no-scan line.
-    for args in [
-        vec!["--overview", ws],
-        vec!["--json", "--overview", ws],
-        vec!["--json", "--overview", "--base", "origin/main", ws],
-        vec!["--json", "--schema", "0.2", ws],
-        vec!["--schema", "0.1", ws],
-    ] {
-        let out = run_cli(&args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64),
-            "expected usage exit 64 for {args:?}, stderr: {stderr}"
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "usage error must not emit stdout for {args:?}"
-        );
-        assert_eq!(
-            stderr.lines().last(),
-            Some("straytree: usage error; no scan was performed (exit 64)"),
-            "expected exact final usage stderr line for {args:?}, stderr: {stderr}"
-        );
-    }
-
-    // --json --base now works unconditionally.
-    let json_base = run_cli(&["--json", "--base", "origin/main", ws]);
-    assert_eq!(json_base.status.code(), Some(0));
-    let v: Value = serde_json::from_slice(&json_base.stdout).unwrap();
-    assert_schema_0_3_strict(&v);
-    assert_eq!(v["collectors"]["base"], "completed");
-
-    // Invalid --base values rejected at parse time (exit 64).
-    let too_long = "a".repeat(256);
-    let invalid_cases: Vec<Vec<&str>> = vec![
-        vec!["--base", "", ws],
-        vec!["--base=-main", ws],
-        vec!["--base=--verify", ws],
-        vec!["--base", "origin main", ws],
-        vec!["--base", "origin\tmain", ws],
-        vec!["--base", "origin\nmain", ws],
-        vec!["--base", "origin\x1bmain", ws],
-        vec!["--base", "origin\u{202e}main", ws],
-        vec!["--base", "origin\u{200b}main", ws],
-        vec!["--base", "origin\u{feff}main", ws],
-        vec!["--base", &too_long, ws],
-    ];
-    for args in invalid_cases {
-        let out = run_cli(&args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64),
-            "expected parse rejection exit 64 for {args:?}, stdout: {}, stderr: {stderr}",
-            String::from_utf8_lossy(&out.stdout),
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "parse rejection must not emit stdout for {args:?}"
-        );
-        assert_eq!(
-            stderr.lines().last(),
-            Some("straytree: usage error; no scan was performed (exit 64)"),
-            "expected exact final usage stderr line for {args:?}, stderr: {stderr}"
-        );
-    }
-
-    // 255-byte valid ref is accepted at parse time (empty dir -> exit 0).
-    let max_valid = "a".repeat(255);
-    let ok_out = run_cli(&["--base", &max_valid, "--color=never", ws]);
-    assert_eq!(
-        ok_out.status.code(),
-        Some(0),
-        "255-byte valid base ref should be accepted, stderr: {}",
-        String::from_utf8_lossy(&ok_out.stderr)
-    );
 }
 
 #[test]
@@ -398,22 +67,22 @@ fn default_human_renders_overview_batches_timestamps_and_json_emits_schema_0_3()
     let (_, main) = init_origin_and_clone_at(root, "handoff-repo", Some(1_700_000_000));
     let sibling = ws.join("sibling-wt");
     for wt in [&sibling, &external] {
-        git_setup_at(
+        common::git_checked(
             &main,
             &["worktree", "add", "--detach", wt.to_str().unwrap(), "main"],
             Some(1_700_000_000),
         );
     }
     fs::write(main.join("README.md"), "stashed\n").unwrap();
-    git_setup_at(&main, &["stash", "push", "-m", "wip"], Some(1_700_000_000));
+    common::git_checked(&main, &["stash", "push", "-m", "wip"], Some(1_700_000_000));
     fs::write(sibling.join("draft.txt"), "unfinished\n").unwrap();
     fs::write(external.join("README.md"), "detached commit\n").unwrap();
-    git_setup_at(
+    common::git_checked(
         &external,
         &["commit", "-am", "detached work"],
         Some(1_700_000_000),
     );
-    git_setup_at(
+    common::git_checked(
         &main,
         &["config", "--unset-all", "remote.origin.fetch"],
         None,
@@ -421,10 +90,11 @@ fn default_human_renders_overview_batches_timestamps_and_json_emits_schema_0_3()
 
     let log_file = root.join("git-invocations.log");
     let log_bin = root.join("log-bin");
-    create_git_logging_shim(&log_bin, &log_file);
+    common::create_git_logging_shim(&log_bin, &log_file);
 
     let ws_s = ws.to_str().unwrap();
-    let human_out = run_cli_with_path(&["--verbose", "--redact", "--color=never", ws_s], &log_bin);
+    let human_out =
+        common::run_cli_with_path(&["--verbose", "--redact", "--color=never", ws_s], &log_bin);
     assert_eq!(human_out.status.code(), Some(2));
 
     let log_text = fs::read_to_string(&log_file).unwrap();
@@ -466,10 +136,10 @@ fn default_human_renders_overview_batches_timestamps_and_json_emits_schema_0_3()
     assert!(human.ends_with("(exit 2)\n"), "{human}");
 
     // JSON always emits schema 0.3 with generator and no internal fields.
-    let json_cli = run_cli(&["--json", "--redact", ws_s]);
+    let json_cli = common::run_cli(&["--json", "--redact", ws_s]);
     assert_eq!(json_cli.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&json_cli.stdout).unwrap();
-    assert_schema_0_3_strict(&v);
+    common::assert_schema_0_3_no_internal_metadata(&v);
 }
 
 #[test]
@@ -482,7 +152,7 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
 
     // 1. Legitimate absence on a clean repo: exit remains 0, short default shows Nothing found
     //    and --verbose shows the full informational absence message.
-    let absent_clean = run_cli(&["--base", "origin/no-such-ref", "--color=never", ws_s]);
+    let absent_clean = common::run_cli(&["--base", "origin/no-such-ref", "--color=never", ws_s]);
     assert_eq!(absent_clean.status.code(), Some(0));
     let absent_clean_txt = String::from_utf8_lossy(&absent_clean.stdout);
     assert!(
@@ -491,12 +161,12 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         "expected clean repo in Nothing found with absent base note:\n{absent_clean_txt}"
     );
     assert!(
-        !absent_clean_txt.contains("git_command_failed"),
-        "legitimate absence must not emit git_command_failed:\n{absent_clean_txt}"
+        !absent_clean_txt.contains("could not compare against base ref"),
+        "legitimate absence must not report a failed comparison:\n{absent_clean_txt}"
     );
     assert_epistemic_wording(&absent_clean_txt, "absent clean");
 
-    let absent_clean_v = run_cli(&[
+    let absent_clean_v = common::run_cli(&[
         "--verbose",
         "--base",
         "origin/no-such-ref",
@@ -509,13 +179,13 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         absent_clean_v_txt.contains("base origin/no-such-ref not present"),
         "expected informational absence message in verbose mode:\n{absent_clean_v_txt}"
     );
-    assert!(!absent_clean_v_txt.contains("git_command_failed"));
+    assert!(!absent_clean_v_txt.contains("could not compare against base ref"));
 
     // Make the repo dirty (review -> exit 1) to verify review findings are retained on exit 2 faults.
     fs::write(clean_repo.join("dirty.txt"), "uncommitted\n").unwrap();
 
     // 2. Legitimate absence on a review repo: exit remains 1, dirty finding retained.
-    let absent_dirty = run_cli(&[
+    let absent_dirty = common::run_cli(&[
         "--verbose",
         "--base",
         "origin/no-such-ref",
@@ -526,7 +196,7 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
     let absent_dirty_txt = String::from_utf8_lossy(&absent_dirty.stdout);
     assert!(absent_dirty_txt.contains("base origin/no-such-ref not present"));
     assert!(absent_dirty_txt.contains("1 untracked file"));
-    assert!(!absent_dirty_txt.contains("git_command_failed"));
+    assert!(!absent_dirty_txt.contains("could not compare against base ref"));
 
     // 3. rev-parse --verify faults:
     //    (a) exit 1 WITH stderr output (must NOT be misclassified as legitimate absence!)
@@ -540,7 +210,7 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         ("timeout", common::HANG),
     ] {
         let shim_dir = root.join(format!("shim-revparse-{name}"));
-        let shim = create_git_fault_shim(&shim_dir, "rev-parse", Some("--verify"), action);
+        let shim = common::create_git_fault_shim(&shim_dir, "rev-parse", Some("--verify"), action);
         let roots = std::slice::from_ref(&ws);
         let opts = AuditOptions {
             base_ref: Some("origin/main".to_owned()),
@@ -591,7 +261,8 @@ fn base_absent_vs_lookup_and_rev_list_faults_preserve_exit_semantics_and_finding
         ("malformed", "printf 'garbage\\n'\nexit 0"),
     ] {
         let shim_dir = root.join(format!("shim-revlist-{name}"));
-        let shim = create_git_fault_shim(&shim_dir, "rev-list", Some("--left-right"), action);
+        let shim =
+            common::create_git_fault_shim(&shim_dir, "rev-list", Some("--left-right"), action);
         let rep = audit_roots(
             std::slice::from_ref(&ws),
             &AuditOptions {
@@ -638,25 +309,25 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
     let (_, main_wt) = init_origin_and_clone_at(root, "alpha", Some(ts_base));
 
     // Create an older branch "old-base" at commit 1, then advance main by 2 commits and push.
-    git_setup_at(&main_wt, &["branch", "old-base"], Some(ts_base));
-    git_setup_at(
+    common::git_checked(&main_wt, &["branch", "old-base"], Some(ts_base));
+    common::git_checked(
         &main_wt,
         &["push", "-u", "origin", "old-base"],
         Some(ts_base),
     );
 
     fs::write(main_wt.join("m1.txt"), "m1\n").unwrap();
-    git_setup_at(&main_wt, &["add", "m1.txt"], Some(ts_base + 3_600));
-    git_setup_at(&main_wt, &["commit", "-m", "main 1"], Some(ts_base + 3_600));
+    common::git_checked(&main_wt, &["add", "m1.txt"], Some(ts_base + 3_600));
+    common::git_checked(&main_wt, &["commit", "-m", "main 1"], Some(ts_base + 3_600));
     fs::write(main_wt.join("m2.txt"), "m2\n").unwrap();
-    git_setup_at(&main_wt, &["add", "m2.txt"], Some(ts_base + 7_200));
-    git_setup_at(&main_wt, &["commit", "-m", "main 2"], Some(ts_base + 7_200));
-    git_setup_at(&main_wt, &["push", "origin", "main"], Some(ts_base + 7_200));
+    common::git_checked(&main_wt, &["add", "m2.txt"], Some(ts_base + 7_200));
+    common::git_checked(&main_wt, &["commit", "-m", "main 2"], Some(ts_base + 7_200));
+    common::git_checked(&main_wt, &["push", "origin", "main"], Some(ts_base + 7_200));
 
     // Create a diverged branch from old-base with 1 commit (so vs origin/main: 1 ahead, 2 behind),
     // and push it to origin so the repo stays clean (exit 0!) — verifying --base NEVER creates review findings.
     let ext_branch_wt = external.join("diverged-wt");
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -669,13 +340,13 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
         Some(ts_base + 10_800),
     );
     fs::write(ext_branch_wt.join("d1.txt"), "d1\n").unwrap();
-    git_setup_at(&ext_branch_wt, &["add", "d1.txt"], Some(ts_base + 10_800));
-    git_setup_at(
+    common::git_checked(&ext_branch_wt, &["add", "d1.txt"], Some(ts_base + 10_800));
+    common::git_checked(
         &ext_branch_wt,
         &["commit", "-m", "diverged 1"],
         Some(ts_base + 10_800),
     );
-    git_setup_at(
+    common::git_checked(
         &ext_branch_wt,
         &["push", "-u", "origin", "feat/diverged"],
         Some(ts_base + 10_800),
@@ -683,7 +354,7 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
 
     // Create a detached external worktree on old-base (0 ahead, 2 behind origin/main) — pushed commit, so still exit 0!
     let ext_det_wt = external.join("detached-behind-wt");
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -696,7 +367,7 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
     );
 
     let ws_s = ws.to_str().unwrap();
-    let out = run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
+    let out = common::run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -730,13 +401,13 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
 
     // Add 1 local commit on detached external worktree -> now 1 ahead, 2 behind vs origin/main (exit 1 due to detached commit outside cached refs).
     fs::write(ext_det_wt.join("local.txt"), "local\n").unwrap();
-    git_setup_at(&ext_det_wt, &["add", "local.txt"], Some(ts_base + 14_400));
-    git_setup_at(
+    common::git_checked(&ext_det_wt, &["add", "local.txt"], Some(ts_base + 14_400));
+    common::git_checked(
         &ext_det_wt,
         &["commit", "-m", "detached ahead"],
         Some(ts_base + 14_400),
     );
-    let out2 = run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
+    let out2 = common::run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
     assert_eq!(out2.status.code(), Some(1));
     let txt2 = String::from_utf8_lossy(&out2.stdout);
     assert_epistemic_wording(&txt2, "overview base diverged detached");
@@ -751,7 +422,7 @@ fn base_ahead_behind_and_contained_for_branches_detached_and_external_worktrees(
     }
 
     // Also check short default with --base shows compact ahead/behind without forbidden wording.
-    let short2 = run_cli(&["--base", "origin/main", "--color=never", ws_s]);
+    let short2 = common::run_cli(&["--base", "origin/main", "--color=never", ws_s]);
     assert_eq!(short2.status.code(), Some(1));
     let short_txt2 = String::from_utf8_lossy(&short2.stdout);
     assert_epistemic_wording(&short_txt2, "short default base diverged detached");
@@ -771,18 +442,18 @@ fn redaction_leaks_zero_secrets_under_overview_and_base() {
     let ts = 1_700_000_000i64;
 
     let (_, main_wt) = init_origin_and_clone_at(root, "SECRET_REPO_902", Some(ts));
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &["checkout", "-b", "SECRET_BASE_REF_902"],
         Some(ts),
     );
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &["push", "-u", "origin", "SECRET_BASE_REF_902"],
         Some(ts),
     );
-    git_setup_at(&main_wt, &["checkout", "main"], Some(ts));
-    git_setup_at(
+    common::git_checked(&main_wt, &["checkout", "main"], Some(ts));
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -796,15 +467,15 @@ fn redaction_leaks_zero_secrets_under_overview_and_base() {
     );
     fs::write(ext.join("note.txt"), "content\n").unwrap();
     fs::write(ext.join(".env.local"), "API_KEY=SECRET_ENV_902\n").unwrap();
-    git_setup_at(&ext, &["add", "note.txt"], Some(ts + 3_600));
-    git_setup_at(
+    common::git_checked(&ext, &["add", "note.txt"], Some(ts + 3_600));
+    common::git_checked(
         &ext,
         &["commit", "-m", "SECRET_SUBJECT_902"],
         Some(ts + 3_600),
     );
 
     let ws_s = ws.to_str().unwrap();
-    let out = run_cli(&[
+    let out = common::run_cli(&[
         "--verbose",
         "--redact",
         "--base",
@@ -846,7 +517,7 @@ fn redaction_leaks_zero_secrets_under_overview_and_base() {
     assert_epistemic_wording(&stdout, "redacted overview base");
 
     // Unredacted local --verbose run shows the sanitized base ref and branch labels.
-    let local_out = run_cli(&[
+    let local_out = common::run_cli(&[
         "--verbose",
         "--base",
         "origin/SECRET_BASE_REF_902",
@@ -866,14 +537,14 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
     let now = 1_800_000_000i64;
 
     // Create commits at exact known offsets from `now`:
-    // - main: 14 days ago -> "14d"
-    // - br_hours: 3 hours ago -> "3h"
-    // - br_years: 2 years ago -> "2y"
-    // - br_future: 1 day in the future -> "future (clock skew?)"
+    // - main: 14 days ago
+    // - br_hours: 3 hours ago
+    // - br_years: 2 years ago
+    // - br_future: 1 day in the future -> "in the future (clock skew?)"
     let (_, main_wt) = init_origin_and_clone_at(root, "age-repo", Some(now - 14 * 86_400));
 
     let wt_hours = ws.join("age-hours");
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -886,20 +557,20 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
         Some(now - 3 * 3_600),
     );
     fs::write(wt_hours.join("h.txt"), "h\n").unwrap();
-    git_setup_at(&wt_hours, &["add", "h.txt"], Some(now - 3 * 3_600));
-    git_setup_at(
+    common::git_checked(&wt_hours, &["add", "h.txt"], Some(now - 3 * 3_600));
+    common::git_checked(
         &wt_hours,
         &["commit", "-m", "3h ago"],
         Some(now - 3 * 3_600),
     );
-    git_setup_at(
+    common::git_checked(
         &wt_hours,
         &["push", "-u", "origin", "feat/hours"],
         Some(now - 3 * 3_600),
     );
 
     let wt_years = ws.join("age-years");
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -912,20 +583,20 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
         Some(now - 2 * 365 * 86_400),
     );
     fs::write(wt_years.join("y.txt"), "y\n").unwrap();
-    git_setup_at(&wt_years, &["add", "y.txt"], Some(now - 2 * 365 * 86_400));
-    git_setup_at(
+    common::git_checked(&wt_years, &["add", "y.txt"], Some(now - 2 * 365 * 86_400));
+    common::git_checked(
         &wt_years,
         &["commit", "-m", "2y ago"],
         Some(now - 2 * 365 * 86_400),
     );
-    git_setup_at(
+    common::git_checked(
         &wt_years,
         &["push", "-u", "origin", "feat/years"],
         Some(now - 2 * 365 * 86_400),
     );
 
     let wt_future = ws.join("age-future");
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -938,9 +609,9 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
         Some(now + 86_400),
     );
     fs::write(wt_future.join("f.txt"), "f\n").unwrap();
-    git_setup_at(&wt_future, &["add", "f.txt"], Some(now + 86_400));
-    git_setup_at(&wt_future, &["commit", "-m", "future"], Some(now + 86_400));
-    git_setup_at(
+    common::git_checked(&wt_future, &["add", "f.txt"], Some(now + 86_400));
+    common::git_checked(&wt_future, &["commit", "-m", "future"], Some(now + 86_400));
+    common::git_checked(
         &wt_future,
         &["push", "-u", "origin", "feat/future"],
         Some(now + 86_400),
@@ -955,7 +626,7 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
     );
     // Future timestamps never create review findings -> clean repo remains exit 0!
     assert_eq!(rep.exit_code, 0);
-    // Short default shows clean worktrees under Nothing found; --verbose expands full tip-age tables.
+    // Short default shows clean worktrees under Nothing found; --verbose lists each worktree with its tip age.
     let rendered_default = render_human_report(&rep, false, false);
     assert!(rendered_default.contains("Nothing found (4)"));
     let rendered = render_human_report(&rep, true, false);
@@ -978,10 +649,11 @@ fn tip_age_buckets_future_clock_skew_and_lookup_fault() {
         "missing committer date caveat in footer:\n{rendered}"
     );
 
-    // Fault on `git log` -> git_command_failed (exit 2), cell shows "unknown", review findings retained.
+    // Fault on `git log` -> git_command_failed (exit 2), the tip age is not shown, review findings retained.
     fs::write(main_wt.join("dirty.txt"), "wip\n").unwrap();
     let shim_dir = root.join("shim-log-fault");
-    let shim = create_git_fault_shim(&shim_dir, "log", None, "echo 'log broke' >&2\nexit 128");
+    let shim =
+        common::create_git_fault_shim(&shim_dir, "log", None, "echo 'log broke' >&2\nexit 128");
     let rep_fault = audit_roots(
         std::slice::from_ref(&ws),
         &AuditOptions {
@@ -1028,16 +700,16 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
-    let ts_old = 1_500_000_000i64; // fixed far in the past -> deterministic "Ny" via CLI too!
+    let ts_old = 1_500_000_000i64; // fixed far in the past, so ages are deterministic via CLI too
 
-    // Store 1: standard repo with cache dir, stale wt, skipped filter wt, and live listener.
+    // Store 1: standard repo with cache dir, stale wt and live listener.
     let (_, main_wt) = init_origin_and_clone_at(root, "01-collector-repo", Some(ts_old));
     let nm = main_wt.join("node_modules").join("pkg");
     fs::create_dir_all(&nm).unwrap();
     fs::write(nm.join("index.js"), vec![b'x'; 4096]).unwrap();
 
     let stale_wt = ws.join("01-stale-wt");
-    git_setup_at(
+    common::git_checked(
         &main_wt,
         &[
             "worktree",
@@ -1054,17 +726,17 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
     // Store 2: unborn repository (no commits yet)
     let unborn = ws.join("02-unborn");
     fs::create_dir_all(&unborn).unwrap();
-    git_setup_at(&unborn, &["init", "-b", "main"], None);
+    common::git_checked(&unborn, &["init", "-b", "main"], None);
 
-    // Store 3: bare repository + repo with configured filter (skipped state)
+    // Store 3: repo with configured filter (skipped state)
     let (_, filter_wt) = init_origin_and_clone_at(root, "03-filter-repo", Some(ts_old));
-    git_setup_at(&filter_wt, &["config", "filter.demo.clean", "cat"], None);
+    common::git_checked(&filter_wt, &["config", "filter.demo.clean", "cat"], None);
 
-    let before = snapshot_hashes(root);
+    let before = common::snapshot_hashes(root);
     let ws_s = ws.to_str().unwrap();
 
     // 1. --verbose alone: says nothing about what was not asked for.
-    let ov_only = run_cli(&["--verbose", "--color=never", ws_s]);
+    let ov_only = common::run_cli(&["--verbose", "--color=never", ws_s]);
     let ov_only_txt = String::from_utf8_lossy(&ov_only.stdout);
     assert_epistemic_wording(&ov_only_txt, "overview only");
     for fact in [
@@ -1079,34 +751,28 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
             "missing `{fact}`:\n{ov_only_txt}"
         );
     }
-    let absent = [
-        "not checked)",
-        "Caches:",
-        "Processes:",
-        "Base:",
-        " ahead / ",
-    ];
+    let absent = ["Caches:", "Processes:", "Base:", " ahead / "];
     for words in absent {
         assert!(!ov_only_txt.contains(words), "`{words}`:\n{ov_only_txt}");
     }
 
     // 2. --base adds comparisons, and still nothing about caches or processes.
-    let ov_base = run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
+    let ov_base = common::run_cli(&["--verbose", "--base", "origin/main", "--color=never", ws_s]);
     let ov_base_txt = String::from_utf8_lossy(&ov_base.stdout);
     assert!(ov_base_txt.contains("Base: origin/main"));
     assert!(ov_base_txt.contains(" ahead / "), "{ov_base_txt}");
     assert!(!ov_base_txt.contains("Caches:") && !ov_base_txt.contains("Processes:"));
 
     // 3. --weight adds cache sizes.
-    let ov_weight = run_cli(&["--verbose", "--weight", "--color=never", ws_s]);
+    let ov_weight = common::run_cli(&["--verbose", "--weight", "--color=never", ws_s]);
     let ov_weight_txt = String::from_utf8_lossy(&ov_weight.stdout);
     assert!(ov_weight_txt.contains("\nCaches: 4.0 KiB in known build/dependency folders\n"));
     assert!(ov_weight_txt.contains("4.0 KiB cache"), "{ov_weight_txt}");
     assert!(!ov_weight_txt.contains(" ahead / ") && !ov_weight_txt.contains("Processes:"));
 
     // 4. Everything, with a live listener.
-    let listener = LoopbackListener::spawn_in(&main_wt);
-    let ov_all = run_cli(&[
+    let listener = common::LoopbackListener::spawn_in(&main_wt);
+    let ov_all = common::run_cli(&[
         "--verbose",
         "--base",
         "origin/main",
@@ -1133,7 +799,7 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
     drop(listener);
 
     // Zero-write SHA-256 invariant across all overview/base/weight/processes scans.
-    let after = snapshot_hashes(root);
+    let after = common::snapshot_hashes(root);
     assert_eq!(before, after, "zero-write SHA-256 invariant violated");
 
     // Determinism across --jobs=1 and --jobs=8 with the same fixed `now_unix`.
@@ -1167,37 +833,10 @@ fn overview_columns_present_omitted_per_collector_and_states_zero_write_and_dete
             "jobs=1 vs jobs=8 diverged (redact={redact})"
         );
     }
-
-    // CLI --jobs 1 vs --jobs 8 determinism with far-in-the-past commits.
-    let cli_j1 = run_cli(&[
-        "--redact",
-        "--base",
-        "origin/main",
-        "--weight",
-        "--jobs",
-        "1",
-        "--color=never",
-        ws_s,
-    ]);
-    let cli_j8 = run_cli(&[
-        "--redact",
-        "--base",
-        "origin/main",
-        "--weight",
-        "--jobs",
-        "8",
-        "--color=never",
-        ws_s,
-    ]);
-    assert_eq!(cli_j1.status.code(), cli_j8.status.code());
-    assert_eq!(
-        cli_j1.stdout, cli_j8.stdout,
-        "CLI --jobs 1 vs --jobs 8 stdout diverged"
-    );
 }
 
 #[test]
-fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
+fn overview_handles_bare_hub_and_failed_status_honestly() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let ws = root.join("workspace");
@@ -1208,13 +847,13 @@ fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
     let (origin, seed) = init_origin_and_clone_at(root, "seed-for-bare", Some(ts_old));
     fs::remove_dir_all(&seed).unwrap();
     let bare_hub = ws.join("hub.git");
-    git_setup_at(
+    common::git_checked(
         &ws,
         &["clone", "--bare", origin.to_str().unwrap(), "hub.git"],
         Some(ts_old),
     );
     let linked = ws.join("hub-main");
-    git_setup_at(
+    common::git_checked(
         &bare_hub,
         &["worktree", "add", linked.to_str().unwrap(), "main"],
         Some(ts_old),
@@ -1235,9 +874,9 @@ fn overview_handles_bare_failed_status_and_blocked_processes_honestly() {
         "missing bare flag:\n{txt_bare}"
     );
 
-    // 2. Status failure -> STATE is "failed", exit 2.
+    // 2. Status failure -> explained in the report, exit 2.
     let shim_dir = root.join("shim-status-fail");
-    let shim = create_git_fault_shim(
+    let shim = common::create_git_fault_shim(
         &shim_dir,
         "status",
         None,

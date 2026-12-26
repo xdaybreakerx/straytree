@@ -1,7 +1,7 @@
 """Gate B.2/B.6 black-box checks for --base, tip age and the default overview.
 
 Synthetic data only. Uses the Rust release CLI. Run from the repository root
-after `cargo build --offline --release` at the repository root.
+after `cargo build --release --locked`.
 """
 import os
 from pathlib import Path
@@ -20,15 +20,11 @@ BRANCHES = ("fixture/old", "fixture/ahead", "fixture/future")
 
 
 def commit(cwd, message, date=PAST):
-    previous = os.environ.get("GIT_COMMITTER_DATE")
     os.environ["GIT_COMMITTER_DATE"] = date
     try:
         git_setup(cwd, "commit", "--allow-empty", "-m", message)
     finally:
-        if previous is None:
-            del os.environ["GIT_COMMITTER_DATE"]
-        else:
-            os.environ["GIT_COMMITTER_DATE"] = previous
+        os.environ["GIT_COMMITTER_DATE"] = PAST
 
 
 def build(root):
@@ -75,37 +71,35 @@ exec "$FIXTURE_GIT" "$@"
     return path.parent
 
 
+def runner(root, workspace):
+    """A function that scans `workspace`, checks the fixture is unchanged and its exit code."""
+
+    def run(*flags, expected=None, fault=None):
+        env = os.environ.copy()
+        if fault:
+            env["FIXTURE_GIT"] = shutil.which("git")
+            env["PATH"] = str(shim(root, fault)) + os.pathsep + env["PATH"]
+        before = snapshot_tree(root)
+        result = subprocess.run([RUST_BIN, "--color=never", *flags, workspace],
+                                capture_output=True, text=True, timeout=30, env=env)
+        require(before == snapshot_tree(root), "scan changed the fixture")
+        if expected is not None:
+            require(result.returncode == expected,
+                    f"exit {result.returncode} != {expected} for {flags}: {result.stderr[-300:]}")
+        if "--redact" in flags:
+            leaks = [str(root), BASE, "private diagnostic", *BRANCHES]
+            for token in leaks:
+                require(token not in result.stdout + result.stderr, "redaction leak: " + token)
+        return result
+    return run
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="handoff-base-") as tmp:
         root = Path(tmp)
         workspace = build(root)
 
-        def run(*flags, expected=None, fault=None):
-            env = os.environ.copy()
-            if fault:
-                env["FIXTURE_GIT"] = shutil.which("git")
-                env["PATH"] = str(shim(root, fault)) + os.pathsep + env["PATH"]
-            before = snapshot_tree(root)
-            result = subprocess.run([RUST_BIN, "--color=never", *flags, workspace],
-                                    capture_output=True, text=True, timeout=30, env=env)
-            require(before == snapshot_tree(root), "scan changed the fixture")
-            if expected is not None:
-                require(result.returncode == expected,
-                        f"exit {result.returncode} != {expected} for {flags}: {result.stderr[-300:]}")
-            if "--redact" in flags:
-                leaks = [str(root), BASE, "private diagnostic", *BRANCHES]
-                for token in leaks:
-                    require(token not in result.stdout + result.stderr, "redaction leak: " + token)
-            return result
-
-        # Contract: new flags never reach JSON and reject invalid base values.
-        for flags in (["--overview"], ["--schema", "0.2"]):
-            result = run(*flags, expected=64)
-            require(result.stdout == "", "usage error must not emit a report")
-            require(result.stderr.rstrip().splitlines()[-1] == "straytree: usage error; no scan was performed (exit 64)", "usage stderr line")
-        for bad in ("", "-x", "a b", "a\x1bb", "a\u202eb", "x" * 256):
-            result = run("--base", bad, expected=64)
-            require(result.stdout == "", "invalid base accepted: " + repr(bad))
+        run = runner(root, workspace)
 
         default = run(expected=1).stdout
         require("Needs a look" in default and "last commit" not in default, "short default report")

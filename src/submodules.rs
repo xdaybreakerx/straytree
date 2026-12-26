@@ -230,12 +230,7 @@ fn git_dir_owned_by_current_user(git_dir: &Path) -> bool {
 }
 
 fn common_dir_failure() -> Finding {
-    Finding::simple(
-        EvidenceCode::GitCommandFailed,
-        Severity::Unknown,
-        Certainty::Unavailable,
-    )
-    .with_failure(FailureContext::CommonDirCheck)
+    Finding::git_failed(FailureContext::CommonDirCheck)
 }
 
 fn inaccessible_finding() -> Finding {

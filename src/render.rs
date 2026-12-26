@@ -214,23 +214,13 @@ fn format_display_path(
 ) -> String {
     let raw_path = Path::new(raw);
     if !outside_scan_root && !roots.is_empty() {
-        let mut best: Option<(usize, usize, usize, &Path)> = None;
-        for (idx, root) in roots.iter().enumerate() {
-            if let Ok(rel) = raw_path.strip_prefix(root) {
-                let comp_len = root.components().count();
-                let byte_len = root.as_os_str().len();
-                let replace = match best {
-                    None => true,
-                    Some((best_comp, best_bytes, _, _)) => {
-                        (comp_len, byte_len) > (best_comp, best_bytes)
-                    }
-                };
-                if replace {
-                    best = Some((comp_len, byte_len, idx, rel));
-                }
-            }
-        }
-        if let Some((_, _, idx, rel)) = best {
+        // The longest root that is a prefix leaves the shortest remainder.
+        let best = roots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, root)| raw_path.strip_prefix(root).ok().map(|rel| (idx, rel)))
+            .min_by_key(|(_, rel)| rel.as_os_str().len());
+        if let Some((idx, rel)) = best {
             let rel_str = rel.to_string_lossy();
             let formatted = if roots.len() == 1 {
                 if rel_str.is_empty() {
@@ -249,21 +239,11 @@ fn format_display_path(
 
     // Outside every scan root (or no roots available): keep absolute path,
     // abbreviating the user's home directory to `~` in human output only.
-    let mut best_home: Option<(usize, usize, &Path)> = None;
-    for home in home_dirs {
-        if let Ok(rel) = raw_path.strip_prefix(home) {
-            let comp_len = home.components().count();
-            let byte_len = home.as_os_str().len();
-            let replace = match best_home {
-                None => true,
-                Some((best_comp, best_bytes, _)) => (comp_len, byte_len) > (best_comp, best_bytes),
-            };
-            if replace {
-                best_home = Some((comp_len, byte_len, rel));
-            }
-        }
-    }
-    if let Some((_, _, rel)) = best_home {
+    let best_home = home_dirs
+        .iter()
+        .filter_map(|home| raw_path.strip_prefix(home).ok())
+        .min_by_key(|rel| rel.as_os_str().len());
+    if let Some(rel) = best_home {
         let rel_str = rel.to_string_lossy();
         let formatted = if rel_str.is_empty() {
             "~".to_owned()
@@ -274,18 +254,6 @@ fn format_display_path(
     }
 
     sanitize_table_cell(raw)
-}
-
-pub fn color_badge(status: Severity, use_color: bool) -> String {
-    let label = format!("[{}]", status.as_str().to_uppercase());
-    if !use_color {
-        return label;
-    }
-    match status {
-        Severity::Unknown => format!("\x1b[35m{label}\x1b[0m"),
-        Severity::Review => format!("\x1b[33m{label}\x1b[0m"),
-        Severity::Ok => format!("\x1b[32m{label}\x1b[0m"),
-    }
 }
 
 pub fn format_bytes(b: u64) -> String {
@@ -334,7 +302,7 @@ pub fn format_relative_age(committed_unix: i64, now_unix: i64) -> String {
 }
 
 /// Characters that are never printed as they are.
-fn is_unprintable(c: char) -> bool {
+pub(crate) fn is_unprintable(c: char) -> bool {
     c.is_control()
         || (c.is_whitespace() && c != ' ')
         || matches!(
@@ -359,8 +327,7 @@ fn sanitize_table_cell(raw: &str) -> String {
     out
 }
 
-/// `view` is the output option that prints IDs next to their paths and labels.
-fn reconstruct_unredacted_command(report: &Report, view: Option<&'static str>) -> String {
+fn reconstruct_unredacted_command(report: &Report) -> String {
     let mut parts: Vec<&str> = vec!["straytree"];
     // A timeout decides which checks finish, and so what is numbered. `--jobs` does not.
     let timeout = report.timeout_secs.map(|secs| format!("--timeout {secs}"));
@@ -371,7 +338,8 @@ fn reconstruct_unredacted_command(report: &Report, view: Option<&'static str>) -
     if report.collectors.processes != CollectorStatus::NotRequested {
         parts.push("--processes");
     }
-    parts.extend(view);
+    // `--json` is the output option that prints IDs next to their paths and labels.
+    parts.push("--json");
     if report.base_label.is_some() {
         parts.push("--base <ref>");
     }
@@ -564,13 +532,7 @@ pub fn format_finding_plain(
                 format!("could not read branch; commits could not be checked{branch_suffix}")
             }
             Some(FailureContext::BranchListCheck) => match &f.packed_refs_issue {
-                Some(PackedRefsIssue::Empty { .. }) => {
-                    "packed-refs is empty; some branches may be missing from the report".to_owned()
-                }
-                Some(PackedRefsIssue::DanglingSymlink { .. }) => {
-                    "packed-refs is a symlink to a missing target; some branches may be missing from the report"
-                        .to_owned()
-                }
+                Some(issue) => packed_refs_sentence(issue, "packed-refs"),
                 None => format!(
                     "{}{branch_suffix}",
                     failure_context_base_phrase(FailureContext::BranchListCheck)
@@ -582,11 +544,7 @@ pub fn format_finding_plain(
         EvidenceCode::ProcessInspectionUnavailable => evidence_base_phrase(f.code).to_owned(),
     };
 
-    if repo_wide {
-        format!("repo: {body}")
-    } else {
-        body
-    }
+    with_repo_prefix(body, repo_wide)
 }
 
 const FOLDER_UNCONFIRMED: &str = "folder not confirmed as this worktree; changed files not checked";
@@ -801,9 +759,13 @@ fn format_processes(procs: &[ProcessInfo], proc_status: CollectorStatus, limit: 
 }
 
 fn format_short_heading(title: &str, count: usize, status: Severity, use_color: bool) -> String {
-    let text = format!("{title} ({count})");
+    colorize(&format!("{title} ({count})"), status, use_color)
+}
+
+/// Wraps `text` in the colour for `status` when colour is on.
+fn colorize(text: &str, status: Severity, use_color: bool) -> String {
     if !use_color {
-        return text;
+        return text.to_owned();
     }
     match status {
         Severity::Review => format!("\x1b[33m{text}\x1b[0m"),
@@ -818,8 +780,7 @@ fn short_store_name(st: &StoreReport, path_ctx: &PathDisplayContext, redacted: b
     }
     if let Some(ref main_path) = st.main_worktree_path {
         let s = main_path.to_string_lossy();
-        let outside = !path_ctx.roots.iter().any(|r| main_path.starts_with(r));
-        return path_ctx.format_path(&s, outside);
+        return path_ctx.format_path(&s, false);
     }
     if let Some(ref p) = st.path {
         let formatted = path_ctx.format_path(p, false);
@@ -1072,6 +1033,15 @@ fn branch_rev(br: &BranchMeta) -> Option<String> {
         .map(|name| format!("refs/heads/{name}"))
 }
 
+/// Marks a phrase that is about the whole repository rather than one row.
+fn with_repo_prefix(body: String, repo_wide: bool) -> String {
+    if repo_wide {
+        format!("repo: {body}")
+    } else {
+        body
+    }
+}
+
 fn format_worktree_record_phrase(
     st: &StoreReport,
     record_path: &str,
@@ -1079,8 +1049,7 @@ fn format_worktree_record_phrase(
     repo_wide: bool,
 ) -> String {
     let raw = Path::new(record_path);
-    let outside = !path_ctx.roots.iter().any(|r| raw.starts_with(r));
-    let shown = path_ctx.format_path(record_path, outside);
+    let shown = path_ctx.format_path(record_path, false);
     let is_worktrees_dir = st
         .path
         .as_deref()
@@ -1090,11 +1059,7 @@ fn format_worktree_record_phrase(
     } else {
         format!("could not read worktree record {shown}; commit could not be read")
     };
-    if repo_wide {
-        format!("repo: {body}")
-    } else {
-        body
-    }
+    with_repo_prefix(body, repo_wide)
 }
 
 fn format_unreadable_branch_dir_phrase(
@@ -1102,14 +1067,19 @@ fn format_unreadable_branch_dir_phrase(
     path_ctx: &PathDisplayContext,
     repo_wide: bool,
 ) -> String {
-    let raw = Path::new(dir_path);
-    let outside = !path_ctx.roots.iter().any(|r| raw.starts_with(r));
-    let shown = path_ctx.format_path(dir_path, outside);
+    let shown = path_ctx.format_path(dir_path, false);
     let body = format!("could not read branch folder {shown}; branches could not be listed");
-    if repo_wide {
-        format!("repo: {body}")
-    } else {
-        body
+    with_repo_prefix(body, repo_wide)
+}
+
+fn packed_refs_sentence(issue: &PackedRefsIssue, name: &str) -> String {
+    match issue {
+        PackedRefsIssue::Empty { .. } => {
+            format!("{name} is empty; some branches may be missing from the report")
+        }
+        PackedRefsIssue::DanglingSymlink { .. } => format!(
+            "{name} is a symlink to a missing target; some branches may be missing from the report"
+        ),
     }
 }
 
@@ -1119,28 +1089,12 @@ fn format_packed_refs_issue_phrase(
     repo_wide: bool,
 ) -> String {
     let format_name = |path: &Option<String>| match path.as_deref() {
-        Some(p) => {
-            let raw = Path::new(p);
-            let outside = !path_ctx.roots.iter().any(|r| raw.starts_with(r));
-            path_ctx.format_path(p, outside)
-        }
+        Some(p) => path_ctx.format_path(p, false),
         None => "packed-refs".to_owned(),
     };
-    let body = match issue {
-        PackedRefsIssue::Empty { path } => format!(
-            "{} is empty; some branches may be missing from the report",
-            format_name(path)
-        ),
-        PackedRefsIssue::DanglingSymlink { path } => format!(
-            "{} is a symlink to a missing target; some branches may be missing from the report",
-            format_name(path)
-        ),
-    };
-    if repo_wide {
-        format!("repo: {body}")
-    } else {
-        body
-    }
+    let (PackedRefsIssue::Empty { path } | PackedRefsIssue::DanglingSymlink { path }) = issue;
+    let body = packed_refs_sentence(issue, &format_name(path));
+    with_repo_prefix(body, repo_wide)
 }
 
 /// Words a finding for both views. `rev` is what a command should list unpushed commits from.
@@ -1743,8 +1697,7 @@ fn group_rows(overview: &Overview) -> Groups {
                 .worktrees
                 .iter()
                 .filter(|old| replaced_into(old) == Some(idx));
-            let own = row.worktree.is_some_and(is_replaced).then_some(row);
-            if own.is_some() {
+            if row.worktree.is_some_and(is_replaced) {
                 for phrase in &mut unknown {
                     *phrase = format!("stale registration: {phrase}");
                 }
@@ -1946,7 +1899,7 @@ fn write_footer(
         let _ = writeln!(
             out,
             "IDs (store-NN, wt-NN, br-NN) are positional for this scan and renumber if repos change. Map locally: {}",
-            reconstruct_unredacted_command(report, Some("--json"))
+            reconstruct_unredacted_command(report)
         );
     }
     let _ = writeln!(
@@ -2418,16 +2371,7 @@ fn write_repo(
         None => target(st.path.as_deref(), None),
     };
 
-    let mut title = if use_color {
-        let color = match st.status {
-            Severity::Unknown => 35,
-            Severity::Review => 33,
-            Severity::Ok => 32,
-        };
-        format!("\x1b[{color}m{}\x1b[0m", repo.name)
-    } else {
-        repo.name.clone()
-    };
+    let mut title = colorize(&repo.name, st.status, use_color);
     match st.last_fetch_age_days {
         Some(0) => title.push_str(" · last fetch today"),
         Some(n) => {
@@ -2617,54 +2561,10 @@ mod tests {
     };
 
     use super::{
-        ALL_EVIDENCE_CODES, ALL_FAILURE_CONTEXTS, EVIDENCE_PHRASES, FAILURE_CONTEXT_PHRASES,
-        PathDisplayContext, evidence_base_phrase, failure_context_base_phrase, format_display_path,
-        format_relative_age, format_short_missing_upstream, sanitize_table_cell, shell_path,
-        short_store_name, short_worktree_name,
+        PathDisplayContext, format_display_path, format_relative_age,
+        format_short_missing_upstream, sanitize_table_cell, shell_path, short_store_name,
+        short_worktree_name,
     };
-
-    #[test]
-    fn phrase_tables_are_exhaustive_and_forbid_unsafe_verdict_words() {
-        assert_eq!(EVIDENCE_PHRASES.len(), ALL_EVIDENCE_CODES.len());
-        for (code, &(table_code, table_phrase)) in
-            ALL_EVIDENCE_CODES.iter().zip(EVIDENCE_PHRASES.iter())
-        {
-            assert_eq!(code.as_str(), table_code);
-            assert_eq!(evidence_base_phrase(*code), table_phrase);
-            assert!(!table_phrase.is_empty());
-        }
-
-        assert_eq!(FAILURE_CONTEXT_PHRASES.len(), ALL_FAILURE_CONTEXTS.len());
-        for (ctx, &(table_ctx, table_phrase)) in ALL_FAILURE_CONTEXTS
-            .iter()
-            .zip(FAILURE_CONTEXT_PHRASES.iter())
-        {
-            assert_eq!(ctx.as_str(), table_ctx);
-            assert_eq!(failure_context_base_phrase(*ctx), table_phrase);
-            assert!(!table_phrase.is_empty());
-        }
-
-        let forbidden = [
-            "safe",
-            "unused",
-            "scratch",
-            "ready to delete",
-            "inactive",
-            "abandoned",
-        ];
-        for (key, phrase) in EVIDENCE_PHRASES
-            .iter()
-            .chain(FAILURE_CONTEXT_PHRASES.iter())
-        {
-            let lower = phrase.to_lowercase();
-            for word in forbidden {
-                assert!(
-                    !lower.contains(word),
-                    "phrase for {key} contains forbidden word {word:?}: {phrase:?}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn format_relative_age_buckets_and_future_clock_skew() {

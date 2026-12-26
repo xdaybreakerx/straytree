@@ -42,16 +42,6 @@ pub enum CollectorStatus {
     Incomplete,
 }
 
-impl CollectorStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CollectorStatus::NotRequested => "not_requested",
-            CollectorStatus::Completed => "completed",
-            CollectorStatus::Incomplete => "incomplete",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CollectorSummary {
     pub git: CollectorStatus,
@@ -68,16 +58,6 @@ pub enum Severity {
     Ok,
 }
 
-impl Severity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Severity::Unknown => "unknown",
-            Severity::Review => "review",
-            Severity::Ok => "ok",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Certainty {
@@ -86,20 +66,6 @@ pub enum Certainty {
     UncertainMayBeSquashMergedOrStaleFetch,
     Heuristic,
     Unavailable,
-}
-
-impl Certainty {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Certainty::Confirmed => "confirmed",
-            Certainty::LocalCacheOnly => "local_cache_only",
-            Certainty::UncertainMayBeSquashMergedOrStaleFetch => {
-                "uncertain_may_be_squash_merged_or_stale_fetch"
-            }
-            Certainty::Heuristic => "heuristic",
-            Certainty::Unavailable => "unavailable",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -351,20 +317,8 @@ impl Finding {
         count: usize,
     ) -> Self {
         Self {
-            code,
-            severity,
-            certainty,
             count: Some(count),
-            commit_count: None,
-            next_check: code.next_check_hint(),
-            dirty_breakdown: None,
-            branch: None,
-            failure_context: None,
-            worktree_record: None,
-            local_config_names: Vec::new(),
-            ref_unreadable: false,
-            unreadable_branch_dir: None,
-            packed_refs_issue: None,
+            ..Self::simple(code, severity, certainty)
         }
     }
 
@@ -375,20 +329,8 @@ impl Finding {
         commit_count: usize,
     ) -> Self {
         Self {
-            code,
-            severity,
-            certainty,
-            count: None,
             commit_count: Some(commit_count),
-            next_check: code.next_check_hint(),
-            dirty_breakdown: None,
-            branch: None,
-            failure_context: None,
-            worktree_record: None,
-            local_config_names: Vec::new(),
-            ref_unreadable: false,
-            unreadable_branch_dir: None,
-            packed_refs_issue: None,
+            ..Self::simple(code, severity, certainty)
         }
     }
 
@@ -405,6 +347,16 @@ impl Finding {
     pub fn with_failure(mut self, context: FailureContext) -> Self {
         self.failure_context = Some(context);
         self
+    }
+
+    /// The finding for a Git command that failed, with the check that was running.
+    pub fn git_failed(context: FailureContext) -> Self {
+        Self::simple(
+            EvidenceCode::GitCommandFailed,
+            Severity::Unknown,
+            Certainty::Unavailable,
+        )
+        .with_failure(context)
     }
 
     pub fn with_worktree_record(mut self, path: String) -> Self {

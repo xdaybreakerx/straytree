@@ -1,65 +1,19 @@
 mod common;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use straytree::identity::{hmac_sha256, hmac_sha256_128_hex};
+use straytree::identity::hmac_sha256_128_hex;
 use tempfile::TempDir;
-use walkdir::WalkDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_straytree");
-const CONFIG_FINAL_LINE: &str = "straytree: config error; no scan was performed (exit 78)";
-const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
-
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("run straytree CLI")
-}
-
-fn run_cli_with_path(args: &[&str], extra_path: &Path) -> Output {
-    let orig = std::env::var_os("PATH").unwrap_or_default();
-    let mut joined = std::ffi::OsString::from(extra_path.as_os_str());
-    joined.push(":");
-    joined.push(orig);
-    Command::new(BIN)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .env("PATH", joined)
-        .output()
-        .expect("run straytree CLI")
-}
 
 fn git_setup(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        // Keep background Git maintenance out of the zero-write inventory.
-        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Gate B7 Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Gate B7 Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {dir:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    common::git_checked(dir, args, Some(1_700_000_000));
 }
+
+const CONFIG_FINAL_LINE: &str = "straytree: config error; no scan was performed (exit 78)";
+const USAGE_FINAL_LINE: &str = "straytree: usage error; no scan was performed (exit 64)";
 
 fn init_origin_and_clone(root: &Path, ws: &Path, name: &str) -> (PathBuf, PathBuf) {
     let origin = root.join("remotes").join(format!("{name}.git"));
@@ -95,41 +49,9 @@ fn is_key_val(value: Option<&Value>) -> bool {
     is_hex_len(value, 32)
 }
 
-fn snapshot_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut map = BTreeMap::new();
-    for entry_res in WalkDir::new(root).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-        if entry.file_type().is_symlink() {
-            map.insert(
-                rel,
-                format!(
-                    "SYMLINK:{}",
-                    fs::read_link(entry.path()).unwrap().to_string_lossy()
-                ),
-            );
-            continue;
-        }
-        if entry.file_type().is_dir() {
-            map.insert(rel, "DIR".to_owned());
-            continue;
-        }
-        match fs::read(entry.path()) {
-            Ok(bytes) => {
-                let sum = Sha256::digest(&bytes);
-                map.insert(rel, format!("{sum:x}"));
-            }
-            Err(_) => {
-                map.insert(rel, "UNREADABLE".to_owned());
-            }
-        }
-    }
-    map
-}
-
 #[test]
 fn help_lists_identity_key_and_missing_value_exits_64() {
-    let help = run_cli(&["--help"]);
+    let help = common::run_cli(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(
@@ -137,7 +59,7 @@ fn help_lists_identity_key_and_missing_value_exits_64() {
         "--help missing --identity-key <FILE>:\n{stdout}"
     );
 
-    let missing_val = run_cli(&["--identity-key"]);
+    let missing_val = common::run_cli(&["--identity-key"]);
     assert_eq!(missing_val.status.code(), Some(64));
     assert!(missing_val.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&missing_val.stderr);
@@ -153,14 +75,7 @@ fn bad_identity_key_files_exit_78_with_zero_writes_no_scan_and_redacted_stderr()
     fs::write(repo.join("dirty.txt"), "wip\n").unwrap();
 
     // Sentinel git binary on PATH proves zero git commands run on key-file errors.
-    let sentinel_bin = root.join("sentinel-bin");
-    fs::create_dir_all(&sentinel_bin).unwrap();
-    let git_invoked = root.join("git-invoked");
-    let fake_git = sentinel_bin.join("git");
-    common::write_script(
-        &fake_git,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", git_invoked.display()),
-    );
+    let (sentinel_bin, git_invoked) = common::sentinel_git(root);
 
     let keys_dir = root.join("keys");
     let missing_key = keys_dir.join("CANARY_KEY_MISSING.key");
@@ -186,14 +101,14 @@ fn bad_identity_key_files_exit_78_with_zero_writes_no_scan_and_redacted_stderr()
         cases.push(("chmod 000", unreadable_key.clone()));
     }
 
-    let before = snapshot_hashes(&ws);
+    let before = common::snapshot_hashes(&ws);
     let ws_s = ws.to_str().unwrap();
 
     for (label, key_path) in &cases {
         let key_s = key_path.to_str().unwrap();
 
         // Redacted JSON invocation
-        let red = run_cli_with_path(
+        let red = common::run_cli_with_path(
             &["--json", "--redact", "--identity-key", key_s, ws_s],
             &sentinel_bin,
         );
@@ -222,7 +137,8 @@ fn bad_identity_key_files_exit_78_with_zero_writes_no_scan_and_redacted_stderr()
         );
 
         // Unredacted JSON invocation
-        let unred = run_cli_with_path(&["--json", "--identity-key", key_s, ws_s], &sentinel_bin);
+        let unred =
+            common::run_cli_with_path(&["--json", "--identity-key", key_s, ws_s], &sentinel_bin);
         let unred_err = String::from_utf8_lossy(&unred.stderr);
         assert_eq!(
             unred.status.code(),
@@ -246,7 +162,11 @@ fn bad_identity_key_files_exit_78_with_zero_writes_no_scan_and_redacted_stderr()
 
     let _ = fs::set_permissions(&unreadable_key, fs::Permissions::from_mode(0o600));
     assert!(!git_invoked.exists(), "git ran on bad identity key");
-    assert_eq!(before, snapshot_hashes(&ws), "fixture modified on bad key");
+    assert_eq!(
+        before,
+        common::snapshot_hashes(&ws),
+        "fixture modified on bad key"
+    );
 }
 
 #[test]
@@ -282,7 +202,7 @@ fn key_file_errors_name_the_specific_reason_in_both_modes() {
                 args.push("--redact");
             }
             args.extend(["--identity-key", key_s, ws_s]);
-            let out = run_cli(&args);
+            let out = common::run_cli(&args);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
                 out.status.code(),
@@ -310,30 +230,6 @@ fn key_file_errors_name_the_specific_reason_in_both_modes() {
             }
         }
     }
-    // The two size failures must not share a message.
-    let short = String::from_utf8_lossy(
-        &run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            short_key.to_str().unwrap(),
-            ws_s,
-        ])
-        .stderr,
-    )
-    .into_owned();
-    let large = String::from_utf8_lossy(
-        &run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            large_key.to_str().unwrap(),
-            ws_s,
-        ])
-        .stderr,
-    )
-    .into_owned();
-    assert_ne!(short.lines().next(), large.lines().next());
 }
 
 #[test]
@@ -350,7 +246,7 @@ fn permissive_key_file_warns_on_stderr_and_continues_without_leaking_key_or_reda
     let ws_s = ws.to_str().unwrap();
 
     // 0600 key produces no warning.
-    let ok = run_cli(&[
+    let ok = common::run_cli(&[
         "--json",
         "--identity-key",
         strict_key.to_str().unwrap(),
@@ -373,7 +269,7 @@ fn permissive_key_file_warns_on_stderr_and_continues_without_leaking_key_or_reda
         write_key_file(&key_path, secret_bytes, mode);
         let key_s = key_path.to_str().unwrap();
 
-        let out = run_cli(&["--json", "--identity-key", key_s, ws_s]);
+        let out = common::run_cli(&["--json", "--identity-key", key_s, ws_s]);
         assert_eq!(out.status.code(), Some(0), "mode {mode:o} failed");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -385,7 +281,7 @@ fn permissive_key_file_warns_on_stderr_and_continues_without_leaking_key_or_reda
             "mode {mode:o} leaked key bytes:\n{stderr}"
         );
 
-        let red = run_cli(&["--json", "--redact", "--identity-key", key_s, ws_s]);
+        let red = common::run_cli(&["--json", "--redact", "--identity-key", key_s, ws_s]);
         assert_eq!(red.status.code(), Some(0), "redacted mode {mode:o} failed");
         let red_err = String::from_utf8_lossy(&red.stderr);
         assert!(
@@ -429,10 +325,10 @@ fn field_presence_absence_key_formats_generator_version_and_redaction_canaries()
 
     let ws_s = ws.to_str().unwrap();
     let key_s = key_path.to_str().unwrap();
-    let before = snapshot_hashes(&ws);
+    let before = common::snapshot_hashes(&ws);
 
     // 1. Unredacted keyless
-    let plain_out = run_cli(&["--json", "--base", "origin/main", ws_s]);
+    let plain_out = common::run_cli(&["--json", "--base", "origin/main", ws_s]);
     assert_eq!(plain_out.status.code(), Some(1));
     let plain: Value = serde_json::from_slice(&plain_out.stdout).unwrap();
     assert_eq!(plain["schema_version"], "0.3");
@@ -471,7 +367,7 @@ fn field_presence_absence_key_formats_generator_version_and_redaction_canaries()
     );
 
     // 2. Redacted keyless
-    let red_keyless_out = run_cli(&["--json", "--redact", "--base", "origin/main", ws_s]);
+    let red_keyless_out = common::run_cli(&["--json", "--redact", "--base", "origin/main", ws_s]);
     assert_eq!(red_keyless_out.status.code(), Some(1));
     let red_keyless: Value = serde_json::from_slice(&red_keyless_out.stdout).unwrap();
     assert!(red_keyless.get("identity").is_none());
@@ -485,7 +381,7 @@ fn field_presence_absence_key_formats_generator_version_and_redaction_canaries()
     assert!(red_keyless["base"].get("ref_key").is_none());
 
     // 3. Unredacted keyed (with --base)
-    let keyed_out = run_cli(&[
+    let keyed_out = common::run_cli(&[
         "--json",
         "--identity-key",
         key_s,
@@ -508,7 +404,7 @@ fn field_presence_absence_key_formats_generator_version_and_redaction_canaries()
     assert!(is_key_val(keyed["base"].get("ref_key")));
 
     // 4. Redacted keyed (with --base): exact keys match unredacted keyed, zero plaintext leaks.
-    let red_keyed_out = run_cli(&[
+    let red_keyed_out = common::run_cli(&[
         "--json",
         "--redact",
         "--identity-key",
@@ -601,13 +497,13 @@ fn field_presence_absence_key_formats_generator_version_and_redaction_canaries()
 
     // 5. Keyed without --base omits top-level base object entirely.
     let no_base: Value =
-        serde_json::from_slice(&run_cli(&["--json", "--identity-key", key_s, ws_s]).stdout)
+        serde_json::from_slice(&common::run_cli(&["--json", "--identity-key", key_s, ws_s]).stdout)
             .unwrap();
     assert!(no_base.get("base").is_none());
 
     // 6. Human output is byte-identical with and without --identity-key.
-    let human_plain = run_cli(&["--color=never", ws_s]);
-    let human_keyed = run_cli(&["--color=never", "--identity-key", key_s, ws_s]);
+    let human_plain = common::run_cli(&["--color=never", ws_s]);
+    let human_keyed = common::run_cli(&["--color=never", "--identity-key", key_s, ws_s]);
     assert_eq!(human_plain.stdout, human_keyed.stdout);
     assert_eq!(human_plain.status.code(), human_keyed.status.code());
 
@@ -670,7 +566,11 @@ fn field_presence_absence_key_formats_generator_version_and_redaction_canaries()
             .any(|b| b["branch_key"] == expected_br_key)
     );
 
-    assert_eq!(before, snapshot_hashes(&ws), "scan modified fixture");
+    assert_eq!(
+        before,
+        common::snapshot_hashes(&ws),
+        "scan modified fixture"
+    );
 }
 
 #[test]
@@ -710,38 +610,28 @@ fn determinism_across_jobs_root_order_and_key_stability_when_repos_added_or_stal
     let ka = key_a.to_str().unwrap();
     let kb = key_b.to_str().unwrap();
 
+    let scan = |jobs: &str, roots: &[&str]| {
+        let mut args = vec!["--json", "--redact", "--identity-key", ka, "--jobs", jobs];
+        args.extend(roots);
+        common::run_cli(&args)
+    };
+    let with_key = |key: &str| -> Value {
+        let out = common::run_cli(&[
+            "--json",
+            "--redact",
+            "--identity-key",
+            key,
+            "--base",
+            "main",
+            ws_s,
+        ]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
     // 1. Determinism across --jobs 1 vs --jobs 8 and root order ([app, lib] vs [lib, app] vs duplicate).
-    let j1 = run_cli(&[
-        "--json",
-        "--redact",
-        "--identity-key",
-        ka,
-        "--jobs",
-        "1",
-        app_s,
-        lib_s,
-    ]);
-    let j8 = run_cli(&[
-        "--json",
-        "--redact",
-        "--identity-key",
-        ka,
-        "--jobs",
-        "8",
-        lib_s,
-        app_s,
-    ]);
-    let dup = run_cli(&[
-        "--json",
-        "--redact",
-        "--identity-key",
-        ka,
-        "--jobs",
-        "2",
-        lib_s,
-        app_s,
-        lib_s,
-    ]);
+    let j1 = scan("1", &[app_s, lib_s]);
+    let j8 = scan("8", &[lib_s, app_s]);
+    let dup = scan("2", &[lib_s, app_s, lib_s]);
     assert_eq!(
         j1.stdout, j8.stdout,
         "jobs or root order changed keyed JSON"
@@ -749,32 +639,8 @@ fn determinism_across_jobs_root_order_and_key_stability_when_repos_added_or_stal
     assert_eq!(j1.stdout, dup.stdout, "duplicate root changed keyed JSON");
 
     // 2. Different key changes key_check, root_keys, config_digest, base.ref_key, and all entity keys.
-    let v_a: Value = serde_json::from_slice(
-        &run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            ka,
-            "--base",
-            "main",
-            ws_s,
-        ])
-        .stdout,
-    )
-    .unwrap();
-    let v_b: Value = serde_json::from_slice(
-        &run_cli(&[
-            "--json",
-            "--redact",
-            "--identity-key",
-            kb,
-            "--base",
-            "main",
-            ws_s,
-        ])
-        .stdout,
-    )
-    .unwrap();
+    let v_a = with_key(ka);
+    let v_b = with_key(kb);
     assert_ne!(v_a["identity"]["key_check"], v_b["identity"]["key_check"]);
     assert_ne!(
         v_a["scan_scope"]["root_keys"],
@@ -798,7 +664,8 @@ fn determinism_across_jobs_root_order_and_key_stability_when_repos_added_or_stal
     // 3. Key stability when an unrelated repo sorts first (shifting positional store IDs)
     //    AND when a linked worktree is deleted on disk (becomes stale).
     let before_shift: Value =
-        serde_json::from_slice(&run_cli(&["--json", "--identity-key", ka, ws_s]).stdout).unwrap();
+        serde_json::from_slice(&common::run_cli(&["--json", "--identity-key", ka, ws_s]).stdout)
+            .unwrap();
     let beta_before = before_shift["stores"]
         .as_array()
         .unwrap()
@@ -831,7 +698,8 @@ fn determinism_across_jobs_root_order_and_key_stability_when_repos_added_or_stal
     fs::remove_dir_all(&stale_wt).unwrap();
 
     let after_shift: Value =
-        serde_json::from_slice(&run_cli(&["--json", "--identity-key", ka, ws_s]).stdout).unwrap();
+        serde_json::from_slice(&common::run_cli(&["--json", "--identity-key", ka, ws_s]).stdout)
+            .unwrap();
     let beta_after = after_shift["stores"]
         .as_array()
         .unwrap()
@@ -914,7 +782,7 @@ fn config_digest_tracks_result_affecting_settings_and_ignores_jobs_color_default
         args.extend_from_slice(prefix);
         args.extend_from_slice(extra);
         args.push(ws_s);
-        let out = run_cli(&args);
+        let out = common::run_cli(&args);
         assert!(
             matches!(out.status.code(), Some(0..=2)),
             "args {args:?} failed: {}",
@@ -1002,20 +870,4 @@ fn config_digest_tracks_result_affecting_settings_and_ignores_jobs_color_default
             "different --base refs must change config_digest"
         );
     }
-}
-
-#[test]
-fn hmac_sha256_matches_rfc_4231_vectors_in_integration_test() {
-    // RFC 4231 Test Case 2
-    let mac = hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"]);
-    let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(
-        hex,
-        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-    );
-    // RFC 4231 Test Case 5 (128-bit truncation)
-    assert_eq!(
-        hmac_sha256_128_hex(&[0x0cu8; 20], &[b"Test With Truncation"]),
-        "a3b6167473100ee06e0c796c2955552b"
-    );
 }

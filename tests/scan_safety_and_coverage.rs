@@ -597,6 +597,19 @@ fn bare_repository_is_not_opened_when_tracking_cannot_be_checked() {
     assert!(!calls.iter().any(|dir| is_inside(dir, &evil)));
 }
 
+/// `ws/app` as a bare hub: a bare clone in `.bare`, which a `.git` file points to.
+fn bare_hub(fx: &Fixture) -> PathBuf {
+    let origin = clone_with_origin(fx, &fx.root.join("seeds/app"));
+    let hub = fx.ws.join("app");
+    fs::create_dir_all(&hub).unwrap();
+    git(
+        &hub,
+        &["clone", "--bare", origin.to_str().unwrap(), ".bare"],
+    );
+    fs::write(hub.join(".git"), "gitdir: ./.bare\n").unwrap();
+    hub
+}
+
 #[test]
 fn untracked_bare_repositories_below_a_home_checkout_are_still_scanned() {
     let fx = Fixture::new();
@@ -635,14 +648,7 @@ fn untracked_bare_repositories_below_a_home_checkout_are_still_scanned() {
 #[test]
 fn bare_hub_is_scanned_from_the_hub_its_repository_and_a_worktree() {
     let fx = Fixture::new();
-    let origin = clone_with_origin(&fx, &fx.root.join("seeds/app"));
-    let hub = fx.ws.join("app");
-    fs::create_dir_all(&hub).unwrap();
-    git(
-        &hub,
-        &["clone", "--bare", origin.to_str().unwrap(), ".bare"],
-    );
-    fs::write(hub.join(".git"), "gitdir: ./.bare\n").unwrap();
+    let hub = bare_hub(&fx);
     git(&hub, &["worktree", "add", "main", "main"]);
     fs::write(hub.join("main/draft.txt"), "work\n").unwrap();
 
@@ -862,14 +868,7 @@ fn only_the_ignore_file_is_taken_from_user_config() {
 #[test]
 fn bare_hub_with_a_git_pointer_file_reads_stashes() {
     let fx = Fixture::new();
-    let origin = clone_with_origin(&fx, &fx.root.join("seeds/app"));
-    let hub = fx.ws.join("app");
-    fs::create_dir_all(&hub).unwrap();
-    git(
-        &hub,
-        &["clone", "--bare", origin.to_str().unwrap(), ".bare"],
-    );
-    fs::write(hub.join(".git"), "gitdir: ./.bare\n").unwrap();
+    let hub = bare_hub(&fx);
     git(
         &hub,
         &[
@@ -913,13 +912,7 @@ fn skipped_file_advice_covers_submodules_and_names_what_was_skipped() {
     git(&lib, &["config", "filter.fixture.clean", "cat"]);
 
     // The parent's status fails for another reason: its own files are not blamed on a filter.
-    let tree = Command::new("git")
-        .current_dir(&app)
-        .args(["rev-parse", "HEAD^{tree}"])
-        .output()
-        .unwrap();
-    let tree = String::from_utf8(tree.stdout).unwrap();
-    let tree = tree.trim();
+    let tree = git(&app, &["rev-parse", "HEAD^{tree}"]);
     fs::remove_file(app.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
 
     let report = scan(&fx.ws);

@@ -3637,13 +3637,7 @@ fn audit_store(
                             }
                         }
                     } else if opts.base_ref.is_some() {
-                        wtr.vs_base = match base_status {
-                            BaseStoreStatus::NotRequested => BaseComparison::NotRequested,
-                            BaseStoreStatus::NotPresent => BaseComparison::BaseNotPresent,
-                            BaseStoreStatus::Resolved | BaseStoreStatus::Failed => {
-                                BaseComparison::Failed
-                            }
-                        };
+                        wtr.vs_base = uncompared(base_status);
                     }
                     worktrees.push(wtr);
                     wt_branch_refs.push((wt.branch, wt.head_unborn, wt.branch_damaged));

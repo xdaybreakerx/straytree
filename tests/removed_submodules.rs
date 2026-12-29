@@ -2385,3 +2385,50 @@ fn bare_repo_with_unborn_head_and_detached_worktree_keeps_unborn_branch() {
         "detached linked worktree must not suppress unborn bare HEAD: {store}"
     );
 }
+
+#[test]
+fn bare_repo_with_detached_head_and_no_branches_reports_detached_commits() {
+    let fx = Fixture::new();
+    let seed = fx.root.join("seed-bare-detached");
+    let origin = fx.clone_with_origin("bare-detached-origin", &seed);
+    let bare = fx.ws.join("hub.git");
+    git(
+        &fx.ws,
+        &[
+            "clone",
+            "--bare",
+            origin.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    let oid = git(&bare, &["rev-parse", "HEAD"]);
+    git(&bare, &["update-ref", "--no-deref", "HEAD", &oid]);
+    git(&bare, &["update-ref", "-d", "refs/heads/main"]);
+
+    let (code, json) = fx.run_json(&fx.ws, &[]);
+    assert_eq!(code, 1, "{json}");
+    let store = find_store(&json, "hub.git").expect("bare store");
+    let codes = all_store_codes(store);
+    assert!(!codes.iter().any(|c| c == "unborn_branch"), "{store}");
+    assert!(
+        codes
+            .iter()
+            .any(|c| c == "detached_tip_outside_cached_refs"),
+        "{store}"
+    );
+
+    for args in [&[][..], &["--verbose"][..]] {
+        let (code, stdout, stderr) = fx.run_cli(&fx.ws, args);
+        assert_eq!(code, 1, "{stdout}\n{stderr}");
+        assert!(stdout.contains("detached"), "{stdout}");
+        assert!(!stdout.contains("no commits yet"), "{stdout}");
+    }
+}

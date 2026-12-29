@@ -2991,6 +2991,7 @@ fn audit_store(
     let mut worktrees = Vec::new();
     let mut wt_branch_refs: Vec<(Option<String>, bool, bool)> = Vec::new();
     let mut active_branch_to_wt: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut bare_head_symbolic = None;
     let mut worktree_list_failed = false;
     let mut listed_paths: Vec<PathBuf> = Vec::new();
     let mut disk_records: Option<Vec<DiskWorktreeRecord>> = None;
@@ -3497,6 +3498,30 @@ fn audit_store(
 
                 if wt.bare {
                     wtr.inspection = WorktreeInspection::SkippedBare;
+                    // Worktree porcelain omits HEAD for the bare entry. Query the
+                    // common directory because entry_dir can be a linked checkout.
+                    match runner.run_bytes(common_dir, &["symbolic-ref", "--quiet", "HEAD"]) {
+                        Ok(_) => bare_head_symbolic = Some(true),
+                        Err(GitError::NonZero(Some(1))) => {
+                            bare_head_symbolic = Some(false);
+                            if let Ok(Some(oid)) = resolve_base_commit(runner, common_dir, "HEAD") {
+                                wtr.detached = true;
+                                wtr.head = WorktreeHead::Detached;
+                                wtr.recorded_oid = Some(oid.clone());
+                                check_detached_commits(runner, common_dir, &oid, &mut wtr);
+                            } else {
+                                wtr.findings
+                                    .push(Finding::git_failed(FailureContext::DetachedCommitCheck));
+                            }
+                        }
+                        Err(_) => {
+                            bare_head_symbolic = Some(false);
+                            wtr.findings.push(worktree_record_failure(
+                                Some(&common_dir.join("HEAD")),
+                                opts.redact,
+                            ));
+                        }
+                    }
                     worktrees.push(wtr);
                     wt_branch_refs.push((None, false, false));
                     continue;
@@ -3762,7 +3787,6 @@ fn audit_store(
                 }
             }
 
-            let has_bare = worktrees.iter().any(|w| w.bare);
             let has_detached_commit = worktrees
                 .iter()
                 .any(|w| w.detached && w.recorded_oid.is_some());
@@ -3772,7 +3796,7 @@ fn audit_store(
             if rows.is_empty()
                 && disk_scan.damaged_refs.is_empty()
                 && !branch_list_failed
-                && (has_bare || !has_detached_commit || has_unborn_worktree)
+                && bare_head_symbolic.unwrap_or(!has_detached_commit || has_unborn_worktree)
             {
                 findings.push(Finding::simple(
                     EvidenceCode::UnbornBranch,

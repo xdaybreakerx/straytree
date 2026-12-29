@@ -1,0 +1,36 @@
+# Default to automatic text detection and LF line endings in the repository and working tree.
+* text=auto eol=lf
+
+# Explicit text types used in this repository.
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+.editorconfig text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+LICENSE text eol=lf
+
+# Preserve Windows script line endings if added in the future.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Mark Cargo's generated lockfile as generated for diff viewers.
+Cargo.lock linguist-generated=true
+
+# Binary assets (no line-ending conversion or text diffs).
+# Test fixtures are generated dynamically in temporary directories;
+# if byte-exact fixture files are checked in later, mark them `-text` here.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary

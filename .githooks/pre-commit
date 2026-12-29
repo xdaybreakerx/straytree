@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+    printf '%s\n' "error: gitleaks is not installed; install it or disable this opt-in hook with: git config --unset core.hooksPath" >&2
+    exit 1
+fi
+
+repo_root=$(git rev-parse --show-toplevel)
+exec gitleaks git --pre-commit --staged --no-banner --redact=100 --verbose "$repo_root"

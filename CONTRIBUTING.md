@@ -16,3 +16,17 @@ sh bench/check.sh
 Use disposable repositories and fictional identifiers for new tests. Cover incomplete checks as well as successful ones. Preserve confirmed findings when another collector fails. Keep JSON changes consistent with the [contract](skill/straytree-handoff/references/json-contract.md) and [skill](skill/straytree-handoff/SKILL.md).
 
 The Python scripts in `bench/` exercise the compiled CLI. The scanner runs independently of Python.
+
+## Optional local secret-scanning hook
+
+CI runs redacted Gitleaks checks on pushes and pull requests. To also scan staged changes locally before each commit (opt-in, requires `gitleaks`):
+
+```sh
+git config core.hooksPath .githooks
+```
+
+To disable the hook later:
+
+```sh
+git config --unset core.hooksPath
+```

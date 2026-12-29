@@ -2174,6 +2174,9 @@ fn wrap_parts(parts: &[String], width: usize) -> Vec<String> {
 
 /// The head column of a checkout.
 fn head_name(wt: &WorktreeReport, redacted: bool) -> String {
+    if wt.bare && wt.detached {
+        return "bare repo · detached".to_owned();
+    }
     if wt.bare {
         return "bare repo".to_owned();
     }
